@@ -135,9 +135,10 @@ pub const network_utils = struct {
         }
     }
 
-    pub fn setTcpNoDelay(socket: Io.net.Socket) void {
+    pub fn setTcpNoDelay(io: Io, socket: Io.net.Socket) void {
         const yes: c_int = 1;
         setsockopt(
+            io,
             socket.handle,
             std.c.IPPROTO.TCP,
             std.c.TCP.NODELAY,
@@ -147,12 +148,13 @@ pub const network_utils = struct {
         };
     }
 
-    pub fn setUdpBufferSize(socket: Io.net.Socket) void {
+    pub fn setUdpBufferSize(io: Io, socket: Io.net.Socket) void {
         const size: c_int = 1024 * 1024 * 16;
         switch (builtin.target.os.tag) {
             else => @compileError("TODO: implement support for this OS"),
             .linux => {
                 setsockopt(
+                    io,
                     socket.handle,
                     std.os.linux.SOL.SOCKET,
                     std.os.linux.SO.RCVBUF,
@@ -161,6 +163,7 @@ pub const network_utils = struct {
                     std.log.err("unable to set UDP RCVBUF: {t}", .{err});
                 };
                 setsockopt(
+                    io,
                     socket.handle,
                     std.os.linux.SOL.SOCKET,
                     std.os.linux.SO.SNDBUF,
@@ -171,6 +174,7 @@ pub const network_utils = struct {
             },
             .macos => {
                 setsockopt(
+                    io,
                     socket.handle,
                     std.c.SOL.SOCKET,
                     std.c.SO.RCVBUF,
@@ -179,6 +183,7 @@ pub const network_utils = struct {
                     std.log.err("unable to set UDP RCVBUF: {t}", .{err});
                 };
                 setsockopt(
+                    io,
                     socket.handle,
                     std.c.SOL.SOCKET,
                     std.c.SO.SNDBUF,
@@ -193,12 +198,13 @@ pub const network_utils = struct {
         }
     }
 
-    pub fn setUdpDscp(socket: Io.net.Socket) void {
+    pub fn setUdpDscp(io: Io, socket: Io.net.Socket) void {
         const lvl: c_int = 46 << 2;
         switch (builtin.target.os.tag) {
             else => @compileError("TODO: implement support for this OS"),
             .linux => {
                 setsockopt(
+                    io,
                     socket.handle,
                     switch (socket.address) {
                         .ip4 => std.os.linux.IPPROTO.IP,
@@ -215,6 +221,7 @@ pub const network_utils = struct {
             },
             .macos => {
                 setsockopt(
+                    io,
                     socket.handle,
                     switch (socket.address) {
                         .ip4 => std.c.IPPROTO.IP,
@@ -236,6 +243,7 @@ pub const network_utils = struct {
                 const IPV6_TCLASS: c_int = 39;
 
                 setsockopt(
+                    io,
                     socket.handle,
                     switch (socket.address) {
                         .ip4 => IPPROTO_IP,
@@ -279,25 +287,49 @@ pub const network_utils = struct {
     };
 
     /// Set a socket's options.
-    fn setsockopt(fd: Io.net.Socket.Handle, level: i32, optname: u32, opt: []const u8) SetSockOptError!void {
+    fn setsockopt(io: Io, fd: Io.net.Socket.Handle, level: i32, optname: u32, opt: []const u8) SetSockOptError!void {
         const system = switch (builtin.target.os.tag) {
             else => @compileLog("TODO: implement setsockopt for this target"),
             .macos => std.c,
             .linux => std.os.linux,
             .windows => {
-                const windows = std.os.windows;
-                const rc = std.Io.setsockopt(fd, level, @intCast(optname), opt.ptr, @intCast(opt.len));
-                if (rc == windows.ws2_32.SOCKET_ERROR) {
-                    switch (windows.ws2_32.WSAGetLastError()) {
-                        .NOTINITIALISED => unreachable,
-                        .ENETDOWN => return error.NetworkDown,
-                        .EFAULT => unreachable,
-                        .ENOTSOCK => return error.FileDescriptorNotASocket,
-                        .EINVAL => return error.SocketNotBound,
-                        else => |err| return windows.unexpectedWSAError(err),
+                const sys = struct {
+                    const windows = std.os.windows;
+
+                    fn socketOptionAfd(io_: Io, socket: Io.net.Socket.Handle, mode: windows.AFD.SOCKOPT_INFO.Mode, level_: i32, opt_name: u32, opt_val: []u8) !void {
+                        const r = (try io_.operate(.{
+                            .device_io_control = .{
+                                .file = .{ .handle = socket, .flags = .{ .nonblocking = true } },
+                                .code = windows.IOCTL.AFD.SOCKOPT,
+                                .in = @ptrCast(&windows.AFD.SOCKOPT_INFO{
+                                    .mode = mode,
+                                    .level = level_,
+                                    .optname = opt_name,
+                                    .optval = opt_val.ptr,
+                                    .optlen = opt_val.len,
+                                }),
+                            },
+                        })).device_io_control;
+                        switch (r.u.Status) {
+                            .SUCCESS => return,
+                            .CANCELLED => unreachable,
+                            .INSUFFICIENT_RESOURCES => return error.SystemResources,
+                            else => |status| return windows.unexpectedStatus(status),
+                        }
                     }
-                }
-                return;
+
+                    const apc_align = Io.Threaded.apc_align;
+
+                    fn flagApc(userdata: ?*anyopaque, _: *windows.IO_STATUS_BLOCK, _: windows.ULONG) align(apc_align) callconv(.winapi) void {
+                        const flag: *bool = @ptrCast(userdata);
+                        flag.* = true;
+                    }
+                };
+
+                return sys.socketOptionAfd(io, fd, .set, level, optname, @constCast(opt)) catch |err| switch (err) {
+                    error.Canceled => return,
+                    else => |e| return e,
+                };
             },
         };
         switch (system.errno(system.setsockopt(fd, level, optname, opt.ptr, @intCast(opt.len)))) {
