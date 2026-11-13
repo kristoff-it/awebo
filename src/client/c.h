@@ -11,6 +11,7 @@
 // ffmpeg
 #include "libavcodec/avcodec.h"
 #include "libavutil/avutil.h"
+#include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 #include "libswscale/swscale.h"
 #include <errno.h>
@@ -20,6 +21,7 @@
 #endif
 
 #ifdef __linux__
+#include <linux/videodev2.h>
 // #include <va/va.h>
 // #include <va/va_wayland.h>
 #endif
