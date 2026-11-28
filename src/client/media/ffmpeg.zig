@@ -344,7 +344,6 @@ pub const Decoder = struct {
 
         pub fn deinit(self: *Frame) void {
             self.busy.store(false, .monotonic);
-            c.av_frame_unref(self.avframe);
         }
 
         pub fn getImage(f: *Frame) VideoStream.Image {
