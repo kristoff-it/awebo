@@ -65,11 +65,11 @@ pub const WaylandFrame = struct {
     width: u32,
     wl_buffer_bytes: [*]u8,
     wl_buffer: *wl.Buffer,
-    busy: std.atomic.Value(bool) = .init(false),
+    busy: std.atomic.Value(u32) = .init(0),
     nv12_buffer_bytes: [*]u8,
 
     pub fn release(f: *WaylandFrame) void {
-        f.busy.store(false, .monotonic);
+        _ = f.busy.fetchSub(1, .monotonic);
     }
 
     pub fn getImage(f: *WaylandFrame) VideoStream.Image {
@@ -306,40 +306,44 @@ pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usiz
     const start_time: std.Io.Timestamp = .now(i.io, .awake);
     const frames_per_second = config.fps;
 
+    var wip_frame: ?*WaylandFrame = null;
+    var wip_capture_frame: ?*wl_ext.ImageCopyCaptureFrameV1 = null;
+    defer if (wip_capture_frame) |frame| frame.destroy();
+
     const sc: *ScreenCapture = @fieldParentPtr("os", i);
     var frame_index: usize = 1;
+    var last_sent_frame: ?*WaylandFrame = null;
     while (true) : (frame_index += 1) {
-        const delta_from_start_ms: u64 = frame_index * std.time.ms_per_s / frames_per_second;
-        const capture_at = start_time.addDuration(.fromMilliseconds(@intCast(delta_from_start_ms)));
-        try std.Io.Timeout.sleep(.{ .deadline = capture_at.withClock(.awake) }, i.io);
+        if (wip_frame == null) {
+            wip_frame = frame: while (true) {
+                for (&i.frames) |*f| {
+                    if (f.busy.load(.monotonic) == 0) {
+                        break :frame f;
+                    }
+                }
 
-        log.debug("capture frame @ {d}!", .{delta_from_start_ms});
-
-        const awebo_frame: *WaylandFrame = frame: while (true) {
-            for (&i.frames) |*f| {
-                if (!f.busy.load(.monotonic)) {
-                    f.busy.store(true, .monotonic);
+                // The GUI might not be rendering for performance optimization reasons
+                // (e.g. it's not visible), so we might need to yank that frame back.
+                if (sc.framePull()) |f| {
+                    f.release();
                     break :frame f;
                 }
-            }
 
-            // The GUI might not be rendering for performance optimization reasons
-            // (e.g. it's not visible), so we might need to yank that frame back.
-            if (sc.framePull()) |f| break :frame f;
+                log.warn("both frames were busy and neither could be retreived!", .{});
+            };
 
-            log.warn("both frames were busy and neither could be retreived!", .{});
-        };
+            const frame = try capture_session.createFrame();
+            wip_capture_frame = frame;
+            frame.attachBuffer(wip_frame.?.wl_buffer);
+            frame.damageBuffer(0, 0, @intCast(i.buf_width), @intCast(i.buf_height));
+            frame.setListener(*Interface, copyCaptureFrameListener, i);
 
-        const frame = try capture_session.createFrame();
-        defer frame.destroy();
-        frame.attachBuffer(awebo_frame.wl_buffer);
-        frame.damageBuffer(0, 0, @intCast(i.buf_width), @intCast(i.buf_height));
-        frame.setListener(*Interface, copyCaptureFrameListener, i);
+            // This flag will be set by `copyCaptureFrameListener` once we're able to read the frame
+            // from our buffer. Reset it to `false` now so we can poll it in a moment.
+            i.frame_ready.reset();
 
-        // This flag will be set by `copyCaptureFrameListener` once we're able to read the frame
-        // from our buffer. Reset it to `false` now so we can poll it in a moment.
-        i.frame_ready.reset();
-        frame.capture();
+            frame.capture();
+        }
 
         // Wait for the flag before attempting again to capture a new frame.
         // The main work will be done directly by the capture frame listener,
@@ -349,7 +353,22 @@ pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usiz
         // might cause errors (not sure if that would result in a wayland protocol
         // error or some other kind of malfunction).
         if (i.display.flush() != .SUCCESS) @panic("flush failed");
-        try i.frame_ready.wait(i.io);
+
+        const delta_from_start_ms: u64 = frame_index * std.time.ms_per_s / frames_per_second;
+        const capture_at = start_time.addDuration(.fromMilliseconds(@intCast(delta_from_start_ms)));
+        try std.Io.Timeout.sleep(.{ .deadline = capture_at.withClock(.awake) }, i.io);
+
+        log.debug("capture frame @ {d}!", .{delta_from_start_ms});
+        const awebo_frame: *WaylandFrame = if (i.frame_ready.isSet()) new_frame: {
+            const f = wip_frame.?;
+            wip_capture_frame.?.destroy();
+            wip_frame = null;
+            wip_capture_frame = null;
+            break :new_frame f;
+        } else (last_sent_frame orelse continue);
+        _ = awebo_frame.busy.fetchAdd(1, .monotonic);
+
+        last_sent_frame = awebo_frame;
 
         const rgb_planes: [4:null]?[*]const u8 = .{ awebo_frame.wl_buffer_bytes, null, null, null };
         const rgb_strides: [4]c_int = .{ @intCast(i.buf_width * 4), 0, 0, 0 };
