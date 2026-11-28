@@ -472,7 +472,7 @@ pub const Decoder = struct {
         c.avcodec_free_context(@ptrCast(&d.ctx)); // also frees extradata
     }
 
-    pub fn decodeFrame(d: *Decoder, framed_data: []u8, keyframe: bool) !u32 {
+    pub fn decodeFrame(d: *Decoder, framed_data: []const u8, keyframe: bool) !u32 {
         const delta: u32 = media.read.int(u32, framed_data[0..@sizeOf(u32)]);
         const extradata_size = media.read.int(u16, framed_data[@sizeOf(u32)..][0..@sizeOf(u16)]);
         const encoded = framed_data[@sizeOf(u32) + @sizeOf(u16) + extradata_size ..];
