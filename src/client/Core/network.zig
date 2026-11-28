@@ -255,11 +255,13 @@ fn runHostManagerFallible(
     var select: Select = .init(io, &buf);
     defer select.cancelDiscard();
 
-    try select.concurrent(.receive, runHostReceive, .{ core, hc, host_id });
-    try select.concurrent(.send, runHostSend, .{ core, hc });
-
+    // Must happen before starting the `runHostReceive` task, so that the host is marked as
+    // connected before the core attempts to handle any of its network packets.
     log.debug("notifying core we connected successfully", .{});
     try core.putEvent(.{ .network = .{ .host_id = host_id, .cmd = .{ .host_update = .{ .connected = hc } } } });
+
+    try select.concurrent(.receive, runHostReceive, .{ core, hc, host_id });
+    try select.concurrent(.send, runHostSend, .{ core, hc });
 
     _ = try select.await();
 
