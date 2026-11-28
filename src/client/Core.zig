@@ -138,6 +138,9 @@ pub fn init(
 // Should only denit what is inited in init().
 // Resources inited in Core.run should be deinited by Core.run.
 pub fn deinit(core: *Core) void {
+    for (core.hosts.items.values()) |*host| {
+        host.deinit(core.gpa);
+    }
     core.hosts.identities.deinit(core.gpa);
     core.hosts.items.deinit(core.gpa);
     var iter = core.cfg.iterator();
@@ -146,6 +149,7 @@ pub fn deinit(core: *Core) void {
         core.gpa.free(entry.value_ptr.*);
     }
     core.cfg.deinit(core.gpa);
+    core.tz.deinit();
 }
 
 pub fn run(core: *Core) void {
@@ -156,14 +160,17 @@ pub fn run(core: *Core) void {
 
     log.debug("starting audio support", .{});
     const capture_buf = core.gpa.alloc(f32, 4096) catch oom();
+    defer core.gpa.free(capture_buf);
     const playback_buf_left = core.gpa.alloc(f32, 4096) catch oom();
+    defer core.gpa.free(playback_buf_left);
     const playback_buf_right = core.gpa.alloc(f32, 4096) catch oom();
+    defer core.gpa.free(playback_buf_right);
     core.audio.init(capture_buf, .{ playback_buf_left, playback_buf_right });
     defer core.audio.deinit();
 
     log.debug("starting screen capture support", .{});
     core.screen_capture.init(core.io, core.gpa);
-    defer core.screen_capture.deinit();
+    defer core.screen_capture.deinit(core.gpa);
 
     log.debug("discovering camera devices", .{});
     core.webcam_capture.init();

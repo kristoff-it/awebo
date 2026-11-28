@@ -92,8 +92,11 @@ fn reset(sc: *ScreenCapture) void {
     sc.packets.reset();
 }
 
-pub fn deinit(sc: *ScreenCapture) void {
+pub fn deinit(sc: *ScreenCapture, gpa: Allocator) void {
     sc.os.deinit();
+    for (&sc.packets.buffer) |*packet| {
+        packet.data.deinit(gpa);
+    }
 }
 
 pub fn startCapture(

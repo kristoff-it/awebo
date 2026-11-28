@@ -26,6 +26,7 @@ client: switch (context) {
         pub const protocol = struct {
             pub const skip = true;
         };
+        fn deinit(_: @This(), _: Allocator) void {}
     },
 } = .{},
 
@@ -37,11 +38,12 @@ pub const protocol = struct {
     };
 };
 
-pub fn deinit(hs: *const Host, gpa: std.mem.Allocator) void {
+pub fn deinit(hs: *Host, gpa: std.mem.Allocator) void {
     gpa.free(hs.name);
     gpa.free(hs.logo);
     hs.users.deinit(gpa);
     hs.channels.deinit(gpa);
+    hs.client.deinit(gpa);
 }
 
 pub fn computeDelta(
@@ -110,6 +112,8 @@ pub fn computeDelta(
     }
 
     var callers: std.ArrayList(Caller) = .empty;
+    defer callers.deinit(gpa);
+
     var maybe_client = clients.head;
     while (maybe_client) |c| : (maybe_client = c.next) {
         const voice = c.voice orelse continue;
@@ -241,6 +245,12 @@ pub const ClientOnly = struct {
     const ui = @import("../client/Core/ui.zig");
 
     pub const Id = u32;
+
+    pub fn deinit(c: *ClientOnly, gpa: Allocator) void {
+        c.db.close();
+        c.callers.deinit(gpa);
+        c.pending_requests.deinit(gpa);
+    }
 
     identity: []const u8 = undefined,
     host_id: Id = undefined,
@@ -420,7 +430,8 @@ pub const Callers = struct {
 
     pub fn deinit(callers: *Callers, gpa: std.mem.Allocator) void {
         callers.items.deinit(gpa);
-        for (callers.indexes.rooms.values()) |room| {
+        var it = callers.indexes.rooms.valueIterator();
+        while (it.next()) |room| {
             room.deinit(gpa);
         }
         callers.indexes.rooms.deinit(gpa);

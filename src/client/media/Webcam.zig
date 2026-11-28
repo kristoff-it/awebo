@@ -83,6 +83,10 @@ pub fn deinit(wc: *WebcamCapture) void {
         core.gpa.free(cam.name);
     }
 
+    for (&wc.packets.buffer) |*packet| {
+        packet.data.deinit(core.gpa);
+    }
+
     wc.devices.deinit(core.gpa);
 }
 

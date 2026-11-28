@@ -51,6 +51,7 @@ fn init(window: *dvui.Window) !void {
 
 fn deinit(window: *dvui.Window) void {
     _ = window;
+    global_app_singleton.deinit();
 }
 
 /// Contains references to Core, Gui and other resources needed to
@@ -87,6 +88,9 @@ pub const App = struct {
         app.core_future = io.concurrent(Core.run, .{&app.core}) catch |err| {
             cli.fatal("unable to start awebo client core: {t}", .{err});
         };
+    }
+    fn deinit(app: *App) void {
+        app.core.deinit();
     }
 };
 

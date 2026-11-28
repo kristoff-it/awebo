@@ -474,7 +474,7 @@ fn registryListener(registry: *wl.Registry, event: wl.Registry.Event, i: *Interf
             };
         } else {
             const name = std.mem.span(global.interface);
-            std.debug.print("SAW: '{s}'\n", .{name});
+            log.debug("registry advertised global interface: '{s}'", .{name});
         },
         .global_remove => {},
     }

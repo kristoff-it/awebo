@@ -112,8 +112,12 @@ pub fn loadImpl(core: *Core) error{OutOfMemory}!void {
     };
     cache_dir = cache;
 
-    const kv = core.cfg.fetchRemove("hosts") orelse return;
-    var it = std.mem.tokenizeScalar(u8, kv.value, '\n');
+    // `get` the "hosts" key instead of `fetchRemove`ing it, because although we don't need it
+    // anywhere else, we want the memory to stick around until `Core.deinit`. TODO: this is a bit
+    // janky, the correct solution would be for this (and a lot of other things!) to be thrown into
+    // a big arena which exists for the full lifetime of the `Core`.
+    const hosts_val = core.cfg.get("hosts") orelse return;
+    var it = std.mem.tokenizeScalar(u8, hosts_val, '\n');
     var idx: u32 = 1;
     blk: while (it.next()) |ident| : (idx += 1) {
         const username = it.next() orelse {
