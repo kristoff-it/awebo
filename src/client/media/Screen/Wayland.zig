@@ -105,35 +105,75 @@ pub fn deinit(i: *Interface) void {
     i.arena.deinit();
 }
 
-fn eventLoop(i: *Interface) error{Canceled}!void {
+fn eventLoop(i: *Interface) Io.Cancelable!void {
     const registry = i.display.getRegistry() catch @panic("unable to get wayland registry");
     registry.setListener(*Interface, registryListener, i);
 
     if (i.display.roundtrip() != .SUCCESS) @panic("roundtrip");
     // TODO: state transition to let core know we can now start capture
 
-    // We've learnt about all global objects, but an annoying thing in Wayland is that if an object
-    // has "properties" it wants to tell you about, it will do that by sending events, which you
-    // need to wait for. So we need to wait until we've learnt about our outputs. We just want their
-    // names and descriptions to show the user.
-    while (i.pending_outputs > 0) {
-        if (i.display.dispatch() != .SUCCESS) @panic("dispatch");
-    }
+    const display_fd = i.display.getFd();
 
-    for (i.outputs.values(), 0..) |info, idx| {
-        log.debug("wl_output [{d}] {s} ({s})", .{
-            idx,
-            info.name orelse "(no name)",
-            info.description orelse info.name orelse "(no desc)",
-        });
-    }
-
+    var logged_outputs: bool = false;
     while (true) {
-        log.debug("dispatch!", .{});
-        if (i.display.dispatch() != .SUCCESS) {
-            log.debug("wayland event loop dispatch failed, exiting", .{});
-            try i.io.checkCancel();
-            return;
+        // Instead of the higher-level `wl_display_dispatch` API (`i.display.dispatch()`), we use a
+        // slightly more complex interface to manually dispatch events, flush requests, and wait for
+        // events. The benefit of this is that because we get to write the fd polling logic, we're
+        // able to integrate it with cancelation.
+        while (!i.display.prepareRead()) {
+            switch (i.display.dispatchPending()) {
+                .SUCCESS => {},
+                else => |e| {
+                    log.err("wayland event dispatch failed: {t}", .{e});
+                    return;
+                },
+            }
+        }
+        switch (i.display.flush()) {
+            .SUCCESS => {},
+            else => |e| {
+                log.err("wayland request flush failed: {t}", .{e});
+                return;
+            },
+        }
+
+        // TODO: we want to do a cancelable `poll` without actually reading any bytes, but `std.Io`
+        // doesn't currently have a way to do that, so for now let's just poll with a timeout as a
+        // brute-force way of picking up on cancelations. There actually is a higher-level function
+        // `wl_display_dispatch_timeout` which can do this for us, but zig-wayland doesn't appear to
+        // emit a binding for it (but doing this ourselves is probably a better approach anyway).
+        var pollfds: [1]std.posix.pollfd = .{.{
+            .fd = display_fd,
+            .events = std.posix.POLL.IN,
+        }};
+        const poll_result = std.posix.poll(&pollfds, 300) catch |err| switch (err) {
+            error.NetworkDown, error.SystemResources, error.Unexpected => |e| {
+                log.err("wayland fd poll failed: {t}", .{e});
+                return;
+            },
+        };
+        switch (poll_result) {
+            0 => i.display.cancelRead(), // timeout
+            1 => switch (i.display.readEvents()) {
+                .SUCCESS => log.debug("received wayland events", .{}),
+                else => |e| {
+                    log.err("wayland event read failed: {t}", .{e});
+                    return;
+                },
+            },
+            else => unreachable, // we only passed one fd
+        }
+        try i.io.checkCancel();
+
+        if (!logged_outputs and i.pending_outputs == 0) {
+            logged_outputs = true;
+            for (i.outputs.values(), 0..) |info, idx| {
+                log.debug("wl_output [{d}] {s} ({s})", .{
+                    idx,
+                    info.name orelse "(no name)",
+                    info.description orelse info.name orelse "(no desc)",
+                });
+            }
         }
     }
 }

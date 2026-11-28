@@ -93,7 +93,6 @@ fn reset(sc: *ScreenCapture) void {
 }
 
 pub fn deinit(sc: *ScreenCapture) void {
-    if (builtin.mode != .debug) return;
     sc.os.deinit();
 }
 

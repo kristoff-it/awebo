@@ -163,6 +163,7 @@ pub fn run(core: *Core) void {
 
     log.debug("starting screen capture support", .{});
     core.screen_capture.init(core.io, core.gpa);
+    defer core.screen_capture.deinit();
 
     log.debug("discovering camera devices", .{});
     core.webcam_capture.init();
