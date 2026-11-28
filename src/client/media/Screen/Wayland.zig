@@ -172,7 +172,7 @@ pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usiz
     };
 
     const output = if (display_idx < i.outputs.count())
-        i.outputs.keys()[0]
+        i.outputs.keys()[display_idx]
     else
         @panic("display idx > i.outputs.count");
 
