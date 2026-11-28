@@ -134,7 +134,7 @@ pub fn pushChunk(vs: *VideoStream, seq: u32, body: []u8) void {
         return;
     };
     vs.packet_buffer.receiveChunk(vs.core.io, vs.core.gpa, seq, video_header, video_data) catch |err| switch (err) {
-        error.OutOfMemory => @panic("oom MLUGG"),
+        error.OutOfMemory => std.process.fatal("oom", .{}),
         error.AlreadyReported => {},
     };
 }
@@ -178,23 +178,23 @@ fn videoThreadFallible(vs: *VideoStream) !void {
             defer vs.packet_buffer.releasePacket(packet);
 
             if (maybe_keyframe_pts) |*keyframe_pts| {
-                switch (correction) {
-                    .read_faster => keyframe_pts.* = keyframe_pts.addDuration(.fromMilliseconds(-1)),
-                    .read_slower => keyframe_pts.* = keyframe_pts.addDuration(.fromMilliseconds(1)),
-                    .ideal => {},
-                }
+                const ms_shift: i8 = switch (correction) {
+                    .read_faster => -2,
+                    .none => 0,
+                    .read_slower => 2,
+                };
+                keyframe_pts.* = keyframe_pts.addDuration(.fromMilliseconds(ms_shift));
             }
 
             if (packet.seq != last_seq + 1) {
                 log.warn("sequence jumped {d} -> {d}, restarting from next keyframe", .{ last_seq, packet.seq });
                 maybe_keyframe_pts = null;
             }
-
             last_seq = packet.seq;
 
             if (maybe_keyframe_pts == null and !packet.keyframe) {
-                // We are waiting for a keyframe to resume presentation. This is not a keyframe, so
-                // it's useless to us.
+                // We missed one or more packets so are now waiting for a keyframe before resuming
+                // presentation. This is not a keyframe, so it's useless to us.
                 log.debug("skipping non-keyframe", .{});
                 continue;
             }

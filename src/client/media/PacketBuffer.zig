@@ -1,8 +1,6 @@
 const PacketBuffer = @This();
 
-const target_buffered_len = 4; // MLUGG TODO
-
-const packets_len = 16;
+const packets_len = 64;
 const max_chunk_len = awebo.protocol.media.Video.data_per_chunk;
 
 const PacketIndex = @Int(.unsigned, std.math.log2(packets_len));
@@ -17,6 +15,9 @@ packets: [packets_len]Packet,
 state: std.atomic.Value(State),
 
 oldest_wip_seq: u32,
+
+recent_ready_lens: [64]PacketsLen,
+target_ready_len: PacketsLen,
 
 comptime {
     // MLUGG HACK: disable zig fmt
@@ -50,6 +51,8 @@ pub const init: PacketBuffer = .{
         .buf = &.{},
     }),
     .oldest_wip_seq = 0,
+    .recent_ready_lens = @splat(0),
+    .target_ready_len = 1,
 };
 
 pub fn deinit(pb: *PacketBuffer, gpa: Allocator) void {
@@ -68,7 +71,7 @@ pub const Packet = struct {
     last_chunk_len: u16,
     chunk_bits: []u8,
     buf: []u8,
-    
+
     pub fn slice(p: *const Packet) []const u8 {
         assert(p.seq != 0);
         assert(p.num_pending_chunks == 0);
@@ -159,7 +162,7 @@ pub fn receiveChunk(
         // Old packet, ignore it.
         return;
     }
-    log.debug(
+    if (false) log.debug(
         "recv seq {d} chunk {d}/{d}",
         .{seq, video_header.chunk_id,video_header.total_chunks},
     );
@@ -266,10 +269,20 @@ pub fn receiveChunk(
     }
 }
 
-pub const Correction = enum { read_faster, ideal, read_slower };
+pub const Correction = enum {
+    read_slower,
+    none,
+    read_faster,
+};
 pub fn acquirePacket(pb: *PacketBuffer, io: Io) Io.Cancelable!struct { *Packet, Correction } {
-    var need_ready_len: PacketsLen = 1;
     var prev_state = pb.state.load(.monotonic);
+
+    @memmove(
+        pb.recent_ready_lens[1..],
+        pb.recent_ready_lens[0..pb.recent_ready_lens.len - 1],
+    );
+    pb.recent_ready_lens[0] = prev_state.ready_len;
+
     while (true) {
         assert(!prev_state.first_ready_locked);
         // If the reader has been starved of packets, wait for the first 2 or 3 to be ready, so that we
@@ -277,7 +290,7 @@ pub fn acquirePacket(pb: *PacketBuffer, io: Io) Io.Cancelable!struct { *Packet, 
         if (prev_state.notify_ready) {
             try io.futexWait(State, &pb.state.raw, prev_state);
             prev_state = pb.state.load(.monotonic);
-        } else if (prev_state.ready_len < need_ready_len) {
+        } else if (prev_state.ready_len == 0) {
             if (pb.state.cmpxchgWeak(prev_state, .{
                 .ready_start = prev_state.ready_start,
                 .ready_len = prev_state.ready_len,
@@ -287,9 +300,7 @@ pub fn acquirePacket(pb: *PacketBuffer, io: Io) Io.Cancelable!struct { *Packet, 
                 prev_state = new_state;
             } else {
                 prev_state.notify_ready = true;
-                // If we're waiting for new packets anyway, take the opportunity to try and synchronize ourself.
-                need_ready_len = target_buffered_len;
-                log.warn("buffering packets back up to ready_len={d}", .{need_ready_len});
+                log.warn("no packets buffered, waiting", .{});
             }
         } else {
             if (pb.state.cmpxchgWeak(prev_state, .{
@@ -306,15 +317,51 @@ pub fn acquirePacket(pb: *PacketBuffer, io: Io) Io.Cancelable!struct { *Packet, 
     }
     const packet = &pb.packets[prev_state.ready_start];
     assert(packet.seq != 0);
-    log.debug(
-        "packet seq={d}{s}",
-        .{ packet.seq, if(packet.keyframe) " (keyframe)" else "" },
-    );
-    return switch (std.math.order(prev_state.ready_len, target_buffered_len)) {
-        .gt => .{ packet, .read_faster },
-        .eq => .{ packet, .ideal },
-        .lt => .{ packet, .read_slower },
+
+    const avg_delta: f32, const cur_delta: f32 = deltas: {
+        var avg_ready_len: f32 = 0.0;
+        for (pb.recent_ready_lens) |ready_len| avg_ready_len += ready_len;
+        avg_ready_len /= pb.recent_ready_lens.len;
+
+        var stddev: f32 = 0.0;
+        for (pb.recent_ready_lens) |ready_len| {
+            stddev += std.math.pow(f32, avg_ready_len - @as(f32, ready_len), 2.0);
+        }
+        stddev *= @as(f32, 1.0) / (pb.recent_ready_lens.len - 1);
+        stddev = @sqrt(stddev);
+
+        // ~95% of packets will fall within two standard deviations, so that seems like a good
+        // estimate (clamped to a reasonable range). To avoid constantly changing our target and
+        // therefore introducing jitter in the reader, we'll only apply this target if it differs
+        // from the existing one by a non-trivial amount.
+        const candidate: PacketsLen = @ceil(std.math.clamp(2 * stddev, 1, @divExact(packets_len, 2)));
+        if (candidate < pb.target_ready_len - 1 or
+            candidate > pb.target_ready_len or
+            (candidate == 1 and pb.target_ready_len > 1))
+        {
+            pb.target_ready_len = candidate;
+            log.debug("new target_ready_len is {d}", .{pb.target_ready_len});
+        }
+
+        log.debug("avg_ready_len={d:.2}; stddev={d:.2}; target_ready_len={d}", .{
+            avg_ready_len, stddev, pb.target_ready_len,
+        });
+
+        break :deltas .{
+            avg_ready_len - @as(f32, pb.target_ready_len),
+            @as(f32, pb.recent_ready_lens[0]) - @as(f32, pb.target_ready_len),
+        };
     };
+    const correction: Correction = c: {
+        if (avg_delta < -0.5 and cur_delta < -0.5) break :c .read_slower;
+        if (avg_delta > 0.5 and cur_delta > 0.5) break :c .read_faster;
+        break :c .none;
+    };
+    log.debug("packet seq={d}{s}; {d} ready packets (target {d}); suggesting correction '{t}'", .{
+        packet.seq, if (packet.keyframe) " (keyframe)" else "", prev_state.ready_len, pb.target_ready_len, correction,
+    });
+
+    return .{ packet, correction };
 }
 pub fn releasePacket(pb: *PacketBuffer, packet: *Packet) void {
     packet.seq = 0;
