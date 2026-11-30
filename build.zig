@@ -295,9 +295,21 @@ pub fn setupGui(
     if (b.systemIntegrationOption("ffmpeg", .{ .default = true })) {
         gui.root_module.linkSystemLibrary("avutil", .{
             .needed = true,
+            .preferred_link_mode = switch (target.result.os.tag) {
+                //error: failed to parse TBD file: UnexpectedToken
+                //note: while parsing /usr/local/lib/libavutil.dylib
+                .macos => .static,
+                else => .dynamic,
+            },
         });
         gui.root_module.linkSystemLibrary("avcodec", .{
             .needed = true,
+            .preferred_link_mode = switch (target.result.os.tag) {
+                //error: failed to parse TBD file: UnexpectedToken
+                //note: while parsing /usr/local/lib/libavcodec.dylib
+                .macos => .static,
+                else => .dynamic,
+            },
         });
 
         switch (target.result.os.tag) {

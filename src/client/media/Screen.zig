@@ -168,7 +168,7 @@ pub fn framePush(sc: *ScreenCapture, frame: *Frame, delta_from_start_ms: u64) ca
         const delta: u32 = @intCast(delta_from_start_ms - sc.last_keyframe_ms);
         const keyframe = extradata.len > 0;
         if (keyframe) sc.last_keyframe_ms = delta_from_start_ms;
-        sc.encodedVideoFramePush(packet, extradata, delta);
+        sc.compressedFramePush(packet, extradata, delta);
     }
     if (sc.frameSwap(frame)) |old| {
         std.log.debug("gui thread dropped a frame!", .{});
@@ -185,7 +185,7 @@ fn frameSwap(sc: *ScreenCapture, new: ?*Frame) ?*Frame {
     return sc.new_frame.swap(new, .acq_rel);
 }
 
-pub fn encodedVideoFramePush(
+pub fn compressedFramePush(
     sc: *ScreenCapture,
     data: []const u8,
     extradata: []const u8,

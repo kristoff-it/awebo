@@ -297,7 +297,7 @@ RawImage frameGetImage(CVPixelBufferRef pixelBuffer) {
   }
 }
 
-void frameDeinit(CVPixelBufferRef pixelBuffer) {
+void frameRelease(CVPixelBufferRef pixelBuffer) {
   CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
   CVPixelBufferRelease(pixelBuffer);
 }

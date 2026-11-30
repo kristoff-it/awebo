@@ -14,9 +14,17 @@ __attribute__((weak)) void aweboWebcamUpsert(void *userdata, const char *id,
   __builtin_unreachable();
 }
 
-CVPixelBufferRef aweboWebcamSwapFrame(void *, CVPixelBufferRef);
+CVPixelBufferRef aweboWebcamFramePush(void *, CVPixelBufferRef);
 __attribute__((weak)) CVPixelBufferRef
-aweboWebcamSwapFrame(void *userdata, CVPixelBufferRef ref) {
+aweboWebcamFramePush(void *userdata, CVPixelBufferRef ref) {
+  __builtin_unreachable();
+}
+
+CVPixelBufferRef aweboWebcamCompressedFramePush(void *, const char *, UInt32,
+                                                const char *, UInt32, UInt32);
+__attribute__((weak)) CVPixelBufferRef aweboWebcamCompressedFramePush(
+    void *userdata, const char *data, UInt32 data_len, const char *extradata,
+    UInt32 extradata_len, UInt32 delta) {
   __builtin_unreachable();
 }
 
@@ -26,7 +34,8 @@ aweboWebcamSwapFrame(void *userdata, CVPixelBufferRef ref) {
 @property(strong) AVCaptureDeviceInput *videoInput;
 @property(strong) AVCaptureVideoDataOutput *videoOutput;
 @property(strong) dispatch_queue_t captureQueue;
-@property void *userdata;
+@property CMTime startTime;
+@property void *webcam_capture;
 
 @property(nonatomic, assign) VTCompressionSessionRef compressionSession;
 @property(nonatomic, assign) CMVideoCodecType selectedCodec;
@@ -35,7 +44,7 @@ aweboWebcamSwapFrame(void *userdata, CVPixelBufferRef ref) {
 @implementation WebcamCaptureManager
 
 // MARK: - Lifecycle
-void *webcamCaptureManagerInit() {
+void *webcamCaptureManagerInit(void *zig_interface) {
   NSLog(@"creating webcam capture manager");
   WebcamCaptureManager *manager = [[WebcamCaptureManager alloc] init];
   manager.captureQueue =
@@ -49,7 +58,6 @@ void *webcamCaptureManagerInit() {
 #import <VideoToolbox/VideoToolbox.h>
 
 void printAvailableCodecs(void) {
-  // --- Encoder codecs ---
   CFArrayRef encoders = NULL;
   VTCopyVideoEncoderList(NULL, &encoders);
 
@@ -92,9 +100,9 @@ void webcamCaptureManagerDeinit(void *ptr) {
 }
 
 // MARK: - Device Enumeration
-void webcamDiscoverDevicesAndListen(void *ptr, void *userdata) {
+void webcamDiscoverDevicesAndListen(void *ptr, void *webcam_capture) {
   WebcamCaptureManager *manager = (__bridge WebcamCaptureManager *)ptr;
-  manager.userdata = userdata;
+  manager.webcam_capture = webcam_capture;
 
   // Register for device connection/disconnection notifications
   [[NSNotificationCenter defaultCenter]
@@ -125,7 +133,7 @@ void webcamDiscoverDevicesAndListen(void *ptr, void *userdata) {
 
   for (int i = 0; i < devices.count; i++) {
     AVCaptureDevice *device = devices[i];
-    aweboWebcamUpsert(userdata, [device.uniqueID UTF8String],
+    aweboWebcamUpsert(webcam_capture, [device.uniqueID UTF8String],
                       [device.localizedName UTF8String], device.isConnected);
   }
 }
@@ -138,7 +146,7 @@ void webcamDiscoverDevicesAndListen(void *ptr, void *userdata) {
     return;
 
   NSLog(@"Device connected: %@ (%@)", device.localizedName, device.uniqueID);
-  aweboWebcamUpsert(self.userdata, [device.uniqueID UTF8String],
+  aweboWebcamUpsert(self.webcam_capture, [device.uniqueID UTF8String],
                     [device.localizedName UTF8String], device.isConnected);
 }
 
@@ -148,7 +156,7 @@ void webcamDiscoverDevicesAndListen(void *ptr, void *userdata) {
     return;
 
   NSLog(@"Device disconnected: %@ (%@)", device.localizedName, device.uniqueID);
-  aweboWebcamUpsert(self.userdata, [device.uniqueID UTF8String],
+  aweboWebcamUpsert(self.webcam_capture, [device.uniqueID UTF8String],
                     [device.localizedName UTF8String], device.isConnected);
 }
 
@@ -225,14 +233,14 @@ bool webcamStartCapture(void *manager, const char *deviceID, int width,
     int num = number.intValue;
     if (num > 100) {
       char *str = (char *)(&num);
-      NSLog(@"codec: [%.4s]", str);
+      NSLog(@"pixelformat: [%.4s]", str);
     }
   }
 
   self.videoOutput.videoSettings =
       @{(id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)};
 
-  // Don't drop frames if processing is slow (or set to YES to drop)
+  // Discard late frames, we need to keep up with realtime
   self.videoOutput.alwaysDiscardsLateVideoFrames = YES;
 
   // Set delegate for receiving frames
@@ -254,7 +262,10 @@ bool webcamStartCapture(void *manager, const char *deviceID, int width,
 
     for (AVCaptureDeviceFormat *format in device.formats) {
       for (AVFrameRateRange *range in format.videoSupportedFrameRateRanges) {
-        if (range.maxFrameRate >= fps && range.minFrameRate <= fps) {
+        NSLog(@"supported framerate range: [%f - %f]", range.minFrameRate,
+              range.maxFrameRate);
+        if (range.maxFrameRate >= (fps - 0.01) &&
+            range.minFrameRate <= (fps + 0.01)) {
           bestFormat = format;
           bestFrameRateRange = range;
           break;
@@ -266,8 +277,8 @@ bool webcamStartCapture(void *manager, const char *deviceID, int width,
 
     if (bestFormat) {
       device.activeFormat = bestFormat;
-      device.activeVideoMinFrameDuration = CMTimeMake(1, fps);
-      device.activeVideoMaxFrameDuration = CMTimeMake(1, fps);
+      device.activeVideoMinFrameDuration = bestFrameRateRange.minFrameDuration;
+      device.activeVideoMaxFrameDuration = bestFrameRateRange.maxFrameDuration;
       NSLog(@"Set frame rate to %d fps", fps);
     } else {
       NSLog(@"Device doesn't support %d fps, using default", fps);
@@ -344,11 +355,7 @@ void webcamStopCapture(void *manager) {
 // MARK: - Frame Processing (reuses your existing functions)
 - (void)processVideoFrame:(CVPixelBufferRef)pixelBuffer {
   CVPixelBufferRetain(pixelBuffer);
-  CVPixelBufferRef dropped_frame =
-      aweboWebcamSwapFrame(self.userdata, pixelBuffer);
-  if (dropped_frame) {
-    CVPixelBufferRelease(dropped_frame);
-  }
+  aweboWebcamFramePush(self.webcam_capture, pixelBuffer);
 }
 
 // MARK: - Camera Permissions
@@ -393,15 +400,14 @@ void webcamRequestPermission(void (*callback)(bool granted)) {
     return;
   }
 
-  // ── Common properties ──────────────────────────────────────────────────
   // Real-time encoding priority
   VTSessionSetProperty(_compressionSession, kVTCompressionPropertyKey_RealTime,
                        kCFBooleanTrue);
 
-  // Constant bitrate ~8 Mbps
+  // Constant bitrate ~3 Mbps
   VTSessionSetProperty(_compressionSession,
                        kVTCompressionPropertyKey_AverageBitRate,
-                       (__bridge CFTypeRef) @(8000000));
+                       (__bridge CFTypeRef) @(3000000));
 
   // Keyframe interval (2 seconds at 30fps)
   VTSessionSetProperty(_compressionSession,
@@ -414,22 +420,21 @@ void webcamRequestPermission(void (*callback)(bool granted)) {
       kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
       kCFBooleanTrue);
 
-  // ── Codec-specific properties ──────────────────────────────────────────
   if (isHEVC) {
-    // Main profile for broad compatibility
-    VTSessionSetProperty(_compressionSession,
-                         kVTCompressionPropertyKey_ProfileLevel,
-                         kVTProfileLevel_HEVC_Main_AutoLevel);
+    // TODO
+    // VTSessionSetProperty(_compressionSession,
+    //                      kVTCompressionPropertyKey_ProfileLevel,
+    //                      kVTProfileLevel_HEVC_Main_AutoLevel);
   } else {
-    // High profile for H.264
-    VTSessionSetProperty(_compressionSession,
-                         kVTCompressionPropertyKey_ProfileLevel,
-                         kVTProfileLevel_H264_High_AutoLevel);
-
-    // Enable B-frames for better compression
+    // No B-frames
     VTSessionSetProperty(_compressionSession,
                          kVTCompressionPropertyKey_AllowFrameReordering,
-                         kCFBooleanTrue);
+                         kCFBooleanFalse);
+    // fast encoding
+    VTSessionSetProperty(
+        _compressionSession,
+        kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+        kCFBooleanTrue);
   }
 
   status = VTCompressionSessionPrepareToEncodeFrames(_compressionSession);
@@ -441,11 +446,12 @@ void webcamRequestPermission(void (*callback)(bool granted)) {
 }
 
 - (CMVideoCodecType)bestAvailableCodec {
-  if (@available(macOS 10.13, *)) {
-    if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
-      return kCMVideoCodecType_HEVC;
-    }
-  }
+  // Temporarily disabled to have all clients use h264
+  // if (@available(macOS 10.13, *)) {
+  //   if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
+  //     return kCMVideoCodecType_HEVC;
+  //   }
+  // }
 
   NSLog(@"H.265 HW encoder unavailable, falling back to H.264");
   return kCMVideoCodecType_H264;
@@ -461,6 +467,8 @@ static void EncodedFrameCallback(void *outputCallbackRefCon,
   }
 
   BOOL isKeyFrame = NO;
+  NSData *extradata = NULL;
+
   CFArrayRef attachments =
       CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
   if (attachments && CFArrayGetCount(attachments) > 0) {
@@ -468,10 +476,9 @@ static void EncodedFrameCallback(void *outputCallbackRefCon,
     CFBooleanRef notSync =
         CFDictionaryGetValue(attachment, kCMSampleAttachmentKey_NotSync);
     isKeyFrame = (notSync == NULL || !CFBooleanGetValue(notSync));
+    extradata = GetExtraData(sampleBuffer);
   }
 
-  // ── Consume encoded data here ──────────────────────────────────────────
-  // e.g. write to file, send over network, mux into container, etc.
   CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
   size_t totalLength = 0;
   char *dataPointer = NULL;
@@ -479,5 +486,53 @@ static void EncodedFrameCallback(void *outputCallbackRefCon,
 
   NSLog(@"%@ frame encoded, size: %zu bytes", isKeyFrame ? @" Key" : @"  Delta",
         totalLength);
+
+  WebcamCaptureManager *self =
+      (__bridge WebcamCaptureManager *)outputCallbackRefCon;
+
+  CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+  UInt64 delta_from_start = 0;
+  if (self.startTime.value == 0) {
+    self.startTime = pts;
+    delta_from_start = 33;
+  } else {
+    CMTime kf = self.startTime;
+    double d = (double)(pts.value - kf.value) * 1000 / pts.timescale;
+    delta_from_start += round(d);
+  }
+
+  if (isKeyFrame) {
+    self.startTime = pts;
+  }
+
+  if (isKeyFrame) {
+    aweboWebcamCompressedFramePush(self.webcam_capture, dataPointer,
+                                   totalLength, extradata.bytes,
+                                   extradata.length, delta_from_start);
+  } else {
+    aweboWebcamCompressedFramePush(self.webcam_capture, dataPointer,
+                                   totalLength, "", 0, delta_from_start);
+  }
+}
+
+static NSData *GetExtraData(CMSampleBufferRef sampleBuffer) {
+  CMFormatDescriptionRef format =
+      CMSampleBufferGetFormatDescription(sampleBuffer);
+
+  if (!format)
+    return nil;
+
+  CFDictionaryRef atoms = CMFormatDescriptionGetExtension(
+      format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+
+  if (!atoms)
+    return nil;
+
+  CFDataRef avcC = CFDictionaryGetValue(atoms, CFSTR("avcC"));
+
+  if (!avcC)
+    return nil;
+
+  return [(__bridge NSData *)avcC copy];
 }
 @end

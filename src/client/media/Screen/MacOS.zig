@@ -16,9 +16,9 @@ pub const Interface = opaque {
     }
 
     pub const MacOsFrame = opaque {
-        extern fn frameDeinit(*MacOsFrame) void;
-        pub fn deinit(f: *MacOsFrame) void {
-            frameDeinit(f);
+        extern fn frameRelease(*MacOsFrame) void;
+        pub fn release(f: *MacOsFrame) void {
+            frameRelease(f);
         }
 
         pub const RawImage = extern struct {

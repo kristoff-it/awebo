@@ -7,7 +7,7 @@ const awebo = @import("../../awebo.zig");
 const Core = @import("../Core.zig");
 const ScreenCapture = @import("Screen.zig");
 const PacketRing = @import("packet_ring.zig").PacketRing;
-const MacOsInterface = @import("Webcam/MacOs.zig").Interface;
+const MacOsInterface = @import("Webcam/MacOs.zig");
 const LinuxInterface = @import("Webcam/Linux.zig");
 const log = std.log.scoped(.webcam_capture);
 
@@ -24,7 +24,7 @@ devices: std.StringArrayHashMapUnmanaged(Device) = .empty,
 /// stream, if desireable. The application can ignore this value, in which
 /// case the OS is expected to clean it up but, if used, the client is
 /// expected to:
-/// 1. call swapFrame() to swap the value with null
+/// 1. call frameSwap() to swap the value with null
 /// 2. if it got a new frame, quickly copy pixel data out and call deinit.
 new_frame: std.atomic.Value(?*Frame) = .init(null),
 
@@ -35,7 +35,7 @@ sequence: u32 = 0,
 
 /// Os interface
 os: switch (builtin.target.os.tag) {
-    .macos => *MacOsInterface,
+    .macos => MacOsInterface,
     .linux => LinuxInterface,
     else => *DummyInterface,
 },
@@ -111,6 +111,10 @@ pub fn stopCapture(wc: *WebcamCapture) void {
 
 pub fn framePull(sc: *WebcamCapture) ?*Frame {
     return sc.frameSwap(null);
+}
+
+pub fn framePushC(sc: *WebcamCapture, new: ?*Frame) callconv(.c) void {
+    sc.framePush(new);
 }
 
 pub fn framePush(sc: *WebcamCapture, new: ?*Frame) void {

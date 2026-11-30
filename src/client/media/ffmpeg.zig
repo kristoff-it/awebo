@@ -82,12 +82,8 @@ const candidates: struct {
             // .{ .name = "hevc_videotoolbox", .kind = .hevc, .pix_fmt = c.AV_PIX_FMT_NV12 },
             // .{ .name = "h264_videotoolbox", .kind = .h264, .pix_fmt = c.AV_PIX_FMT_NV12 },
             // .{ .name = "hevc_videotoolbox", .kind = .hevc, .pix_fmt = c.AV_PIX_FMT_VIDEOTOOLBOX },
-            // .{ .name = "h264_videotoolbox", .kind = .h264, .pix_fmt = c.AV_PIX_FMT_VIDEOTOOLBOX },
+            .{ .name = "h264_videotoolbox", .kind = .h264, .pix_fmt = c.AV_PIX_FMT_VIDEOTOOLBOX },
             // No fallback, all supported macOS devices should have at least one of these available.
-
-            // We're temporarily only using h264 software until we figure out how to display
-            // DMA textures via DVUI.
-            .{ .name = "libx264", .software = true, .kind = .h264, .pix_fmt = c.AV_PIX_FMT_NV12 },
         },
     },
     .linux, .windows => .{
