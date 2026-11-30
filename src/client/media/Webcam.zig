@@ -98,9 +98,9 @@ pub fn discoverDevicesAndListen(wc: *WebcamCapture) void {
 
 pub fn startCapture(wc: *WebcamCapture) !awebo.protocol.media.Format {
     const device = if (wc.selected) |s| wc.devices.getPtr(s) else null;
-    try wc.os.startCapture(device, 1920, 1080, 30);
+    try wc.os.startCapture(device, 1280, 720, 30);
     return .{
-        .config = .{ .fps = 30, .width = 1920, .height = 1080 },
+        .config = .{ .fps = 30, .width = 1280, .height = 720 },
         .codec = .h264,
     };
 }
