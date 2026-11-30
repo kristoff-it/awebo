@@ -19,13 +19,6 @@ oldest_wip_seq: u32,
 recent_ready_lens: [64]PacketsLen,
 target_ready_len: PacketsLen,
 
-comptime {
-    // MLUGG HACK: disable zig fmt
-    if (false) {
-        _ = 1 orelse 2 catch 3;
-    }
-}
-
 const State = packed struct(u32) {
     ready_start: PacketIndex,
     ready_len: PacketsLen,
@@ -178,11 +171,10 @@ pub fn receiveChunk(
                 };
             }
 
-            // MLUGG TODO: the problem could be many things (e.g. earlier packet was missing chunks)
-            // so we should detect the actual case we're in and try to be smart
-            //
-            // We're receiving packets faster than they're being processed! Drop all packets which
-            // are currently ready and start all wip packets over from this seq.
+            // The buffer is full but either we still haven't completed the oldest packet or the
+            // reader thread is running behind. Give up by clearing the buffer and starting over
+            // from the new seq. TODO: we should be smarter than this! e.g. allow the reader to
+            // process partial packets, and only drop the seqs we need to.
             if (pb.state.cmpxchgWeak(prev_state, .{
                 .ready_start = prev_state.ready_start,
                 .ready_len = @intFromBool(prev_state.first_ready_locked),
@@ -197,7 +189,7 @@ pub fn receiveChunk(
             const wip_len = @as(PacketsLen, packets_len) - @intFromBool(prev_state.first_ready_locked);
 
             log.warn(
-                "reader thread running behind (got seq {d} while oldest_wip_seq is {d}); dropping all buffered packets",
+                "too many incomplete or unprocessed packets (got seq {d} while oldest_wip_seq is {d}); dropping all buffered packets",
                 .{seq, pb.oldest_wip_seq},
             );
 
@@ -285,8 +277,6 @@ pub fn acquirePacket(pb: *PacketBuffer, io: Io) Io.Cancelable!struct { *Packet, 
 
     while (true) {
         assert(!prev_state.first_ready_locked);
-        // If the reader has been starved of packets, wait for the first 2 or 3 to be ready, so that we
-        // can handle some jitter.
         if (prev_state.notify_ready) {
             try io.futexWait(State, &pb.state.raw, prev_state);
             prev_state = pb.state.load(.monotonic);
@@ -340,10 +330,10 @@ pub fn acquirePacket(pb: *PacketBuffer, io: Io) Io.Cancelable!struct { *Packet, 
             (candidate == 1 and pb.target_ready_len > 1))
         {
             pb.target_ready_len = candidate;
-            log.debug("new target_ready_len is {d}", .{pb.target_ready_len});
+            log.debug("now targeting {d} buffered frames", .{pb.target_ready_len});
         }
 
-        log.debug("avg_ready_len={d:.2}; stddev={d:.2}; target_ready_len={d}", .{
+        if (false) log.debug("avg_ready_len={d:.2}; stddev={d:.2}; target_ready_len={d}", .{
             avg_ready_len, stddev, pb.target_ready_len,
         });
 
