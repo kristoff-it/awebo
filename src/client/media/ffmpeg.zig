@@ -120,6 +120,9 @@ pub const Encoder = struct {
     packet: *c.AVPacket,
 
     pub fn init(lossless: bool, config: media.Config) !Encoder {
+        // disable logging from ffmpeg
+        c.av_log_set_level(c.AV_LOG_FATAL);
+
         const list = if (lossless)
             candidates.lossless
         else
@@ -225,8 +228,6 @@ pub const Encoder = struct {
                 _ = c.av_opt_set(ctx.priv_data, "tune", "zerolatency", 0);
             }
             // ctx.color_range = c.AVCOL_RANGE_JPEG;
-
-            // _ = c.av_opt_set_int(ctx, "loglevel", c.AV_LOG_FATAL, 0);
 
             if (c.avcodec_open2(ctx, codec, null) < 0) {
                 log.debug("unable to open codec '{s}', skipping", .{candidate.name});

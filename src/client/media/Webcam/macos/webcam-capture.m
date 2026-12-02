@@ -484,8 +484,9 @@ static void EncodedFrameCallback(void *outputCallbackRefCon,
   char *dataPointer = NULL;
   CMBlockBufferGetDataPointer(block, 0, NULL, &totalLength, &dataPointer);
 
-  NSLog(@"%@ frame encoded, size: %zu bytes", isKeyFrame ? @" Key" : @"  Delta",
-        totalLength);
+  // NSLog(@"%@ frame encoded, size: %zu bytes", isKeyFrame ? @" Key" : @"
+  // Delta",
+  //       totalLength);
 
   WebcamCaptureManager *self =
       (__bridge WebcamCaptureManager *)outputCallbackRefCon;
