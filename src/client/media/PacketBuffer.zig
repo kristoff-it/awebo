@@ -1,372 +1,545 @@
 const PacketBuffer = @This();
 
-const packets_len = 64;
-const max_chunk_len = awebo.protocol.media.Video.data_per_chunk;
-
-const PacketIndex = @Int(.unsigned, std.math.log2(packets_len));
-const PacketsLen = @Int(.unsigned, std.math.log2(packets_len) + 1);
+/// This must be quite large, because it holds not only packets whose payloads we are currently
+/// buffering, but also information about previous packets so that we can determine network
+/// conditions. We want this to hold approximately a couple of seconds' worth of data so that our
+/// averages aren't too noisy but we still respond to network condition changes in a timely manner.
+const packet_buffer_len = 256;
 
 comptime {
-    assert(std.math.isPowerOfTwo(packets_len));
+    assert(std.math.isPowerOfTwo(packet_buffer_len));
+}
+const PacketIndex = @Int(.unsigned, std.math.log2_int(u16, packet_buffer_len));
+
+max_chunk_len: usize,
+max_buffered_duration: Io.Duration,
+
+mutex: Io.Mutex,
+new_chunk: Io.Condition,
+
+head: PacketIndex,
+head_seq: u32,
+
+last_target_update: ?Io.Timestamp,
+target_buffered_duration: Io.Duration,
+inter_packet_delta: Io.Duration,
+
+packets: [packet_buffer_len]Packet,
+submitted_buf: []u8,
+
+fn updateTarget(pb: *PacketBuffer, io: Io) void {
+    var inter_packet_deltas_buf: [packet_buffer_len * 2]Io.Duration = undefined;
+    var inter_packet_deltas: std.ArrayList(Io.Duration) = .initBuffer(&inter_packet_deltas_buf);
+
+    var intra_keyframe_deltas_buf: [packet_buffer_len * 2]Io.Duration = undefined;
+    var intra_keyframe_deltas: std.ArrayList(Io.Duration) = .initBuffer(&intra_keyframe_deltas_buf);
+
+    var maybe_prev: ?*Packet = null;
+    var index = pb.head +% 1; // potentially the oldest
+    // First we loop over the *old* packets in `pb.packets`. Some of these have been overwritten
+    // with newer packets by now, but the old ones which we still have records of contain pretty
+    // accurate timing information.
+    while (index != pb.head) : (index +%= 1) {
+        const cur = &pb.packets[index];
+        if (cur.seq == 0 or cur.seq >= pb.head_seq) continue;
+
+        // This is an old packet!
+
+        if (maybe_prev) |prev| {
+            if (cur.seq < prev.seq) {
+                // This can rarely happen when packets are missed in a specific sequence.
+                continue;
+            }
+            const delta_ns = @max(prev.timestamps.start.durationTo(cur.timestamps.start).toNanoseconds(), 0);
+            // These packets might have sequence numbers separated by more than 1 if we have started
+            // to receive a future packet out of order.
+            const num_packets = cur.seq - prev.seq;
+            inter_packet_deltas.appendAssumeCapacity(.fromNanoseconds(delta_ns / num_packets));
+        }
+
+        const received_chunks = cur.num_chunks - cur.num_pending_chunks;
+        if (cur.keyframe and received_chunks > 1) {
+            const ns_for_current = @max(cur.timestamps.start.durationTo(cur.timestamps.chunk).toNanoseconds(), 0);
+            const ns_for_all = ns_for_current / received_chunks * cur.num_chunks;
+            intra_keyframe_deltas.appendAssumeCapacity(.fromNanoseconds(ns_for_all));
+        }
+
+        maybe_prev = cur;
+    }
+    // The next loop will look at the *new* packets in `pb.packets`. Since these are more likely to
+    // have chunks we haven't received yet, we won't consider their intra-packet deltas.
+    assert(index == pb.head);
+    while (index != pb.head -% 1) : (index +%= 1) {
+        const cur = &pb.packets[index];
+        if (cur.seq == 0 or cur.seq < pb.head_seq) continue;
+
+        // This is a new packet!
+
+        if (maybe_prev) |prev| {
+            if (cur.seq < prev.seq) {
+                // This can rarely happen when specific packets are missed.
+                continue;
+            }
+            const delta_ns = @max(prev.timestamps.start.durationTo(cur.timestamps.start).toNanoseconds(), 0);
+            // These packets might have sequence numbers separated by more than 1 if we have started
+            // to receive a future packet out of order.
+            const num_packets = cur.seq - prev.seq;
+            inter_packet_deltas.appendAssumeCapacity(.fromNanoseconds(delta_ns / num_packets));
+        }
+
+        const received_chunks = cur.num_chunks - cur.num_pending_chunks;
+        if (cur.keyframe and received_chunks > 1) {
+            const ns_for_current = @max(cur.timestamps.start.durationTo(cur.timestamps.chunk).toNanoseconds(), 0);
+            const ns_for_all = ns_for_current / received_chunks * cur.num_chunks;
+            intra_keyframe_deltas.appendAssumeCapacity(.fromNanoseconds(ns_for_all));
+        }
+
+        maybe_prev = cur;
+    }
+
+    // Timing information collected, now for some maths! We'll compute the mean and standard
+    // deviation of the inter-packet and inter-chunk deltas. (The following floating-point
+    // variables store nanosecond durations.)
+
+    var inter_packet_delta_avg: f32 = 0.0;
+    for (inter_packet_deltas.items) |delta| {
+        inter_packet_delta_avg += @floatFromInt(delta.toNanoseconds());
+    }
+    inter_packet_delta_avg /= @floatFromInt(@max(inter_packet_deltas.items.len, 1));
+
+    var intra_keyframe_delta_avg: f32 = 0.0;
+    for (intra_keyframe_deltas.items) |delta| {
+        intra_keyframe_delta_avg += @floatFromInt(delta.toNanoseconds());
+    }
+    intra_keyframe_delta_avg /= @floatFromInt(@max(intra_keyframe_deltas.items.len, 1));
+
+    var inter_packet_delta_stddev: f32 = 0.0;
+    for (inter_packet_deltas.items) |delta| {
+        const delta_ns: f32 = @floatFromInt(delta.toNanoseconds());
+        inter_packet_delta_stddev += std.math.pow(f32, inter_packet_delta_avg - delta_ns, 2.0);
+    }
+    inter_packet_delta_stddev /= @floatFromInt(@max(inter_packet_deltas.items.len, 2) - 1);
+    inter_packet_delta_stddev = @sqrt(inter_packet_delta_stddev);
+
+    var intra_keyframe_delta_stddev: f32 = 0.0;
+    for (intra_keyframe_deltas.items) |delta| {
+        const delta_ns: f32 = @floatFromInt(delta.toNanoseconds());
+        intra_keyframe_delta_stddev += std.math.pow(f32, intra_keyframe_delta_avg - delta_ns, 2.0);
+    }
+    intra_keyframe_delta_stddev /= @floatFromInt(@max(intra_keyframe_deltas.items.len, 2) - 1);
+    intra_keyframe_delta_stddev = @sqrt(intra_keyframe_delta_stddev);
+
+    // We want to ensure that each packet is read only after we have known about it for around as
+    // long as is necessary to receive all of its chunks. Assuming jitter approximately follows a
+    // normal distribution, we should be able to fully receive ~98% of keyframes within two standard
+    // deviations of the average keyframe duration (98% rather than 95% because keyframes received
+    // *faster* than this range are also fine, it's only *slower* keyframes we miss).
+    var target_buffered_ns: u95 = @round(intra_keyframe_delta_avg + 2.0 * intra_keyframe_delta_stddev);
+
+    // There could also be jitter in when we *start* receiving each packet. Again, assuming an
+    // approximately normal distribution of jitter, we can compensate for this ~98% of the time by
+    // buffering the packet for two standard deviations (this time of the *inter*-packet delta).
+    target_buffered_ns += @round(2.0 * inter_packet_delta_stddev);
+
+    // Even on the most stable network in the world, it's probably a good idea to buffer by a single
+    // packet, in case of very rare packet loss or something.
+    target_buffered_ns = @max(target_buffered_ns, @as(u95, @round(inter_packet_delta_avg)));
+
+    target_buffered_ns = @intCast(@min(target_buffered_ns, pb.max_buffered_duration.toNanoseconds()));
+
+    pb.target_buffered_duration = .fromNanoseconds(target_buffered_ns);
+    pb.inter_packet_delta = .fromNanoseconds(@round(inter_packet_delta_avg));
+    pb.last_target_update = .now(io, .awake);
+
+    log.debug("inter-packet delta: {f} +/- {f}", .{ Io.Duration.fromNanoseconds(@round(inter_packet_delta_avg)), Io.Duration.fromNanoseconds(@round(inter_packet_delta_stddev)) });
+    log.debug("intra-keyframe delta: {f} +/- {f}", .{ Io.Duration.fromNanoseconds(@round(intra_keyframe_delta_avg)), Io.Duration.fromNanoseconds(@round(intra_keyframe_delta_stddev)) });
+    log.debug("target buffer duration: {f}", .{pb.target_buffered_duration});
 }
 
-packets: [packets_len]Packet,
+pub fn init(max_chunk_len: usize, max_buffered_duration: Io.Duration) PacketBuffer {
+    return .{
+        .max_chunk_len = max_chunk_len,
+        .max_buffered_duration = max_buffered_duration,
 
-state: std.atomic.Value(State),
+        .mutex = .init,
+        .new_chunk = .init,
 
-oldest_wip_seq: u32,
+        .head = 0,
+        .head_seq = 1,
 
-recent_ready_lens: [64]PacketsLen,
-target_ready_len: PacketsLen,
+        .last_target_update = null,
+        .target_buffered_duration = .zero,
+        .inter_packet_delta = .zero,
 
-const State = packed struct(u32) {
-    ready_start: PacketIndex,
-    ready_len: PacketsLen,
-    first_ready_locked: bool,
-    notify_ready: bool,
-    _: @Int(.unsigned, 32 - 2 - @bitSizeOf(PacketIndex) - @bitSizeOf(PacketsLen)) = 0,
-};
-
-pub const init: PacketBuffer = .{
-    .state = .init(.{
-        .ready_start = 0,
-        .ready_len = 0,
-        .first_ready_locked = false,
-        .notify_ready = false,
-    }),
-    .packets = @splat(.{
-        .seq = 0,
-        .keyframe = false,
-        .num_chunks = 0,
-        .num_pending_chunks = 0,
-        .last_chunk_len = 0,
-        .chunk_bits = &.{},
-        .buf = &.{},
-    }),
-    .oldest_wip_seq = 0,
-    .recent_ready_lens = @splat(0),
-    .target_ready_len = 1,
-};
+        .packets = @splat(.{
+            .seq = 0,
+            .keyframe = undefined,
+            .num_chunks = undefined,
+            .num_pending_chunks = undefined,
+            .last_chunk_len = undefined,
+            .chunk_bits = &.{},
+            .buf = &.{},
+            .timestamps = undefined,
+        }),
+        .submitted_buf = &.{},
+    };
+}
 
 pub fn deinit(pb: *PacketBuffer, gpa: Allocator) void {
-    for (&pb.packets) |*packet| {
-        gpa.free(packet.chunk_bits);
-        gpa.free(packet.buf);
+    gpa.free(pb.submitted_buf);
+    for (&pb.packets) |*p| {
+        gpa.free(p.chunk_bits);
+        gpa.free(p.buf);
     }
-    pb.* = undefined;
+}
+
+pub const SubmittedPacket = struct {
+    /// Positive value means the caller should slightly delay requesting the next packet.
+    /// Negative value means the caller should slightly speed up requesting the next packet.
+    correction: Io.Duration,
+    seq: u32,
+    keyframe: bool,
+    partial: bool,
+    payload: []const u8,
+};
+
+pub fn restartFromKeyframe(pb: *PacketBuffer, io: Io) Io.Cancelable!SubmittedPacket {
+    try pb.mutex.lock(io);
+    defer pb.mutex.unlock(io);
+
+    while (true) {
+        if (pb.packets[pb.head].seq < pb.head_seq) {
+            try pb.new_chunk.wait(io, &pb.mutex);
+            continue;
+        }
+
+        assert(pb.packets[pb.head].seq == pb.head_seq);
+
+        if (!pb.packets[pb.head].keyframe) {
+            pb.head +%= 1;
+            pb.head_seq +%= 1;
+            continue;
+        }
+
+        const keyframe_seq = pb.packets[pb.head].seq;
+        const keyframe_start = pb.packets[pb.head].timestamps.start;
+
+        // Wait for the keyframe to be fully buffered (or, in the case of packet loss, to be very
+        // old). This is necessary so that `updateTarget` can determine a reasonable value for
+        // `pb.target_buffered_duration`.
+        if (pb.packets[pb.head].num_pending_chunks > 0) {
+            const keyframe_limit = keyframe_start.addDuration(pb.max_buffered_duration);
+            if (pb.new_chunk.waitTimeout(
+                io,
+                &pb.mutex,
+                .{ .deadline = keyframe_limit.withClock(.awake) },
+            )) {
+                continue;
+            } else |err| switch (err) {
+                error.Timeout => {},
+                else => |e| return e,
+            }
+        }
+
+        // Make sure it's still the same packet; it's possible (though unlikely) that we slept so
+        // long that the buffer cycled all the way around.
+        if (pb.packets[pb.head].seq != keyframe_seq) {
+            log.warn("restart missed seq {d}; trying again", .{keyframe_seq});
+            continue;
+        }
+
+        pb.updateTarget(io);
+
+        // Since we're allowed to block for as long as we want, we're going to wait until the packet
+        // has been buffered for our target duration. We need to compensate for the fact that this
+        // packet will be processed by the caller immediately (since the caller doesn't have timing
+        // information yet), so we'll be missing the usual delay between packets, so we need to also
+        // add the inter-packet duration.
+        const keyframe_deadline = keyframe_start.addDuration(pb.target_buffered_duration).addDuration(pb.inter_packet_delta);
+        {
+            pb.mutex.unlock(io);
+            defer pb.mutex.lockUncancelable(io);
+            try Io.Timeout.sleep(.{ .deadline = keyframe_deadline.withClock(.awake) }, io);
+        }
+
+        // Make sure it's still the same packet; it's *possible* (though unlikely) that we slept so
+        // long that the buffer cycled all the way around.
+        if (pb.packets[pb.head].seq != keyframe_seq) {
+            log.warn("restart missed seq {d}; trying again", .{keyframe_seq});
+            continue;
+        }
+
+        log.debug("restart from seq {d}, targeting buffer duration of {f}", .{ keyframe_seq, pb.target_buffered_duration });
+
+        const packet = pb.nextPacketInner(io);
+        assert(packet.seq == keyframe_seq);
+        return packet;
+    }
+}
+pub fn nextPacket(
+    pb: *PacketBuffer,
+    io: Io,
+) (Io.Cancelable || error{NoPacket})!SubmittedPacket {
+    try pb.mutex.lock(io);
+    defer pb.mutex.unlock(io);
+
+    if (pb.packets[pb.head].seq < pb.head_seq) {
+        // This packet hasn't been replaced by a new one yet.
+        return error.NoPacket;
+    }
+    return pb.nextPacketInner(io);
+}
+/// Assumes that `pb.mutex` is held and that `pb.packets[pb.head]` is an unsubmitted packet.
+fn nextPacketInner(pb: *PacketBuffer, io: Io) SubmittedPacket {
+    const p = &pb.packets[pb.head];
+    pb.head +%= 1;
+    pb.head_seq +%= 1;
+    assert(p.seq != 0);
+    std.mem.swap([]u8, &p.buf, &pb.submitted_buf);
+    const payload_len = (p.num_chunks - 1) * pb.max_chunk_len + p.last_chunk_len;
+    const correction: Io.Duration = .fromNanoseconds(correction_ns: {
+        const buffered_duration = p.timestamps.start.untilNow(io, .awake);
+        const ns_from_ideal = buffered_duration.toNanoseconds() - pb.target_buffered_duration.toNanoseconds();
+        const inter_packet_ns = pb.inter_packet_delta.toNanoseconds();
+        if (ns_from_ideal >= 0 and ns_from_ideal < inter_packet_ns) {
+            break :correction_ns 0;
+        } else {
+            break :correction_ns std.math.clamp(
+                @divFloor(-ns_from_ideal, 20),
+                @divFloor(-inter_packet_ns, 5),
+                @divFloor(inter_packet_ns, 5),
+            );
+        }
+    });
+    if (correction.toNanoseconds() != 0) {
+        log.warn("out of sync; suggesting correction {f}", .{correction});
+    }
+    return .{
+        .seq = p.seq,
+        .keyframe = p.keyframe,
+        .partial = p.num_pending_chunks > 0,
+        .payload = pb.submitted_buf[0..payload_len],
+        .correction = correction,
+    };
+}
+pub fn skipOne(pb: *PacketBuffer, io: Io) Io.Cancelable!u32 {
+    const delay: Io.Duration, const seq: u32 = packet: {
+        try pb.mutex.lock(io);
+        defer pb.mutex.unlock(io);
+        const seq = pb.head_seq;
+        pb.head +%= 1;
+        pb.head_seq +%= 1;
+        break :packet .{ pb.inter_packet_delta, seq };
+    };
+    try io.sleep(delay, .awake);
+    return seq;
 }
 
 pub const Packet = struct {
+    /// If this is 0, all other fields are `undefined`, other than `chunk_bits` and `buf` which
+    /// are valid slices (although the slice contents are unspecified).
     seq: u32,
+
     keyframe: bool,
     num_chunks: u16,
     num_pending_chunks: u16,
     last_chunk_len: u16,
     chunk_bits: []u8,
     buf: []u8,
+    timestamps: struct {
+        /// When we saw the first chunk of this packet.
+        start: Io.Timestamp,
+        /// When we saw the latest chunk of this packet (includes late chunks).
+        chunk: Io.Timestamp,
+    },
 
-    pub fn slice(p: *const Packet) []const u8 {
-        assert(p.seq != 0);
-        assert(p.num_pending_chunks == 0);
-        const len = (p.num_chunks - 1) * max_chunk_len + p.last_chunk_len;
-        return p.buf[0..len];
+    fn reset(p: *Packet) void {
+        p.* = .{
+            .seq = 0,
+            .keyframe = undefined,
+            .num_chunks = undefined,
+            .num_pending_chunks = undefined,
+            .last_chunk_len = undefined,
+            .chunk_bits = p.chunk_bits,
+            .buf = p.buf,
+            .timestamps = undefined,
+        };
     }
 
-    fn insertChunk(
-        p: *Packet,
-        gpa: Allocator,
+    fn begin(p: *Packet, gpa: Allocator, opts: struct {
+        now: Io.Timestamp,
+        max_chunk_len: usize,
         seq: u32,
         keyframe: bool,
-        chunk_index: u16,
         num_chunks: u16,
-        data: []u8,
-    ) (Allocator.Error || error{
-        BadChunkHeader,
+    }) Allocator.Error!void {
+        p.* = .{
+            .seq = opts.seq,
+            .keyframe = opts.keyframe,
+            .num_chunks = opts.num_chunks,
+            .num_pending_chunks = opts.num_chunks,
+            .last_chunk_len = 0,
+            .chunk_bits = p.chunk_bits,
+            .buf = p.buf,
+            .timestamps = .{
+                .start = opts.now,
+                .chunk = opts.now,
+            },
+        };
+
+        const need_chunk_bits_len = @divCeil(opts.num_chunks, 8);
+        if (p.chunk_bits.len < need_chunk_bits_len) {
+            p.chunk_bits = try gpa.realloc(p.chunk_bits, need_chunk_bits_len);
+        }
+        @memset(p.chunk_bits[0..need_chunk_bits_len], 0);
+
+        const need_buf_len = opts.num_chunks * opts.max_chunk_len;
+        if (p.buf.len < need_buf_len) {
+            p.buf = try gpa.realloc(p.buf, need_buf_len);
+        }
+        // We zero-initialize the buffer so that if the packet is submitted incomplete we don't give
+        // actual `undefined` bytes to the media decoder.
+        @memset(p.buf[0..need_buf_len], 0);
+    }
+
+    fn recvChunk(p: *Packet, pb: *const PacketBuffer, opts: struct {
+        now: Io.Timestamp,
+        chunk_index: u16,
+        payload: []u8,
+    }) (Allocator.Error || error{
+        BadChunkIndex,
         BadChunkSize,
         DuplicateChunk,
     })!void {
-        assert(seq > 0);
-
-        if (num_chunks == 0) {
-            return error.BadChunkHeader;
-        }
-        if (chunk_index >= num_chunks) {
-            return error.BadChunkHeader;
+        if (opts.chunk_index >= p.num_chunks) {
+            return error.BadChunkIndex;
         }
 
-        if (p.seq == 0) {
-            p.seq = seq;
-            p.keyframe = keyframe;
-            p.num_chunks = num_chunks;
-            p.num_pending_chunks = num_chunks;
-            p.last_chunk_len = 0;
-
-            const need_chunk_bits_len = @divCeil(num_chunks, 8);
-            if (p.chunk_bits.len < need_chunk_bits_len) {
-                p.chunk_bits = try gpa.realloc(p.chunk_bits, need_chunk_bits_len);
-            }
-            @memset(p.chunk_bits[0..need_chunk_bits_len], 0);
-
-            const need_buf_len = num_chunks * max_chunk_len;
-            if (p.buf.len < need_buf_len) {
-                p.buf = try gpa.realloc(p.buf, need_buf_len);
-            }
-            @memset(p.buf[0..need_buf_len], undefined);
-        } else {
-            assert(p.seq == seq);
-            if (num_chunks != p.num_chunks) {
-                return error.BadChunkHeader;
-            }
-        }
-
-        const mask = @as(u8, 1) << @intCast(chunk_index % 8);
-        if ((p.chunk_bits[chunk_index / 8] & mask) != 0) {
+        const mask = @as(u8, 1) << @intCast(opts.chunk_index % 8);
+        if ((p.chunk_bits[opts.chunk_index / 8] & mask) != 0) {
             return error.DuplicateChunk;
         }
-        assert(p.num_pending_chunks > 0);
-        p.chunk_bits[chunk_index / 8] |= mask;
+        p.timestamps.chunk = opts.now;
+
+        p.chunk_bits[opts.chunk_index / 8] |= mask;
         p.num_pending_chunks -= 1;
 
-        if (chunk_index == p.num_chunks - 1) {
-            if (data.len > max_chunk_len) {
+        if (p.seq < pb.head_seq) {
+            // late chunk
+            return;
+        }
+
+        if (opts.chunk_index == p.num_chunks - 1) {
+            if (opts.payload.len > pb.max_chunk_len) {
                 return error.BadChunkSize;
             }
             assert(p.last_chunk_len == 0);
-            p.last_chunk_len = @intCast(data.len);
-            @memcpy(p.buf[chunk_index * max_chunk_len..][0..data.len], data);
+            p.last_chunk_len = @intCast(opts.payload.len);
+            @memcpy(p.buf[opts.chunk_index * pb.max_chunk_len ..][0..opts.payload.len], opts.payload);
         } else {
-            if (data.len != max_chunk_len) {
+            if (opts.payload.len != pb.max_chunk_len) {
                 return error.BadChunkSize;
             }
-            @memcpy(p.buf[chunk_index * max_chunk_len..][0..max_chunk_len], data);
+            @memcpy(p.buf[opts.chunk_index * pb.max_chunk_len ..][0..pb.max_chunk_len], opts.payload);
         }
     }
 };
 
-pub fn receiveChunk(
-    pb: *PacketBuffer,
-    io: Io,
-    gpa: Allocator,
+pub fn receiveChunk(pb: *PacketBuffer, io: Io, gpa: Allocator, opts: struct {
     seq: u32,
-    video_header: awebo.protocol.media.Video,
-    video_data: []u8,
-) (Allocator.Error || error{AlreadyReported})!void {
-    if (seq < pb.oldest_wip_seq) {
-        // Old packet, ignore it.
-        return;
-    }
-    if (false) log.debug(
-        "recv seq {d} chunk {d}/{d}",
-        .{seq, video_header.chunk_id,video_header.total_chunks},
-    );
+    keyframe: bool,
+    chunks_len: u16,
+    chunk_index: u16,
+    payload: []u8,
+}) (Allocator.Error || Io.Cancelable || error{AlreadyReported})!void {
+    try pb.mutex.lock(io);
+    defer pb.mutex.unlock(io);
 
-    const wip_start: PacketIndex, const wip_len: PacketsLen = wip: {
-        var prev_state = pb.state.load(.acquire);
-        while (true) {
-            {
-                const wip_len = @as(PacketsLen, packets_len) - prev_state.ready_len;
-                if (seq - pb.oldest_wip_seq < wip_len) break :wip .{
-                    @truncate(prev_state.ready_start +% prev_state.ready_len),
-                    wip_len,
-                };
-            }
+    const now: Io.Timestamp = .now(io, .awake);
 
-            // The buffer is full but either we still haven't completed the oldest packet or the
-            // reader thread is running behind. Give up by clearing the buffer and starting over
-            // from the new seq. TODO: we should be smarter than this! e.g. allow the reader to
-            // process partial packets, and only drop the seqs we need to.
-            if (pb.state.cmpxchgWeak(prev_state, .{
-                .ready_start = prev_state.ready_start,
-                .ready_len = @intFromBool(prev_state.first_ready_locked),
-                .first_ready_locked = prev_state.first_ready_locked,
-                .notify_ready = prev_state.notify_ready,
-            }, .acquire, .monotonic)) |new_state| {
-                prev_state = new_state;
-                continue;
-            }
-
-            const wip_start = prev_state.ready_start +% @intFromBool(prev_state.first_ready_locked);
-            const wip_len = @as(PacketsLen, packets_len) - @intFromBool(prev_state.first_ready_locked);
-
-            log.warn(
-                "too many incomplete or unprocessed packets (got seq {d} while oldest_wip_seq is {d}); dropping all buffered packets",
-                .{seq, pb.oldest_wip_seq},
-            );
-
-            pb.oldest_wip_seq = seq;
-            for (0..wip_len) |offset_usize| {
-                const offset: PacketIndex = @intCast(offset_usize);
-                pb.packets[wip_start +% offset].seq = 0;
-            }
-
-            break :wip .{ wip_start, wip_len };
+    if (opts.seq < pb.head_seq) {
+        log.warn(
+            "dropped late chunk {d}/{d} for seq {d} (head_seq={d})",
+            .{ opts.chunk_index, opts.chunks_len, opts.seq, pb.head_seq },
+        );
+        // We might still be tracking statistics about when we received this packet.
+        const distance: PacketIndex = @truncate(pb.head_seq - opts.seq);
+        const old_index: PacketIndex = pb.head -% distance;
+        if (pb.packets[old_index].seq != opts.seq) {
+            return;
         }
-    };
+    } else {
+        const distance = opts.seq - pb.head_seq;
+        const slot: PacketIndex = if (distance >= packet_buffer_len) slot: {
+            log.warn(
+                "packet buffer full (seq jump or reader too slow?); restarting from seq={d}",
+                .{opts.seq},
+            );
+            pb.head = 0;
+            pb.head_seq = opts.seq;
+            for (&pb.packets) |*p| p.reset();
+            break :slot 0;
+        } else pb.head +% @as(PacketIndex, @truncate(distance));
+        if (pb.packets[slot].seq != opts.seq) {
+            try pb.packets[slot].begin(gpa, .{
+                .now = now,
+                .max_chunk_len = pb.max_chunk_len,
+                .seq = opts.seq,
+                .keyframe = opts.keyframe,
+                .num_chunks = opts.chunks_len,
+            });
+        }
+    }
 
-    const wip_packet_offset: PacketIndex = @intCast(seq - pb.oldest_wip_seq);
+    const index: PacketIndex = pb.head -%
+        @as(PacketIndex, @truncate(pb.head_seq)) +%
+        @as(PacketIndex, @truncate(opts.seq));
 
-    const wip_packet = &pb.packets[wip_start +% wip_packet_offset];
-    wip_packet.insertChunk(
-        gpa,
-        seq,
-        video_header.keyframe,
-        video_header.chunk_id,
-        video_header.total_chunks,
-        video_data,
-    ) catch |err| switch (err) {
-        error.BadChunkHeader,
-        error.BadChunkSize,
-        error.DuplicateChunk,
-        => |e| {
-            log.err("network error: {t}", .{e});
+    assert(pb.packets[index].seq == opts.seq);
+    if (opts.chunks_len != pb.packets[index].num_chunks) {
+        log.err("conflicting chunk counts for seq {d}", .{opts.seq});
+        return error.AlreadyReported;
+    }
+    if (opts.keyframe != pb.packets[index].keyframe) {
+        log.err("conflicting keyframe flags for seq {d}", .{opts.seq});
+        return error.AlreadyReported;
+    }
+    pb.packets[index].recvChunk(pb, .{
+        .now = now,
+        .chunk_index = opts.chunk_index,
+        .payload = opts.payload,
+    }) catch |err| switch (err) {
+        error.BadChunkIndex => {
+            log.err("invalid chunk {d}/{d} in seq {d}", .{
+                opts.chunk_index, opts.chunks_len, opts.seq,
+            });
             return error.AlreadyReported;
+        },
+        error.BadChunkSize => {
+            log.err("invalid size {d} for chunk {d}/{d} in seq {d}", .{
+                opts.payload.len, opts.chunk_index, opts.chunks_len, opts.seq,
+            });
+            return error.AlreadyReported;
+        },
+        error.DuplicateChunk => {
+            log.warn("duplicate chunk {d}/{d} in seq {d}", .{
+                opts.chunk_index, opts.chunks_len, opts.seq,
+            });
+            return;
         },
         else => |e| return e,
     };
 
-    if (false) {
-        log.debug("insert chunk into packet index '{d}'; seq={d}, pending={d}, pending+index={d}", .{
-            wip_start+%wip_packet_offset,
-            wip_packet.seq,
-            wip_packet.num_pending_chunks,
-            wip_packet.num_pending_chunks+video_header.chunk_id,
-        });
-    }
-
-    {
-        var new_ready: PacketsLen = 0;
-        while (new_ready < wip_len) {
-            const next_index: PacketIndex = @truncate(wip_start +% new_ready);
-            if (pb.packets[next_index].seq == 0) break;
-            if (pb.packets[next_index].num_pending_chunks > 0) break;
-            new_ready += 1;
-        }
-
-        if (new_ready > 0) {
-            var prev_state = pb.state.load(.acquire);
-            while (pb.state.cmpxchgWeak(prev_state, .{
-                .ready_start = prev_state.ready_start,
-                .ready_len = prev_state.ready_len + new_ready,
-                .first_ready_locked = prev_state.first_ready_locked,
-                .notify_ready = false,
-            }, .release, .monotonic)) |new_state| {
-                prev_state = new_state;
-            }
-            log.debug("completed {d} new packets (total ready: {d})", .{new_ready,prev_state.ready_len+new_ready});
-            if (prev_state.notify_ready) {
-                io.futexWake(State, &pb.state.raw, 1);
-            }
-            pb.oldest_wip_seq += new_ready;
-        }
-    }
-}
-
-pub const Correction = enum {
-    read_slower,
-    none,
-    read_faster,
-};
-pub fn acquirePacket(pb: *PacketBuffer, io: Io) Io.Cancelable!struct { *Packet, Correction } {
-    var prev_state = pb.state.load(.monotonic);
-
-    @memmove(
-        pb.recent_ready_lens[1..],
-        pb.recent_ready_lens[0..pb.recent_ready_lens.len - 1],
-    );
-    pb.recent_ready_lens[0] = prev_state.ready_len;
-
-    while (true) {
-        assert(!prev_state.first_ready_locked);
-        if (prev_state.notify_ready) {
-            try io.futexWait(State, &pb.state.raw, prev_state);
-            prev_state = pb.state.load(.monotonic);
-        } else if (prev_state.ready_len == 0) {
-            if (pb.state.cmpxchgWeak(prev_state, .{
-                .ready_start = prev_state.ready_start,
-                .ready_len = prev_state.ready_len,
-                .first_ready_locked = false,
-                .notify_ready = true,
-            }, .monotonic, .monotonic)) |new_state| {
-                prev_state = new_state;
-            } else {
-                prev_state.notify_ready = true;
-                log.warn("no packets buffered, waiting", .{});
-            }
-        } else {
-            if (pb.state.cmpxchgWeak(prev_state, .{
-                .ready_start = prev_state.ready_start,
-                .ready_len = prev_state.ready_len,
-                .first_ready_locked = true,
-                .notify_ready = false,
-            }, .acquire, .monotonic)) |new_state| {
-                prev_state = new_state;
-            } else {
-                break;
-            }
-        }
-    }
-    const packet = &pb.packets[prev_state.ready_start];
-    assert(packet.seq != 0);
-
-    const avg_delta: f32, const cur_delta: f32 = deltas: {
-        var avg_ready_len: f32 = 0.0;
-        for (pb.recent_ready_lens) |ready_len| avg_ready_len += ready_len;
-        avg_ready_len /= pb.recent_ready_lens.len;
-
-        var stddev: f32 = 0.0;
-        for (pb.recent_ready_lens) |ready_len| {
-            stddev += std.math.pow(f32, avg_ready_len - @as(f32, ready_len), 2.0);
-        }
-        stddev *= @as(f32, 1.0) / (pb.recent_ready_lens.len - 1);
-        stddev = @sqrt(stddev);
-
-        // ~95% of packets will fall within two standard deviations, so that seems like a good
-        // estimate (clamped to a reasonable range). To avoid constantly changing our target and
-        // therefore introducing jitter in the reader, we'll only apply this target if it differs
-        // from the existing one by a non-trivial amount.
-        const candidate: PacketsLen = @ceil(std.math.clamp(2 * stddev, 1, @divExact(packets_len, 2)));
-        if (candidate < pb.target_ready_len - 1 or
-            candidate > pb.target_ready_len or
-            (candidate == 1 and pb.target_ready_len > 1))
-        {
-            pb.target_ready_len = candidate;
-            log.debug("now targeting {d} buffered frames", .{pb.target_ready_len});
-        }
-
-        if (false) log.debug("avg_ready_len={d:.2}; stddev={d:.2}; target_ready_len={d}", .{
-            avg_ready_len, stddev, pb.target_ready_len,
-        });
-
-        break :deltas .{
-            avg_ready_len - @as(f32, pb.target_ready_len),
-            @as(f32, pb.recent_ready_lens[0]) - @as(f32, pb.target_ready_len),
-        };
+    const need_target_update: bool = update: {
+        const last_update = pb.last_target_update orelse break :update true;
+        const since_last_update = last_update.durationTo(now);
+        break :update since_last_update.toMilliseconds() > 5000;
     };
-    const correction: Correction = c: {
-        if (avg_delta < -0.5 and cur_delta < -0.5) break :c .read_slower;
-        if (avg_delta > 0.5 and cur_delta > 0.5) break :c .read_faster;
-        break :c .none;
-    };
-    log.debug("packet seq={d}{s}; {d} ready packets (target {d}); suggesting correction '{t}'", .{
-        packet.seq, if (packet.keyframe) " (keyframe)" else "", prev_state.ready_len, pb.target_ready_len, correction,
-    });
-
-    return .{ packet, correction };
-}
-pub fn releasePacket(pb: *PacketBuffer, packet: *Packet) void {
-    packet.seq = 0;
-    var prev_state = pb.state.load(.monotonic);
-    while (true) {
-        assert(packet == &pb.packets[prev_state.ready_start]);
-        assert(prev_state.first_ready_locked);
-        assert(!prev_state.notify_ready);
-        prev_state = pb.state.cmpxchgWeak(prev_state, .{
-            .ready_start = prev_state.ready_start +% 1,
-            .ready_len = prev_state.ready_len - 1,
-            .first_ready_locked = false,
-            .notify_ready = false,
-        }, .release, .monotonic) orelse break;
+    if (need_target_update) {
+        _ = pb.updateTarget(io);
     }
+
+    pb.new_chunk.signal(io);
 }
 
 const std = @import("std");
@@ -374,5 +547,3 @@ const assert = std.debug.assert;
 const log = std.log.scoped(.packet_buffer);
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-
-const awebo = @import("../../awebo.zig");

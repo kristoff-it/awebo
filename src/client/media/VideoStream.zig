@@ -11,16 +11,7 @@ const media = awebo.protocol.media;
 const Core = @import("../Core.zig");
 const log = std.log.scoped(.@"video-stream");
 const ffmpeg = @import("ffmpeg.zig");
-
-/// Space for buffered packets. Must be a power of 2.
-const buffer_len: usize = 8;
-/// Number of packets that must be present in the buffer
-/// before we start playing. Must be lower than `buffer_len`
-const start_count = 4; // 4 frames @ 33ms = 133ms jitter
-comptime {
-    assert(std.math.isPowerOfTwo(buffer_len));
-    assert(start_count < buffer_len);
-}
+const PacketBuffer = @import("PacketBuffer.zig");
 
 // Must be kept in sync with OS definitions:
 // - macos/video.h
@@ -85,7 +76,7 @@ pub const UiData = struct {
 
 core: *Core,
 format: awebo.protocol.media.Format,
-packet_buffer: @import("PacketBuffer.zig") = .init,
+packet_buffer: PacketBuffer,
 video_thread: Io.Future(void),
 
 frame_back: std.atomic.Value(?*Decoder.Frame) = .init(null),
@@ -106,6 +97,7 @@ pub fn create(core: *Core, format: awebo.protocol.media.Format) !*VideoStream {
     vs.* = .{
         .core = core,
         .format = format,
+        .packet_buffer = .init(awebo.protocol.media.Video.data_per_chunk, .fromMilliseconds(300)),
         .video_thread = undefined,
     };
 
@@ -133,8 +125,15 @@ pub fn pushChunk(vs: *VideoStream, seq: u32, body: []u8) void {
         log.debug("discarding malformed packet", .{});
         return;
     };
-    vs.packet_buffer.receiveChunk(vs.core.io, vs.core.gpa, seq, video_header, video_data) catch |err| switch (err) {
+    vs.packet_buffer.receiveChunk(vs.core.io, vs.core.gpa, .{
+        .seq = seq,
+        .keyframe = video_header.keyframe,
+        .chunks_len = video_header.total_chunks,
+        .chunk_index = video_header.chunk_id,
+        .payload = video_data,
+    }) catch |err| switch (err) {
         error.OutOfMemory => std.process.fatal("oom", .{}),
+        error.Canceled => {},
         error.AlreadyReported => {},
     };
 }
@@ -173,68 +172,85 @@ fn videoThreadFallible(vs: *VideoStream) !void {
     var maybe_keyframe_pts: ?Io.Timestamp = null;
     var last_seq: u32 = 0;
     while (true) {
-        const frame_pts: Io.Clock.Timestamp = pts: {
-            const packet, const correction = try vs.packet_buffer.acquirePacket(io);
-            defer vs.packet_buffer.releasePacket(packet);
-
-            if (maybe_keyframe_pts) |*keyframe_pts| {
-                const ms_shift: i8 = switch (correction) {
-                    .read_faster => -2,
-                    .none => 0,
-                    .read_slower => 2,
-                };
-                keyframe_pts.* = keyframe_pts.addDuration(.fromMilliseconds(ms_shift));
-            }
-
-            if (packet.seq != last_seq + 1) {
-                log.warn("sequence jumped {d} -> {d}, restarting from next keyframe", .{ last_seq, packet.seq });
-                maybe_keyframe_pts = null;
-            }
-            last_seq = packet.seq;
-
-            if (maybe_keyframe_pts == null and !packet.keyframe) {
-                // We missed one or more packets so are now waiting for a keyframe before resuming
-                // presentation. This is not a keyframe, so it's useless to us.
-                log.debug("skipping non-keyframe", .{});
+        const packet: PacketBuffer.SubmittedPacket = if (maybe_keyframe_pts == null) packet: {
+            const packet = try vs.packet_buffer.restartFromKeyframe(io);
+            assert(packet.keyframe);
+            break :packet packet;
+        } else vs.packet_buffer.nextPacket(io) catch |err| switch (err) {
+            else => |e| return e,
+            error.NoPacket => {
+                log.warn("lost packet, future decode may fail", .{});
+                last_seq = try vs.packet_buffer.skipOne(io);
                 continue;
-            }
-
-            if (vs.decoder == null) {
-                // first frame!
-                vs.decoder = try .init(vs, packet.slice());
-            }
-            _ = vs.decoder.?.decodeFrame(packet.slice(), packet.keyframe) catch |err| {
-                log.err("error while decoding frame: {t}", .{err});
-                maybe_keyframe_pts = null;
-                continue;
-            };
-
-            const keyframe_pts = maybe_keyframe_pts orelse {
-                assert(packet.keyframe);
-                // We've decoded this keyframe so that we can start presenting frames again, but for
-                // simplicity (and to err on the side of less latency) we don't present the keyframe
-                // itself.
-                maybe_keyframe_pts = Io.Clock.awake.now(io);
-                continue;
-            };
-
-            const delta: u32 = media.read.int(u32, packet.slice()[0..@sizeOf(u32)]);
-            const frame_pts = keyframe_pts.addDuration(.fromMilliseconds(delta));
-
-            if (packet.keyframe) {
-                maybe_keyframe_pts = frame_pts;
-            }
-
-            if (frame_pts.compare(.lt, Io.Clock.awake.now(io))) {
-                // We haven't decoded this frame yet but it wanted to be presented before now!
-                log.warn("skip through late frame", .{});
-                continue;
-            }
-
-            break :pts frame_pts.withClock(.awake);
+            },
         };
 
-        try Io.Timeout.sleep(.{ .deadline = frame_pts }, io);
+        if (maybe_keyframe_pts) |*keyframe_pts| {
+            keyframe_pts.* = keyframe_pts.addDuration(packet.correction);
+        }
+
+        if (!packet.keyframe and packet.seq != last_seq + 1) {
+            log.warn("sequence jumped {d} -> {d}, future decode may fail", .{ last_seq, packet.seq });
+        }
+        last_seq = packet.seq;
+
+        if (maybe_keyframe_pts == null and !packet.keyframe) {
+            // We missed one or more packets so are now waiting for a keyframe before resuming
+            // presentation. This is not a keyframe, so it's useless to us.
+            log.debug("skipping non-keyframe", .{});
+            continue;
+        }
+
+        if (packet.partial) {
+            log.warn("decoding partial packet with seq {d}", .{packet.seq});
+        }
+
+        if (vs.decoder == null) {
+            vs.decoder = try .init(vs, packet.payload);
+        }
+        _ = vs.decoder.?.decodeFrame(packet.payload, packet.keyframe) catch |err| switch (err) {
+            error.SendPacketFailed,
+            error.ReceiveFrameFailed,
+            error.NeedMoreData,
+            error.EndOfStream,
+            => |e| {
+                if (packet.partial) {
+                    log.warn("failed to decode partial packet: {t}", .{e});
+                } else {
+                    log.err("failed to decode complete packet: {t}", .{e});
+                }
+                // The decoder is in an invalid state, so we need to reinitialize it and
+                // continue from the next keyframe.
+                vs.decoder.?.deinit();
+                vs.decoder = null;
+                maybe_keyframe_pts = null;
+                continue;
+            },
+        };
+
+        const keyframe_pts = maybe_keyframe_pts orelse {
+            assert(packet.keyframe);
+            // We've decoded this keyframe so that we can start presenting frames again, but for
+            // simplicity (and to err on the side of less latency) we don't present the keyframe
+            // itself.
+            maybe_keyframe_pts = Io.Clock.awake.now(io);
+            continue;
+        };
+
+        const delta: u32 = media.read.int(u32, packet.payload[0..@sizeOf(u32)]);
+        const frame_pts = keyframe_pts.addDuration(.fromMilliseconds(delta));
+
+        if (packet.keyframe) {
+            maybe_keyframe_pts = frame_pts;
+        }
+
+        if (frame_pts.compare(.lt, Io.Clock.awake.now(io))) {
+            // We haven't decoded this frame yet but it wanted to be presented before now!
+            log.warn("skip through late frame", .{});
+            continue;
+        }
+
+        try Io.Timeout.sleep(.{ .deadline = frame_pts.withClock(.awake) }, io);
 
         const front = vs.swapFrontFrame(vs.swapBackFrame(null));
         if (front) |f| {

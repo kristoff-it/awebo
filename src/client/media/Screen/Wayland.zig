@@ -254,7 +254,7 @@ pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usiz
     const buf_size = i.buf_width * i.buf_height * 4 * 2;
 
     // We need to create a shared memory fd (memfd) to hold the data:
-    const fd = try std.posix.memfd_create("mluggs-epic-fd", 0);
+    const fd = try std.posix.memfd_create("awebo-wayland-screencap", 0);
     if (std.posix.errno(std.posix.system.ftruncate(fd, buf_size)) != .SUCCESS) {
         @panic("failed to set memfd size");
     }
