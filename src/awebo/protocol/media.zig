@@ -97,9 +97,8 @@ pub const Header = packed struct {
 /// spurious requests.
 ///
 /// An open path request is marked by Packet Sequence Number set to 0.
-/// Additionally an OpenStream packet must:
-/// - have S (StreamType) set to 0 (2 lowest bits of StreamId)
-/// - not contain any other data
+/// Additionally an OpenStream packet must have S (StreamType) set to 0 (2
+/// lowest bits of StreamId).
 pub const OpenPath = packed struct {
     nonce: u64,
 
@@ -210,8 +209,7 @@ pub const Voice = packed struct {
 /// Since video produces big frames, a video packet can be split into multiple
 /// chunks. Chunk sequence numbers start at the total number of chunks and
 /// are decremented until reaching 0. Chunk ID 0 is always the last UDP packet
-/// that makes up a Video packet. The first chunk will also have F (first_of_chunk)
-/// set to true.
+/// that makes up a Video packet.
 pub const Video = packed struct {
     keyframe: bool,
     chunk_id: u15,
@@ -278,6 +276,9 @@ pub const Video = packed struct {
 /// Requests to resend one or more UDP packets that make up a Video packet.
 /// Can be sent by both clients and server.
 pub const ResendVideoChunk = packed struct {
+    index: u16 = 0,
+    count: u16,
+    buf: []u8,
 
     //  0                   1                   2                   3
     //  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
@@ -286,35 +287,56 @@ pub const ResendVideoChunk = packed struct {
     // |                           Header                              | 36
     // |                                                               |
     // +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    // |      Chunk ID Start       | U |       Chunk ID End        | U | 4
+    // | 1 |    Number of Chunk IDs    | U |      Chunk ID...          | 2 + (2 * N), N up to 596.
     // +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 
-    pub fn parse(body: []const u8) ?@This() {
-        if (body.len < @sizeOf(@This())) return null;
-        return std.mem.bytesToValue(@This(), body[0..@sizeOf(@This())]);
-    }
-
-    pub fn serialize(
-        out: *[@sizeOf(ResendVideoChunk)]u8,
+    pub fn init(
+        gpa: Allocator,
         stream: StreamId,
         sequence: u32,
-        chunk_start: u14,
-        chunk_end: u14,
-    ) ![]const u8 {
+        // Number of chunk ids that will be included in this request, must be <= 596
+        count: u16,
+    ) !ResendVideoChunk {
+        assert(count > 0);
+        assert(count <= 596);
+
+        const bytes = try gpa.alloc(u8, @sizeOf(Header) + @sizeOf(u16) + count * @sizeOf(u15));
+
         const header: Header = .{
             .stream_id = stream,
             .sequence = sequence,
         };
 
-        const video: Video = .{
-            .chunk_start = chunk_start,
-            .chunk_end = chunk_end,
-        };
+        const count_and_flag: u16 = count | (1 << 16);
 
-        return std.fmt.bufPrint(out, "{s}{s}", .{
-            std.mem.asBytes(&header),
-            std.mem.asBytes(&video),
-        });
+        @memcpy(bytes.ptr, std.mem.asBytes(&header));
+        @memcpy(bytes.ptr + @sizeOf(Header), std.mem.asBytes(&count_and_flag));
+
+        return .{ .count = count, .buf = bytes };
+    }
+
+    pub fn add(rvc: *ResendVideoChunk, chunk_id: u15) void {
+        const offset = @sizeOf(Header) + @sizeOf(u16) + (rvc.index * @sizeOf(u15));
+        @memcpy(rvc.buf.ptr + offset, std.mem.asBytes(&chunk_id));
+        rvc.index += 1;
+    }
+
+    pub fn finalize(rvc: *const ResendVideoChunk) []const u8 {
+        assert(rvc.index == rvc.count);
+        return rvc.buf;
+    }
+
+    pub fn parse(body: []const u8) []align(1) const u15 {
+        if (body.len < 4) return null;
+        const count_and_flag: u16 = @bitCast(body[0..2]);
+        const flag = count_and_flag & (1 << 16);
+        assert(flag != 0);
+
+        const count = count_and_flag - (1 << 16);
+        if ((count * 2) != (body.len + 2)) return null; // count mismatch
+
+        const ids: []align(1) u15 = std.mem.bytesAsSlice(u15, body[2..]);
+        return ids;
     }
 };
 
