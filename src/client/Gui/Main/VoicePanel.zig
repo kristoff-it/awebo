@@ -159,7 +159,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                                 .{
                                     .width = @intCast(yuv.width),
                                     .height = @intCast(yuv.height),
-                                    .interpolation = .nearest,
+                                    .interpolation = .linear,
                                     .format = .fourcc_yv12,
                                 },
                             );
@@ -176,7 +176,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                                 .{
                                     .width = @intCast(nv12.width),
                                     .height = @intCast(nv12.height),
-                                    .interpolation = .nearest,
+                                    .interpolation = .linear,
                                     .format = .fourcc_yv12,
                                 },
                             );
@@ -187,7 +187,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                                 .{
                                     .width = @intCast(bgra.width),
                                     .height = @intCast(bgra.height),
-                                    .interpolation = .nearest,
+                                    .interpolation = .linear,
                                     .format = .bgra_32,
                                 },
                             );
