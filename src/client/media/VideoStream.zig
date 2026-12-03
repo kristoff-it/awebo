@@ -91,7 +91,7 @@ decoder: Decoder,
 
 const Decoder = if (options.dummy) Dummy else ffmpeg.Decoder;
 
-pub fn create(core: *Core, format: awebo.protocol.media.Format) !*VideoStream {
+pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.protocol.media.Format) !*VideoStream {
     const vs = try core.gpa.create(VideoStream);
     errdefer core.gpa.destroy(vs);
 
@@ -106,7 +106,10 @@ pub fn create(core: *Core, format: awebo.protocol.media.Format) !*VideoStream {
         .decoder = undefined,
     };
 
-    vs.packet_buffer = .init(awebo.protocol.media.Video.data_per_chunk, .fromMilliseconds(300));
+    vs.packet_buffer = .init(awebo.protocol.media.Video.data_per_chunk, switch (profile) {
+        .screen => .fromMilliseconds(500),
+        .camera => .fromMilliseconds(100),
+    });
     errdefer vs.packet_buffer.deinit(core.gpa);
 
     vs.decoder = try .init(vs);

@@ -803,11 +803,11 @@ pub const ActiveCall = struct {
             else => unreachable,
             .screen => {
                 assert(streamer.screen == null);
-                streamer.screen = try .create(core, format);
+                streamer.screen = try .create(core, .screen, format);
             },
             .camera => {
                 assert(streamer.camera == null);
-                streamer.camera = try .create(core, format);
+                streamer.camera = try .create(core, .camera, format);
             },
         }
 
