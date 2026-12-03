@@ -909,7 +909,8 @@ pub const ActiveCall = struct {
             .leave => {
                 if (ac.callers.fetchSwapRemove(cu.id)) |entry| {
                     entry.value.audio.detatchAndDestroy(&core.audio);
-                    if (entry.value.screen) |s| s.destroy(core.gpa);
+                    if (entry.value.screen) |vs| vs.destroy(core.gpa);
+                    if (entry.value.camera) |vs| vs.destroy(core.gpa);
                 }
             },
         }
@@ -929,7 +930,8 @@ pub const ActiveCall = struct {
         log.debug("manager future done", .{});
         for (call.callers.values()) |caller| {
             caller.audio.destroy();
-            if (caller.screen) |s| s.destroy(core.gpa);
+            if (caller.screen) |vs| vs.destroy(core.gpa);
+            if (caller.camera) |vs| vs.destroy(core.gpa);
         }
 
         core.active_call = null;
