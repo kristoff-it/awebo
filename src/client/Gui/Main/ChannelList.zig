@@ -22,7 +22,7 @@ const Debug = if (builtin.mode != .debug) void else struct {
     window: bool = false,
     playback: bool = false,
     webcam: bool = false,
-    webcam_box: ScreenshareBox = .{},
+    webcam_box: ScreenshareBox = .init,
 };
 
 pub fn draw(cl: *ChannelList, core: *Core, active_scene: *Gui.ActiveScene) !void {

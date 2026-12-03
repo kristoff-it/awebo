@@ -6,7 +6,10 @@ const dvui = @import("dvui");
 const Backend = @import("SDLBackend");
 const Core = @import("../../Core.zig");
 
-texture: ?dvui.Texture = null,
+texture: ?dvui.Texture,
+visible: bool,
+
+pub const init: ScreenshareBox = .{ .texture = null, .visible = true };
 
 pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, screen }) !void {
     const extra = @backingInt(source);
@@ -84,6 +87,8 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
     const width_ratio = tex.width / preview_width_pixels;
     const preview_height_pixels = tex.height / width_ratio;
 
+    if (!sb.visible) return;
+
     const extraf: f32 = @floatFromInt(extra);
     const w = dvui.floatingWindow(@src(), .{}, .{
         .id_extra = extra,
@@ -102,6 +107,14 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
     defer w.deinit();
 
     try dvui.renderTexture(tex, w.wd.contentRectScale(), .{});
+
+    if (dvui.button(@src(), "Close", .{}, .{
+        .id_extra = extra,
+        .gravity_x = 1,
+        .gravity_y = 0,
+    })) {
+        sb.visible = false;
+    }
 
     dvui.label(@src(), "{t} preview", .{source}, .{
         .gravity_x = 1,

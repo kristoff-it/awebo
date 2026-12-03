@@ -21,8 +21,8 @@ screen_config: struct {
     display_idx: usize = 0,
 } = .{},
 subviews: struct {
-    screen_preview: VideoPreviewBox = .{},
-    camera_preview: VideoPreviewBox = .{},
+    screen_preview: VideoPreviewBox = .init,
+    camera_preview: VideoPreviewBox = .init,
 } = .{},
 
 pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
@@ -76,6 +76,29 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
     }
 
     var any_stream = false;
+
+    if (ac.screen != .off and !vp.subviews.screen_preview.visible) {
+        var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .expand = .horizontal,
+            .border = .all(1),
+        });
+        defer session_box.deinit();
+        dvui.label(@src(), "screen preview", .{}, .{});
+        if (dvui.button(@src(), "Watch", .{}, .{})) {
+            vp.subviews.screen_preview.visible = true;
+        }
+    }
+    if (ac.camera != .off and !vp.subviews.camera_preview.visible) {
+        var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
+            .expand = .horizontal,
+            .border = .all(1),
+        });
+        defer session_box.deinit();
+        dvui.label(@src(), "camera preview", .{}, .{});
+        if (dvui.button(@src(), "Watch", .{}, .{})) {
+            vp.subviews.camera_preview.visible = true;
+        }
+    }
 
     for (ac.callers.keys(), ac.callers.values()) |id, *caller| {
         if (ac.caller_id) |self_cid| if (self_cid.eql(id)) continue;
