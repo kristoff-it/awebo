@@ -257,51 +257,36 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         ) |maybe_stream, kind| {
             const stream = maybe_stream orelse continue;
 
-            if (stream.decoder == null) {
-                const preview_width_pixels = 160 * 3;
-                const width_ratio = 1920 / preview_width_pixels;
-                const preview_height_pixels = 1080 / width_ratio;
-                const w = dvui.floatingWindow(@src(), .{}, .{
-                    .id_extra = (id.toInt() << 1) + @backingInt(kind),
-                    .gravity_x = 1.0 - 0.5 * extraf,
-                    .gravity_y = 1.0 - 0.5 * extraf,
-                    // .background = false,
-                    .border = null,
-                    .padding = .all(0),
-                    .margin = .all(0),
-                    .expand = .ratio,
-                    .min_size_content = .{
-                        .w = @floatFromInt(preview_width_pixels),
-                        .h = @floatFromInt(preview_height_pixels),
-                    },
-                });
-                defer w.deinit();
-
-                dvui.labelNoFmt(@src(), "LOADING", .{}, .{
-                    .font = dvui.Font.theme(.title).larger(8),
-                    .id_extra = (id.toInt() << 1) + @backingInt(kind),
-                    .gravity_x = 0.5,
-                    .gravity_y = 0.5,
-                });
-
-                if (dvui.button(@src(), "Close", .{}, .{
-                    .id_extra = (id.toInt() << 1) + @backingInt(kind),
-                    .gravity_x = 1,
-                    .gravity_y = 1,
-                })) {
-                    try ac.shareSessionLeave(core, caller, id, kind);
+            const maybe_tex: ?*dvui.Texture = tex: {
+                if (stream.decoder.ctx == null) {
+                    break :tex null;
                 }
+                const ui = stream.ui_data orelse {
+                    std.log.debug("no texture yet", .{});
+                    break :tex null;
+                };
+                break :tex @ptrCast(@alignCast(ui.data.?));
+            };
 
-                continue;
-            }
-
-            const tex: *dvui.Texture = @ptrCast(@alignCast(if (stream.ui_data) |ui| ui.data.? else {
-                std.log.debug("no texture", .{});
-                continue;
-            }));
-            const preview_width_pixels = 160 * 3;
-            const width_ratio = tex.width / preview_width_pixels;
-            const preview_height_pixels = tex.height / width_ratio;
+            const preview_width_pixels: u32 = 160 * 3;
+            const preview_height_pixels: u32 = preview_height: {
+                const video_width: u32, const video_height: u32 = video_size: {
+                    const caller_meta = h.client.callers.get(id).?;
+                    switch (kind) {
+                        .screen => if (caller_meta.state.share.screen) |screen| {
+                            break :video_size .{ screen.format.config.width, screen.format.config.height };
+                        },
+                        .camera => if (caller_meta.state.share.camera) |camera| {
+                            break :video_size .{ camera.config.width, camera.config.height };
+                        },
+                        .voice => unreachable,
+                        .reserved => unreachable,
+                    }
+                    if (maybe_tex) |tex| break :video_size .{ tex.width, tex.height };
+                    break :video_size .{ 1920, 1080 };
+                };
+                break :preview_height preview_width_pixels *| video_height / video_width;
+            };
 
             const w = dvui.floatingWindow(@src(), .{}, .{
                 .id_extra = (id.toInt() << 1) + @backingInt(kind),
@@ -319,7 +304,16 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
             });
             defer w.deinit();
 
-            try dvui.renderTexture(tex.*, w.wd.contentRectScale(), .{});
+            if (maybe_tex) |tex| {
+                try dvui.renderTexture(tex.*, w.wd.contentRectScale(), .{});
+            } else {
+                dvui.labelNoFmt(@src(), "LOADING", .{}, .{
+                    .font = dvui.Font.theme(.title).larger(8),
+                    .id_extra = (id.toInt() << 1) + @backingInt(kind),
+                    .gravity_x = 0.5,
+                    .gravity_y = 0.5,
+                });
+            }
 
             if (dvui.button(@src(), "Close", .{}, .{
                 .id_extra = (id.toInt() << 1) + @backingInt(kind),

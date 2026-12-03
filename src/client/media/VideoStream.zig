@@ -85,8 +85,9 @@ frame_front: std.atomic.Value(?*Decoder.Frame) = .init(null),
 /// Convenience field that the UI can use to tie
 /// related artifacts to a video stream, e.g. the
 /// texture used to render the current frame.
-ui_data: ?UiData = null,
-decoder: ?Decoder = null,
+ui_data: ?UiData,
+
+decoder: Decoder,
 
 const Decoder = if (options.dummy) Dummy else ffmpeg.Decoder;
 
@@ -97,9 +98,19 @@ pub fn create(core: *Core, format: awebo.protocol.media.Format) !*VideoStream {
     vs.* = .{
         .core = core,
         .format = format,
-        .packet_buffer = .init(awebo.protocol.media.Video.data_per_chunk, .fromMilliseconds(300)),
+        .packet_buffer = undefined,
         .video_thread = undefined,
+        .frame_back = .init(null),
+        .frame_front = .init(null),
+        .ui_data = null,
+        .decoder = undefined,
     };
+
+    vs.packet_buffer = .init(awebo.protocol.media.Video.data_per_chunk, .fromMilliseconds(300));
+    errdefer vs.packet_buffer.deinit(core.gpa);
+
+    vs.decoder = try .init(vs);
+    errdefer vs.decoder.deinit();
 
     vs.video_thread = try core.io.concurrent(videoThread, .{vs});
     errdefer vs.video_thread.cancel(core.io);
@@ -110,7 +121,7 @@ pub fn create(core: *Core, format: awebo.protocol.media.Format) !*VideoStream {
 pub fn destroy(vs: *VideoStream, gpa: Allocator) void {
     // The video thread must exit before we can deinit decoder or packets.
     vs.video_thread.cancel(vs.core.io);
-    if (vs.decoder) |*d| d.deinit();
+    vs.decoder.deinit();
     vs.packet_buffer.deinit(gpa);
     if (vs.swapBackFrame(null)) |frame| frame.deinit();
     if (vs.swapFrontFrame(null)) |frame| frame.deinit();
@@ -205,10 +216,11 @@ fn videoThreadFallible(vs: *VideoStream) !void {
             log.warn("decoding partial packet with seq {d}", .{packet.seq});
         }
 
-        if (vs.decoder == null) {
-            vs.decoder = try .init(vs, packet.payload);
-        }
-        _ = vs.decoder.?.decodeFrame(packet.payload, packet.keyframe) catch |err| switch (err) {
+        _ = vs.decoder.decodeFrame(packet.payload, packet.keyframe) catch |err| switch (err) {
+            error.OutOfMemory,
+            error.NoSuitableCodec,
+            => |e| return e,
+
             error.SendPacketFailed,
             error.ReceiveFrameFailed,
             error.NeedMoreData,
@@ -221,8 +233,7 @@ fn videoThreadFallible(vs: *VideoStream) !void {
                 }
                 // The decoder is in an invalid state, so we need to reinitialize it and
                 // continue from the next keyframe.
-                vs.decoder.?.deinit();
-                vs.decoder = null;
+                vs.decoder.reset();
                 maybe_keyframe_pts = null;
                 continue;
             },
@@ -278,12 +289,13 @@ const Dummy = struct {
         }
     };
 
-    pub fn init(c: *VideoStream, gpa: Allocator, format: awebo.protocol.media.Format, first_frame_data: []const u8) !Dummy {
-        _ = c;
-        _ = format;
-        _ = first_frame_data;
-        _ = gpa;
+    pub fn init(vs: *VideoStream) error{OutOfMemory}!Dummy {
+        _ = vs;
         return .{};
+    }
+    pub fn start(d: *Dummy, data: []const u8) !void {
+        _ = d;
+        _ = data;
     }
     pub fn deinit(d: *Dummy) void {
         _ = d;

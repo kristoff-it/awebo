@@ -327,7 +327,7 @@ pub const Encoder = struct {
 
 pub const Decoder = struct {
     video_stream: *VideoStream,
-    ctx: *c.AVCodecContext,
+    ctx: ?*c.AVCodecContext,
     packet: *c.AVPacket,
     frames: [2]Frame,
 
@@ -376,18 +376,45 @@ pub const Decoder = struct {
         }
     };
 
-    pub fn init(vs: *VideoStream, data: []const u8) !Decoder {
+    pub fn init(vs: *VideoStream) error{OutOfMemory}!Decoder {
+        var packet: *c.AVPacket = c.av_packet_alloc() orelse return error.OutOfMemory;
+        errdefer c.av_packet_free(@ptrCast(&packet));
+
+        // Setting .buf = null tells FFmpeg the packet does not own its data,
+        // so it won't try to call av_buffer_unref on it.
+        packet.buf = null;
+
+        var avframe1: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
+        errdefer c.av_frame_free(@ptrCast(&avframe1));
+
+        var avframe2: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
+        errdefer c.av_frame_free(@ptrCast(&avframe2));
+
+        return .{
+            .video_stream = vs,
+            .ctx = null,
+            .packet = packet,
+            .frames = .{
+                .{ .avframe = avframe1 },
+                .{ .avframe = avframe2 },
+            },
+        };
+    }
+
+    fn start(d: *Decoder, data: []const u8) error{ OutOfMemory, NoSuitableCodec }!void {
+        assert(d.ctx == null);
+
         const extradata_size: usize = media.read.int(u16, data.ptr[@sizeOf(u32)..][0..@sizeOf(u16)]);
         const extradata = data[@sizeOf(u32) + @sizeOf(u16) ..][0..extradata_size];
 
-        const codec_id: c_uint = switch (vs.format.codec) {
+        const codec_id: c_uint = switch (d.video_stream.format.codec) {
             .h264 => c.AV_CODEC_ID_H264,
             .hevc => c.AV_CODEC_ID_HEVC,
             .av1 => c.AV_CODEC_ID_AV1,
             .ffv1 => c.AV_CODEC_ID_FFV1,
         };
         const codec = c.avcodec_find_decoder(codec_id) orelse {
-            log.debug("unable to find decoder '{t}'", .{vs.format.codec});
+            log.debug("unable to find decoder '{t}'", .{d.video_stream.format.codec});
             return error.NoSuitableCodec;
         };
 
@@ -408,9 +435,9 @@ pub const Decoder = struct {
         //     ctx.extra_hw_frames = 3;
         // }
 
-        ctx.width = @intCast(vs.format.config.width);
-        ctx.height = @intCast(vs.format.config.height);
-        ctx.framerate = .{ .num = @intCast(vs.format.config.fps), .den = 1 };
+        ctx.width = @intCast(d.video_stream.format.config.width);
+        ctx.height = @intCast(d.video_stream.format.config.height);
+        ctx.framerate = .{ .num = @intCast(d.video_stream.format.config.fps), .den = 1 };
         ctx.pix_fmt = c.AV_PIX_FMT_YUV420P;
 
         ctx.flags = c.AV_CODEC_FLAG_LOW_DELAY;
@@ -436,23 +463,6 @@ pub const Decoder = struct {
             }
         }
 
-        var packet: *c.AVPacket = c.av_packet_alloc() orelse return error.OutOfMemory;
-        errdefer c.av_packet_free(@ptrCast(&packet));
-
-        // Setting .buf = null tells FFmpeg the packet does not own its data,
-        // so it won't try to call av_buffer_unref on it.
-        packet.buf = null;
-
-        const avframe1: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
-        const avframe2: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
-
-        return .{
-            .video_stream = vs,
-            .ctx = ctx,
-            .packet = packet,
-            .frames = .{ .{ .avframe = avframe1 }, .{ .avframe = avframe2 } },
-        };
-
         // var pixel_format = codec_ctx.codec[0].pix_fmts;
         // log.debug("ffmpeg codec array @{*}", .{pixel_format});
         // while (pixel_format.* != c.AV_PIX_FMT_NONE) : (pixel_format += 1) {
@@ -460,20 +470,34 @@ pub const Decoder = struct {
         //     log.debug("ffmpeg codec support: {s}", .{c.av_get_pix_fmt_name(pixel_format.*)});
         // }
 
+        d.ctx = ctx;
     }
 
     pub fn deinit(d: *Decoder) void {
         for (&d.frames) |*f| c.av_frame_free(@ptrCast(&f.avframe));
         c.av_packet_free(@ptrCast(&d.packet));
-        c.avcodec_free_context(@ptrCast(&d.ctx)); // also frees extradata
+        if (d.ctx != null) {
+            c.avcodec_free_context(&d.ctx); // also frees extradata
+        }
+    }
+
+    pub fn reset(d: *Decoder) void {
+        if (d.ctx != null) {
+            c.avcodec_free_context(&d.ctx); // also frees extradata
+            d.ctx = null;
+        }
     }
 
     pub fn decodeFrame(d: *Decoder, framed_data: []const u8, keyframe: bool) !u32 {
+        if (d.ctx == null) {
+            assert(keyframe);
+            try d.start(framed_data);
+        }
+
         const delta: u32 = media.read.int(u32, framed_data[0..@sizeOf(u32)]);
         const extradata_size = media.read.int(u16, framed_data[@sizeOf(u32)..][0..@sizeOf(u16)]);
         const encoded = framed_data[@sizeOf(u32) + @sizeOf(u16) + extradata_size ..];
 
-        _ = keyframe;
         // std.log.debug("keyframe: {} extradata_size: {}", .{ keyframe, extradata_size });
         // if (extradata_size > 0) std.log.debug("decoding frame - extradata: [{x}]", .{
         //     framed_data[@sizeOf(u32) + @sizeOf(u16) ..][0..extradata_size],
