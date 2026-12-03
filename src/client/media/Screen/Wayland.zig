@@ -198,6 +198,9 @@ pub const CaptureSessionError = error{
 };
 
 pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usize) CaptureSessionError!void {
+    i.shm_formats.clearRetainingCapacity();
+    i.shm_formats_done.reset();
+
     log.debug("started capture session", .{});
     const wl_shm = i.wl_shm orelse {
         @panic("wl_shm unavailable");
@@ -501,7 +504,7 @@ fn copyCaptureSessionListener(
     i: *Interface,
 ) void {
     _ = capture_session;
-    log.debug("captureSessionListener new event: {any}", .{event});
+    log.debug("copyCaptureSessionListener new event: {any}", .{event});
     switch (event) {
         .shm_format => |f| {
             i.shm_formats.append(i.gpa, f.format) catch @panic("oom");
