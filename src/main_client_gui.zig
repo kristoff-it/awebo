@@ -90,6 +90,7 @@ pub const App = struct {
         };
     }
     fn deinit(app: *App) void {
+        app.gui.deinit(app.core.gpa);
         app.core.deinit();
     }
 };

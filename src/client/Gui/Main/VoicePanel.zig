@@ -12,7 +12,7 @@ const UiData = Core.VideoStream.UiData;
 const Resolution = enum { @"1440p", @"1080p", @"720p" };
 const Fps = enum { @"30", @"60" };
 
-textureBin: std.ArrayList(*dvui.Texture) = .empty,
+textureBin: std.ArrayList(dvui.Texture) = .empty,
 show_screenshare_window: bool = false,
 screen_config: struct {
     resolution: Resolution = .@"1080p",
@@ -167,6 +167,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
 
                 if (stream.ui_data == null) {
                     const tex: *dvui.Texture = try core.gpa.create(dvui.Texture);
+                    errdefer core.gpa.destroy(tex);
                     switch (img) {
                         .videotoolbox, .vaapi => unreachable,
                         .yuv => |yuv| {
@@ -358,11 +359,11 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
 
 fn deinitTexture(gpa: Allocator, vp: ?*anyopaque, tex: ?*anyopaque) void {
     const voice: *VoicePanel = @ptrCast(@alignCast(vp.?));
-    const texture: *dvui.Texture = @ptrCast(@alignCast(tex.?));
-
+    const texture_ptr: *dvui.Texture = @ptrCast(@alignCast(tex.?));
+    const texture = texture_ptr.*;
+    gpa.destroy(texture_ptr);
     voice.textureBin.append(gpa, texture) catch {
         std.log.warn("unable to collect texture for cleanup, leaking it!", .{});
-        gpa.destroy(texture);
     };
 }
 

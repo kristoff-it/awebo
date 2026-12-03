@@ -1,5 +1,6 @@
 const Gui = @This();
 
+const std = @import("std");
 const dvui = @import("dvui");
 const Core = @import("Core.zig");
 
@@ -37,4 +38,8 @@ pub fn draw(gui: *Gui, core: *Core) !void {
         .user_settings => gui.scenes.settings.draw(core, &gui.active_scene),
         else => @panic("TODO"),
     }
+}
+
+pub fn deinit(gui: *Gui, gpa: std.mem.Allocator) void {
+    gui.scenes.main.deinit(gpa);
 }

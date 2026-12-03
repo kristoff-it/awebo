@@ -105,3 +105,7 @@ pub fn draw(main: *Main, core: *Core, active_scene: *Gui.ActiveScene) !void {
         }
     }
 }
+
+pub fn deinit(main: *Main, gpa: std.mem.Allocator) void {
+    main.subviews.voice_panel.textureBin.deinit(gpa);
+}
