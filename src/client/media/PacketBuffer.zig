@@ -165,7 +165,7 @@ pub fn init(max_chunk_len: usize, max_buffered_duration: Io.Duration) PacketBuff
         .new_chunk = .init,
 
         .head = 0,
-        .head_seq = 1,
+        .head_seq = 0,
 
         .last_target_update = null,
         .target_buffered_duration = .zero,
@@ -208,7 +208,9 @@ pub fn restartFromKeyframe(pb: *PacketBuffer, io: Io) Io.Cancelable!SubmittedPac
     defer pb.mutex.unlock(io);
 
     while (true) {
-        if (pb.packets[pb.head].seq < pb.head_seq) {
+        if (pb.packets[pb.head].seq == 0 or
+            pb.packets[pb.head].seq < pb.head_seq)
+        {
             try pb.new_chunk.wait(io, &pb.mutex);
             continue;
         }
@@ -457,7 +459,19 @@ pub fn receiveChunk(pb: *PacketBuffer, io: Io, gpa: Allocator, opts: struct {
 
     const now: Io.Timestamp = .now(io, .awake);
 
-    if (opts.seq < pb.head_seq) {
+    if (pb.head_seq == 0) {
+        log.debug("starting stream at seq={d}", .{opts.seq});
+        pb.head_seq = opts.seq;
+        pb.head = 0;
+        for (&pb.packets) |*p| p.reset();
+        try pb.packets[0].begin(gpa, .{
+            .now = now,
+            .max_chunk_len = pb.max_chunk_len,
+            .seq = opts.seq,
+            .keyframe = opts.keyframe,
+            .num_chunks = opts.chunks_len,
+        });
+    } else if (opts.seq < pb.head_seq) {
         log.warn(
             "dropped late chunk {d}/{d} for seq {d} (head_seq={d})",
             .{ opts.chunk_index, opts.chunks_len, opts.seq, pb.head_seq },
