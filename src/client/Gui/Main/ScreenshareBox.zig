@@ -83,9 +83,8 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
 
     const tex = sb.texture orelse return;
 
-    const preview_width_pixels = 160 * 3;
-    const width_ratio = tex.width / preview_width_pixels;
-    const preview_height_pixels = tex.height / width_ratio;
+    const preview_width_pixels: u32 = 160 * 3;
+    const preview_height_pixels: u32 = preview_width_pixels *| tex.height / tex.width;
 
     if (!sb.visible) return;
 
@@ -117,6 +116,7 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
     }
 
     dvui.label(@src(), "{t} preview", .{source}, .{
+        .id_extra = extra,
         .gravity_x = 1,
         .gravity_y = 1,
     });
