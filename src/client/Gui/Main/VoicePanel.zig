@@ -318,10 +318,17 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
             if (dvui.button(@src(), "Close", .{}, .{
                 .id_extra = (id.toInt() << 1) + @backingInt(kind),
                 .gravity_x = 1,
-                .gravity_y = 1,
+                .gravity_y = 0,
             })) {
                 try ac.shareSessionLeave(core, caller, id, kind);
             }
+
+            const u = h.users.get(id.user_id).?;
+            dvui.label(@src(), "{s} {t}", .{ u.display_name, kind }, .{
+                .id_extra = (id.toInt() << 1) + @backingInt(kind),
+                .gravity_x = 1,
+                .gravity_y = 1,
+            });
         }
     }
 }
