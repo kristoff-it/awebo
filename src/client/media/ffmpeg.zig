@@ -119,7 +119,7 @@ pub const Encoder = struct {
     frame: *c.AVFrame,
     packet: *c.AVPacket,
 
-    pub fn init(lossless: bool, config: media.Config) !Encoder {
+    pub fn init(lossless: bool, config: media.Config, profile: enum { camera, screen }) !Encoder {
         // disable logging from ffmpeg
         c.av_log_set_level(c.AV_LOG_FATAL);
 
@@ -216,7 +216,6 @@ pub const Encoder = struct {
             ctx.height = @intCast(config.height);
             ctx.time_base = .{ .num = 1, .den = config.fps };
             ctx.framerate = .{ .num = config.fps, .den = 1 };
-            ctx.bit_rate = 1_500_000;
             ctx.pix_fmt = candidate.pix_fmt;
             ctx.flags = c.AV_CODEC_FLAG_LOW_DELAY | c.AV_CODEC_FLAG_GLOBAL_HEADER;
             ctx.flags2 = c.AV_CODEC_FLAG2_FAST;
@@ -224,10 +223,18 @@ pub const Encoder = struct {
             ctx.max_b_frames = 0;
 
             if (std.mem.eql(u8, candidate.name, "libx264")) {
-                _ = c.av_opt_set(ctx.priv_data, "preset", "ultrafast", 0);
+                switch (profile) {
+                    .camera => {
+                        ctx.bit_rate = 1_500_000;
+                        _ = c.av_opt_set(ctx.priv_data, "preset", "ultrafast", 0);
+                    },
+                    .screen => {
+                        ctx.bit_rate = 2_000_000;
+                        _ = c.av_opt_set(ctx.priv_data, "preset", "medium", 0);
+                    },
+                }
                 _ = c.av_opt_set(ctx.priv_data, "tune", "zerolatency", 0);
             }
-            // ctx.color_range = c.AVCOL_RANGE_JPEG;
 
             if (c.avcodec_open2(ctx, codec, null) < 0) {
                 log.debug("unable to open codec '{s}', skipping", .{candidate.name});

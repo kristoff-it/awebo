@@ -277,7 +277,7 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
         .width = @intCast(width),
         .height = @intCast(height),
         .fps = @intCast(fps),
-    });
+    }, .camera);
     assert(encoder.codec.kind == .h264);
 
     defer if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) {} else {

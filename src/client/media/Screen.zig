@@ -110,7 +110,7 @@ pub fn startCapture(
     sc.state = .{
         .active = .{
             .config = config,
-            .encoder = try .init(lossless, config),
+            .encoder = try .init(lossless, config, .screen),
         },
     };
 
