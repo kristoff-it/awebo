@@ -218,7 +218,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                     }
 
                     stream.ui_data = .{
-                        .context = stream,
+                        .context = vp,
                         .data = tex,
                         .deinit = deinitTexture,
                     };
