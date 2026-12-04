@@ -86,7 +86,7 @@ pub fn runHostManager(
             else => continue,
         };
 
-        awebo.network_utils.setTcpNoDelay(hc.tcp.stream.socket);
+        awebo.network_utils.setTcpNoDelay(io, hc.tcp.stream.socket);
 
         if (retry_count > 0) {
             log.debug("reconnected", .{});
@@ -373,8 +373,8 @@ pub fn runHostMediaManager(
     defer if (builtin.target.os.tag != .windows) sock.close(io);
 
     // set dscp to bump up priority of our packets.
-    awebo.network_utils.setUdpDscp(sock);
-    awebo.network_utils.setUdpBufferSize(sock);
+    awebo.network_utils.setUdpDscp(io, sock);
+    awebo.network_utils.setUdpBufferSize(io, sock);
 
     const Select = Io.Select(union(enum) {
         receive: @typeInfo(@TypeOf(runHostMediaReceiver)).@"fn".return_type.?,

@@ -103,7 +103,7 @@ pub fn run(io: Io, gpa: Allocator, it: *std.process.Args.Iterator) void {
         cli.fatal("unable to listen to '{f}': {t}", .{ cmd.tcp, err });
     };
     defer tcp.deinit(io);
-    awebo.network_utils.setTcpNoDelay(tcp.socket);
+    awebo.network_utils.setTcpNoDelay(io, tcp.socket);
 
     var tcp_future = io.concurrent(runTcpAccept, .{ io, gpa, tcp }) catch |err| fatalIo(err);
     defer {
@@ -118,8 +118,8 @@ pub fn run(io: Io, gpa: Allocator, it: *std.process.Args.Iterator) void {
     defer udp.close(io);
 
     // set dscp to bump up priority of our packets.
-    awebo.network_utils.setUdpDscp(udp);
-    awebo.network_utils.setUdpBufferSize(udp);
+    awebo.network_utils.setUdpDscp(io, udp);
+    awebo.network_utils.setUdpBufferSize(io, udp);
 
     var udp_future = io.concurrent(runUdpSocket, .{ io, gpa, udp }) catch |err| fatalIo(err);
     defer {
