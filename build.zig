@@ -78,14 +78,23 @@ pub fn build(b: *std.Build) void {
     // const tui, const tui_test = setupTui(b, target_tui, optimize, dep_optimize, client_version, client_local_cache, client_dummy);
     // b.installArtifact(tui);
 
-    const server_step = b.step("server", "Launch the server executable");
-    runArtifact(b, target, server_step, server);
+    const server_step = b.step("server", "Build and install the server");
+    server_step.dependOn(&b.addInstallArtifact(server, .{}).step);
 
-    const gui_step = b.step("gui", "Launch the GUI client");
-    runArtifact(b, target, gui_step, gui);
+    const run_server_step = b.step("run-server", "Launch the server");
+    runArtifact(b, target, run_server_step, server);
 
-    // const tui_step = b.step("tui", "Launch the TUI client");
-    // runArtifact(b, target, tui_step, tui);
+    const gui_step = b.step("gui", "Build and install the GUI client");
+    gui_step.dependOn(&b.addInstallArtifact(gui, .{}).step);
+
+    const run_gui_step = b.step("run-gui", "Launch the GUI client");
+    runArtifact(b, target, run_gui_step, gui);
+
+    // const tui_step = b.step("tui", "Build and install the TUI client");
+    // tui_step.dependOn(&b.addInstallArtifact(tui, .{}).step);
+    //
+    // const run_tui_step = b.step("run-tui", "Launch the TUI client");
+    // runArtifact(b, target, run_tui_step, tui);
 
     // const test_step = b.step("test", "run tests");
     // runArtifact(b, target, test_step, server_test);
