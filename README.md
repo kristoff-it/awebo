@@ -39,7 +39,7 @@ for [WebTransport](https://developer.mozilla.org/en-US/docs/Web/API/WebTransport
 ### Create a new server instance
 
 ```
-zig build server -- server init --server-name banana --owner-handle admin --owner-pass admin
+zig build run-server -- server init --server-name banana --owner-handle admin --owner-pass admin
 ```
 
 This is only needed the first time and whenever the schema changes (make sure to delete awebo.db before re-running the command).
@@ -47,13 +47,13 @@ This is only needed the first time and whenever the schema changes (make sure to
 ### Run the server:
 
 ```
-zig build server -- server run
+zig build run-server -- server run
 ```
 
 ### Run the client:
 
 ```
-zig build gui
+zig build run-gui
 ```
 
 The first time you will be asked to add a remote server, after that the info will be cached in the local config directory.
@@ -76,7 +76,7 @@ each with a different logged user, use the `-Dlocal-cache` build option like so:
 # from inside the awebo repository
 mkdir user1
 cd user1
-zig build gui -Dlocal-cache
+zig build run-gui -Dlocal-cache
 ```
 
 Repeat multiple times as needed replacing 'user1' with a different name.
