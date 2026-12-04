@@ -346,7 +346,7 @@ pub const Decoder = struct {
         avframe: *c.AVFrame,
         busy: std.atomic.Value(bool) = .init(false),
 
-        pub fn deinit(self: *Frame) void {
+        pub fn release(self: *Frame) void {
             self.busy.store(false, .monotonic);
         }
 
@@ -533,25 +533,18 @@ pub const Decoder = struct {
                 if (builtin.mode == .debug) assert(f.busy.load(.monotonic));
                 break :frame f;
             }
-
-            log.warn("both frames were busy and neither could be retreived!", .{});
         };
 
         ret = c.avcodec_receive_frame(d.ctx, frame.avframe);
         if (ret < 0) {
+            frame.release();
             const averror_eagain = -@as(c_int, c.EAGAIN);
             if (ret == averror_eagain) return error.NeedMoreData;
             if (ret == c.AVERROR_EOF) return error.EndOfStream;
             return error.ReceiveFrameFailed;
         }
 
-        // std.log.debug("decode format: {s}", .{c.av_get_pix_fmt_name(frame.avframe.format)});
-
-        if (d.video_stream.swapBackFrame(frame)) |dropped| {
-            log.debug("freeing dropped frame", .{});
-            dropped.deinit();
-        }
-
+        if (d.video_stream.swapBackFrame(frame)) |dropped| dropped.release();
         return delta;
     }
 };

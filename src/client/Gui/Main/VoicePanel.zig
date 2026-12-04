@@ -158,7 +158,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
             const maybe_frame = stream.swapFrontFrame(null);
 
             if (maybe_frame) |new| {
-                defer new.deinit();
+                defer new.release();
                 const img = new.getImage();
 
                 // std.log.debug("swap!", .{});

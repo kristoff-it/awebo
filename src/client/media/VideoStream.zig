@@ -126,8 +126,8 @@ pub fn destroy(vs: *VideoStream, gpa: Allocator) void {
     vs.video_thread.cancel(vs.core.io);
     vs.decoder.deinit();
     vs.packet_buffer.deinit(gpa);
-    if (vs.swapBackFrame(null)) |frame| frame.deinit();
-    if (vs.swapFrontFrame(null)) |frame| frame.deinit();
+    if (vs.swapBackFrame(null)) |frame| frame.release();
+    if (vs.swapFrontFrame(null)) |frame| frame.release();
     if (vs.ui_data) |ui| ui.deinit(gpa, ui.context, ui.data);
     gpa.destroy(vs);
     log.debug("video stream destroyed", .{});
@@ -269,14 +269,14 @@ fn videoThreadFallible(vs: *VideoStream) !void {
         const front = vs.swapFrontFrame(vs.swapBackFrame(null));
         if (front) |f| {
             log.warn("UI did not consume front frame!", .{});
-            f.deinit();
+            f.release();
         }
     }
 }
 
 const Dummy = struct {
     pub const Frame = opaque {
-        pub fn deinit(f: *Frame) void {
+        pub fn release(f: *Frame) void {
             _ = f;
         }
 
@@ -300,7 +300,7 @@ const Dummy = struct {
         _ = d;
         _ = data;
     }
-    pub fn deinit(d: *Dummy) void {
+    pub fn release(d: *Dummy) void {
         _ = d;
     }
     pub fn decodeFrame(d: *Dummy, data: []const u8, keyframe: bool) !u32 {
