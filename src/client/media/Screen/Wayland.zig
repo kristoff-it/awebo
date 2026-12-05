@@ -401,7 +401,7 @@ pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usiz
         const capture_at = start_time.addDuration(.fromMilliseconds(@intCast(delta_from_start_ms)));
         try std.Io.Timeout.sleep(.{ .deadline = capture_at.withClock(.awake) }, i.io);
 
-        log.debug("capture frame @ {d}!", .{delta_from_start_ms});
+        if (false) log.debug("capture frame @ {d}!", .{delta_from_start_ms});
         const awebo_frame: *WaylandFrame = if (i.frame_ready.isSet()) new_frame: {
             const f = wip_frame.?;
             wip_capture_frame.?.destroy();
