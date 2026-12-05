@@ -398,7 +398,7 @@ pub fn runHostMediaManager(
     _ = select.await() catch return;
 }
 
-pub fn runHostMediaReceiver(
+fn runHostMediaReceiver(
     core: *Core,
     sock: Io.net.Socket,
     server: *const Io.net.IpAddress,
@@ -487,12 +487,13 @@ pub fn runHostMediaReceiver(
     }
 }
 
-pub fn runHostMediaSender(
+fn runHostMediaSender(
     core: *Core,
     sock: Io.net.Socket,
     server: *const Io.net.IpAddress,
     host_id: HostId,
 ) !void {
+    const gpa = core.gpa;
     const io = core.io;
 
     log.debug("{s} started", .{@src().fn_name});
@@ -505,123 +506,181 @@ pub fn runHostMediaSender(
         // debug.dred_state = try .create();
     }
 
+    const max_bytes_per_message: u32 = 1280;
+
+    const max_batch_size: u32 = 32;
+
+    const batch_interval: Io.Duration = .fromNanoseconds(interval_ns: {
+        const target_bitrate: u32 = 16_000_000; // 16 Mbps
+        const batches_per_second = target_bitrate / (8 * max_bytes_per_message * max_batch_size);
+        break :interval_ns 1_000_000_000 / batches_per_second;
+    });
+
+    var batch_buf: [max_batch_size]Io.net.OutgoingMessage = undefined;
+    const batch_slices = try gpa.alloc([max_bytes_per_message]u8, max_batch_size);
+    defer gpa.free(batch_slices);
+
+    var pending: std.Deque(struct {
+        buf: [max_bytes_per_message]u8,
+        len: u16,
+    }) = .empty;
+    defer pending.deinit(gpa);
+
+    var next_send_timestamp: Io.Timestamp = .now(io, .awake);
+
     var sequence: u32 = 0;
     var restart: u32 = 1;
     var was_muted = true;
     while (true) {
-        const last = Io.Clock.awake.now(io);
-        var nothing_found = true;
+        var batch_len: usize = 0;
 
-        while (core.audio.capture_packets.beginRead()) |read| {
-            nothing_found = false;
-            if (debug != void) {
-                if (debug.send_bad_capture_packet.swap(false, .acq_rel)) {
-                    const new_seq: u32 = 1 << 31;
-                    log.debug("<<SETTING CAPTURE PACKET SEQ TO {}>>", .{new_seq});
-                    sequence = new_seq;
+        fill_batch: while (batch_len < batch_buf.len) {
+            if (core.audio.capture_packets.beginRead()) |read| {
+                defer core.audio.capture_packets.commitRead(read);
+
+                if (debug != void) {
+                    if (debug.send_bad_capture_packet.swap(false, .acq_rel)) {
+                        const new_seq: u32 = 1 << 31;
+                        log.debug("<<SETTING CAPTURE PACKET SEQ TO {}>>", .{new_seq});
+                        sequence = new_seq;
+                    }
+
+                    // if (debug.dred_decoder.parse(debug.dred_state, read.data, .deferred)) |info| {
+                    //     log.debug("outbound dred = {any}", .{info});
+                    // } else |err| {
+                    //     log.debug("outbound dred err = {t}", .{err});
+                    // }
                 }
 
-                // if (debug.dred_decoder.parse(debug.dred_state, read.data, .deferred)) |info| {
-                //     log.debug("outbound dred = {any}", .{info});
-                // } else |err| {
-                //     log.debug("outbound dred err = {t}", .{err});
-                // }
-            }
-
-            if (read.packet.len < 3) {
-                if (!was_muted) {
-                    sequence = 0;
-                    restart += 1;
-                    was_muted = true;
+                if (read.packet.len < 3) {
+                    if (!was_muted) {
+                        sequence = 0;
+                        restart += 1;
+                        was_muted = true;
+                    }
+                    continue :fill_batch;
                 }
-                core.audio.capture_packets.commitRead(read);
-                continue;
-            }
 
-            sequence += 1;
-            was_muted = false;
+                sequence += 1;
+                was_muted = false;
 
-            var buf: [1280]u8 = undefined;
-            const packet = awebo.protocol.media.Voice.serialize(
-                &buf,
-                .voice,
-                sequence,
-                restart,
-                read.packet.data[0..read.packet.len],
-            ) catch unreachable;
+                const packet = awebo.protocol.media.Voice.serialize(
+                    &batch_slices[batch_len],
+                    .voice,
+                    sequence,
+                    restart,
+                    read.packet.data[0..read.packet.len],
+                ) catch unreachable;
+                batch_buf[batch_len] = .{
+                    .address = server,
+                    .data_ptr = packet.ptr,
+                    .data_len = packet.len,
+                };
+                batch_len += 1;
 
-            core.audio.capture_packets.commitRead(read);
-            try sock.send(io, server, packet);
-            if (!read.packet.silence) try core.putEvent(.{
-                .network = .{
-                    .host_id = host_id,
-                    .cmd = .{
-                        .caller_speaking = .{
-                            .time_ns = core.now(),
-                            .caller = null,
+                if (!read.packet.silence) try core.putEvent(.{
+                    .network = .{
+                        .host_id = host_id,
+                        .cmd = .{
+                            .caller_speaking = .{
+                                .time_ns = core.now(),
+                                .caller = null,
+                            },
                         },
                     },
-                },
-            });
-        }
+                });
 
-        for ([2]*PacketRing(ScreenCapture.Packet, 8){
-            &core.screen_capture.packets,
-            &core.webcam_capture.packets,
-        }) |packets| {
-            while (packets.beginRead()) |read| {
-                nothing_found = false;
-
-                var batch: [64]Io.net.OutgoingMessage = undefined;
-                var batch_idx: usize = 0;
-
-                for (0..read.packet.full_chunks) |chunk_id| {
-                    batch[batch_idx] = .{
-                        .address = server,
-                        .data_ptr = read.packet.data.items[chunk_id * 1280 ..].ptr,
-                        .data_len = 1280,
-                    };
-                    batch_idx += 1;
-
-                    if (batch_idx == batch.len) {
-                        sock.sendMany(io, &batch, .{}) catch |err| {
-                            log.debug("sendmany error: {t}", .{err});
-                            return;
-                        };
-                        batch_idx = 0;
-                    }
-                }
-
-                assert(batch_idx < batch.len); // guaranteed we have space for one more message
-
-                if (read.packet.last_chunk_data > 0) {
-                    batch[batch_idx] = .{
-                        .address = server,
-                        .data_ptr = read.packet.data.items[read.packet.data.items.len..].ptr - (read.packet.last_chunk_data + udp_video_framing),
-                        .data_len = read.packet.last_chunk_data + udp_video_framing,
-                    };
-                    batch_idx += 1;
-                }
-
-                if (batch_idx > 0) {
-                    sock.sendMany(io, batch[0..batch_idx], .{}) catch |err| {
-                        log.debug("sendmany error: {t}", .{err});
-                        return;
-                    };
-                }
-
-                packets.commitRead(read);
+                continue :fill_batch;
             }
+
+            for ([2]*PacketRing(ScreenCapture.Packet, 8){
+                &core.screen_capture.packets,
+                &core.webcam_capture.packets,
+            }) |packets| {
+                if (packets.beginRead()) |read| {
+                    defer packets.commitRead(read);
+
+                    const first_chunk: []const u8 = switch (read.packet.full_chunks) {
+                        0 => read.packet.data.items[read.packet.data.items.len - (read.packet.last_chunk_data + udp_video_framing) ..],
+                        else => read.packet.data.items[0..max_bytes_per_message],
+                    };
+                    assert(first_chunk.len > 0);
+                    assert(first_chunk.len <= max_bytes_per_message);
+
+                    const dest_slice = batch_slices[batch_len][0..first_chunk.len];
+                    @memcpy(dest_slice, first_chunk);
+                    batch_buf[batch_len] = .{
+                        .address = server,
+                        .data_ptr = dest_slice.ptr,
+                        .data_len = dest_slice.len,
+                    };
+                    batch_len += 1;
+
+                    if (read.packet.full_chunks > 0) {
+                        // The other chunks are low-priority.
+                        try pending.ensureUnusedCapacity(gpa, read.packet.full_chunks);
+                        for (1..read.packet.full_chunks) |chunk_index| {
+                            pending.pushBackAssumeCapacity(undefined);
+                            const new_pending = pending.backPtr().?;
+                            new_pending.len = max_bytes_per_message;
+                            @memcpy(
+                                new_pending.buf[0..new_pending.len],
+                                read.packet.data.items[chunk_index * max_bytes_per_message ..][0..new_pending.len],
+                            );
+                        }
+                        if (read.packet.last_chunk_data > 0) {
+                            pending.pushBackAssumeCapacity(undefined);
+                            const new_pending = pending.backPtr().?;
+                            new_pending.len = @intCast(read.packet.last_chunk_data + udp_video_framing);
+                            @memcpy(
+                                new_pending.buf[0..new_pending.len],
+                                read.packet.data.items[read.packet.data.items.len - new_pending.len ..],
+                            );
+                        }
+                    }
+
+                    continue :fill_batch;
+                }
+            }
+
+            break :fill_batch;
         }
 
-        // nothing to read, sleep
-        if (nothing_found) {
-            try io.sleep(.fromMilliseconds(2), .awake);
-        } else {
-            const timeout: Io.Timeout = .{
-                .deadline = last.addDuration(.fromMilliseconds(8)).withClock(.awake),
+        // Everything high-priority is handled. If there's space left in the batch, fill it with
+        // pending low-priority messages. We mustn't do this until the above loop finishes because
+        // we need `pending` to have stable item pointers at this point.
+        const num_from_pending = @min(pending.len, batch_buf.len - batch_len);
+        for (0..num_from_pending) |pending_index| {
+            const pending_item = pending.atPtr(pending_index);
+            const payload = pending_item.buf[0..pending_item.len];
+            batch_buf[batch_len] = .{
+                .address = server,
+                .data_ptr = payload.ptr,
+                .data_len = payload.len,
             };
-            try timeout.sleep(io);
+            batch_len += 1;
+        }
+        // MLUGG TODO: this sucks
+        defer for (0..num_from_pending) |_| {
+            _ = pending.popFront();
+        };
+
+        if (batch_len > 0) {
+            try Io.Timeout.sleep(.{ .deadline = next_send_timestamp.withClock(.awake) }, io);
+            const maybe_err, const num_sent = sock.sendManyTimeout(io, batch_buf[0..batch_len], .{}, .none);
+            if (maybe_err) |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => {
+                    log.err("sendMany failed: {t}", .{err});
+                    return;
+                },
+            };
+            assert(num_sent == batch_len);
+            next_send_timestamp = Io.Timestamp.now(io, .awake).addDuration(batch_interval);
+        } else {
+            // Nothing to send, wait for a packet
+            try core.outgoing_media_packet_ready.wait(io);
+            core.outgoing_media_packet_ready.reset();
         }
     }
 }

@@ -15,7 +15,7 @@ const MiniaudioInterface = @import("Audio/Miniaudio.zig");
 const log = std.log.scoped(.audio);
 
 /// Space for buffered packets. Must be a power of 2.
-const buffer_len: usize = 16;
+const buffer_len: usize = 32;
 /// Number of packets that must be present in the buffer
 /// before we start playing. Must be lower than `buffer_len`
 const start_count = 5; // 5 packets @ 20ms = 100ms jitter
@@ -94,7 +94,7 @@ capture_noise_gate: std.atomic.Value(NoiseGate) = .init(.denoiser),
 capture_silence_count: u32 = 10,
 capture_stream: Stream(f32, 1),
 capture_encoder: *opus.Encoder,
-capture_packets: PacketRing(Packet, 8) = .empty,
+capture_packets: PacketRing(Packet, 32) = .empty,
 
 /// Same as input, but for the playback device
 playback_selected: ?usize = null,
@@ -462,6 +462,8 @@ pub fn capturePush(audio: *Audio, frames: [*]const f32, frame_count: u32) callco
         };
 
         audio.capture_packets.commitWrite(write);
+        const core: *Core = @alignCast(@fieldParentPtr("audio", audio));
+        core.outgoing_media_packet_ready.set(core.io);
     }
 }
 

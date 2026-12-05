@@ -56,7 +56,7 @@ fn compressedFramePushC(
 ) callconv(.c) void {
     const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
     @import("../Screen.zig").pushPacket(
-        core.gpa,
+        core,
         &wc.sequence,
         &wc.packets,
         .camera,
