@@ -353,7 +353,7 @@ pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usiz
     var wip_capture_frame: ?*wl_ext.ImageCopyCaptureFrameV1 = null;
     defer if (wip_capture_frame) |frame| frame.destroy();
 
-    const sc: *ScreenCapture = @fieldParentPtr("os", i);
+    const sc: *ScreenCapture = @alignCast(@fieldParentPtr("os", i));
     var frame_index: usize = 1;
     var last_sent_frame: ?*WaylandFrame = null;
     while (true) : (frame_index += 1) {

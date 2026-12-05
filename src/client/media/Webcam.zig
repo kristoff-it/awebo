@@ -6,7 +6,7 @@ const Io = std.Io;
 const awebo = @import("../../awebo.zig");
 const Core = @import("../Core.zig");
 const ScreenCapture = @import("Screen.zig");
-const PacketRing = @import("packet_ring.zig").PacketRing;
+const PacketQueue = @import("PacketQueue.zig");
 const MacOsInterface = @import("Webcam/MacOs.zig");
 const LinuxInterface = @import("Webcam/Linux.zig");
 const log = std.log.scoped(.webcam_capture);
@@ -30,7 +30,7 @@ new_frame: std.atomic.Value(?*Frame) = .init(null),
 
 /// True when we should be sending packets over the network.
 send: std.atomic.Value(bool) = .init(false),
-packets: PacketRing(ScreenCapture.Packet, 8) = .empty,
+packets: PacketQueue,
 sequence: u32 = 0,
 
 /// Os interface
@@ -62,13 +62,13 @@ pub const OsDevice = switch (builtin.target.os.tag) {
 /// Must call start() next to subscribe to device update notifications.
 /// WebcamCapture must be kept stored in Core as it uses fieldParentPtr to access it.
 pub fn init(wc: *WebcamCapture) void {
-    wc.* = .{ .os = undefined };
+    wc.* = .{ .packets = .empty, .os = undefined };
     wc.os.init();
 
     const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
-    for (&wc.packets.buffer) |*packet| {
-        packet.data = std.ArrayList(u8).initCapacity(core.gpa, 200_000) catch @panic("oom");
-    }
+    wc.packets.prepareBuffers(core.gpa, 200_000) catch |err| switch (err) {
+        error.OutOfMemory => @panic("oom"),
+    };
 }
 
 pub fn deinit(wc: *WebcamCapture) void {
@@ -83,9 +83,7 @@ pub fn deinit(wc: *WebcamCapture) void {
         core.gpa.free(cam.name);
     }
 
-    for (&wc.packets.buffer) |*packet| {
-        packet.data.deinit(core.gpa);
-    }
+    wc.packets.deinit(core.gpa);
 
     wc.devices.deinit(core.gpa);
 }

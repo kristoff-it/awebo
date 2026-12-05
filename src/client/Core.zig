@@ -168,7 +168,7 @@ pub fn run(core: *Core) void {
     defer core.gpa.free(playback_buf_left);
     const playback_buf_right = core.gpa.alloc(f32, 4096) catch oom();
     defer core.gpa.free(playback_buf_right);
-    core.audio.init(capture_buf, .{ playback_buf_left, playback_buf_right });
+    core.audio.init(core.gpa, capture_buf, .{ playback_buf_left, playback_buf_right });
     defer core.audio.deinit();
 
     log.debug("starting screen capture support", .{});

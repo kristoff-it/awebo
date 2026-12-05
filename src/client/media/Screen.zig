@@ -8,7 +8,7 @@ const Io = std.Io;
 const awebo = @import("../../awebo.zig");
 const media = awebo.protocol.media;
 const Core = @import("../Core.zig");
-const PacketRing = @import("packet_ring.zig").PacketRing;
+const PacketQueue = @import("PacketQueue.zig");
 const ffmpeg = @import("ffmpeg.zig");
 const VideoStream = @import("VideoStream.zig");
 const MacOsInterface = @import("Screen/MacOS.zig").Interface;
@@ -25,7 +25,6 @@ pub const State = union(enum) {
 };
 
 pub const Packet = struct {
-    payload: enum { audio, audio_silence, video, video_keyframe },
     full_chunks: usize,
     last_chunk_data: usize,
     data: std.ArrayList(u8),
@@ -48,7 +47,7 @@ new_frame: std.atomic.Value(?*Frame),
 last_keyframe_ms: u64 = 0,
 stop_mutex: Io.Mutex = .init,
 sequence: u32 = 0,
-packets: PacketRing(Packet, 8) = .empty,
+packets: PacketQueue,
 state: State = .off,
 send: std.atomic.Value(bool) = .init(false),
 os: OsInterface,
@@ -72,16 +71,15 @@ pub const Frame = switch (builtin.target.os.tag) {
 };
 
 pub fn init(sc: *ScreenCapture, io: Io, gpa: Allocator) void {
-    sc.* = .{ .new_frame = .init(null), .os = undefined };
+    sc.* = .{ .packets = .empty, .new_frame = .init(null), .os = undefined };
     switch (builtin.target.os.tag) {
         .linux => sc.os.init(io, gpa, sc),
         .macos => MacOsInterface.init(&sc.os, gpa, sc),
         else => unreachable,
     }
-
-    for (&sc.packets.buffer) |*packet| {
-        packet.data = std.ArrayList(u8).initCapacity(gpa, 200_000) catch @panic("oom");
-    }
+    sc.packets.prepareBuffers(gpa, 200_000) catch |err| switch (err) {
+        error.OutOfMemory => @panic("oom"),
+    };
 }
 
 fn reset(sc: *ScreenCapture) void {
@@ -94,9 +92,7 @@ fn reset(sc: *ScreenCapture) void {
 
 pub fn deinit(sc: *ScreenCapture, gpa: Allocator) void {
     sc.os.deinit();
-    for (&sc.packets.buffer) |*packet| {
-        packet.data.deinit(gpa);
-    }
+    sc.packets.deinit(gpa);
 }
 
 pub fn startCapture(
@@ -200,7 +196,7 @@ pub fn compressedFramePush(
 pub fn pushPacket(
     core: *Core,
     sequence: *u32,
-    packets: *PacketRing(Packet, 8),
+    packets: *PacketQueue,
     kind: awebo.protocol.media.StreamKind,
     data: []const u8,
     extradata: []const u8,
@@ -208,96 +204,72 @@ pub fn pushPacket(
 ) void {
     const gpa = core.gpa;
 
-    const pw = packets.beginWrite() orelse {
-        std.log.debug("dropping screencapture frame, network thread is too slow!", .{});
-        return;
-    };
-
-    sequence.* += 1;
-    pw.packet.data.clearRetainingCapacity();
-
     const header_size = @sizeOf(media.Header);
     const video_size = @sizeOf(media.Video);
-    const framing_size: usize = header_size + video_size;
+    const framing_size: u16 = header_size + video_size;
     const delta_size = @sizeOf(@TypeOf(delta));
     const extradata_size_size = @sizeOf(u16);
     const full_chunk_data = 1280 - framing_size;
     const total_size = delta_size + extradata_size_size + extradata.len + data.len;
-    const full_chunks: usize = @intCast(@divTrunc(total_size, full_chunk_data));
-    const last_chunk_data = total_size % full_chunk_data;
-    const total_chunks = full_chunks + if (last_chunk_data > 0) 1 else @as(usize, 0);
-    const total_size_framed = (total_chunks * framing_size) + total_size;
-    const keyframe = extradata.len > 0;
-    pw.packet.data.ensureUnusedCapacity(gpa, total_size_framed) catch @panic("oom");
-    pw.packet.data.items.len = total_size_framed;
-
-    // std.log.debug("packet {} total size {} framed size {} extradata: [{x}]", .{
-    //     sequence.*,
-    //     total_size,
-    //     total_size_framed,
-    //     extradata,
-    // });
-
-    const header: media.Header = .{
-        .stream_id = .{ .client_id = .{ .slot = 0, .user_id = .invalid }, .kind = kind },
-        .sequence = sequence.*,
+    const last_chunk_data: u16 = switch (total_size % full_chunk_data) {
+        0 => full_chunk_data,
+        else => |n| @intCast(n),
     };
+    const total_chunks = std.math.divCeil(usize, total_size, full_chunk_data) catch unreachable;
+    const keyframe = extradata.len > 0;
 
-    media.write.packedStruct(media.Header, pw.packet.data.items.ptr, header);
-    media.write.packedStruct(media.Video, pw.packet.data.items.ptr + header_size, .{
-        .chunk_id = 0,
-        .total_chunks = @intCast(total_chunks),
-        .keyframe = keyframe,
-    });
+    {
+        const packet_buf = (packets.beginWrite(gpa, .{
+            .num_chunks = @intCast(total_chunks),
+            .last_chunk_len = framing_size + last_chunk_data,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => @panic("oom"),
+        }) orelse {
+            std.log.debug("dropping screencapture frame, network thread is too slow!", .{});
+            return;
+        };
+        defer packets.commitWrite();
 
-    media.write.int(u32, pw.packet.data.items.ptr + framing_size, delta);
-    media.write.int(u16, pw.packet.data.items.ptr + framing_size + delta_size, @intCast(extradata.len));
-    @memcpy(pw.packet.data.items.ptr + framing_size + delta_size + extradata_size_size, extradata);
+        sequence.* += 1;
 
-    const start = framing_size + delta_size + extradata_size_size + extradata.len;
-    assert(start < full_chunk_data);
+        // std.log.debug("packet {} total size {} framed size {} extradata: [{x}]", .{
+        //     sequence.*,
+        //     total_size,
+        //     (total_chunks * framing_size) + total_size,
+        //     extradata,
+        // });
 
-    const data_start = 1280 - start;
-    @memcpy(pw.packet.data.items.ptr + start, data[0..@min(data_start, data.len)]);
+        const header: media.Header = .{
+            .stream_id = .{ .client_id = .{ .slot = 0, .user_id = .invalid }, .kind = kind },
+            .sequence = sequence.*,
+        };
 
-    if (full_chunks > 1) {
-        for (1..full_chunks) |chunk_id| {
-            const chunk = pw.packet.data.items.ptr + (chunk_id * 1280);
-            media.write.packedStruct(media.Header, chunk, header);
-            media.write.packedStruct(media.Video, chunk + header_size, .{
-                .chunk_id = @intCast(chunk_id),
+        var offset: usize = 0;
+        for (0..total_chunks) |chunk_index| {
+            const chunk_overlong = packet_buf[chunk_index * 1280 ..];
+            const chunk = chunk_overlong[0..@min(chunk_overlong.len, 1280)];
+            media.write.packedStruct(media.Header, chunk[0..header_size], header);
+            media.write.packedStruct(media.Video, chunk[header_size..][0..video_size], .{
+                .chunk_id = @intCast(chunk_index),
                 .total_chunks = @intCast(total_chunks),
                 .keyframe = keyframe,
             });
-
-            @memcpy(
-                chunk + framing_size,
-                data[data_start + (full_chunk_data * (chunk_id - 1)) ..][0..full_chunk_data],
-            );
+            var offset_in_chunk: u16 = framing_size;
+            if (chunk_index == 0) {
+                media.write.int(u32, chunk[offset_in_chunk..][0..delta_size], delta);
+                offset_in_chunk += delta_size;
+                media.write.int(u16, chunk[offset_in_chunk..][0..extradata_size_size], @intCast(extradata.len));
+                offset_in_chunk += extradata_size_size;
+                @memcpy(chunk[offset_in_chunk..][0..extradata.len], extradata);
+                offset_in_chunk += @intCast(extradata.len);
+            }
+            const chunk_data_len = chunk.len - offset_in_chunk;
+            @memcpy(chunk[offset_in_chunk..], data[offset..][0..chunk_data_len]);
+            offset += chunk_data_len;
         }
+        assert(offset == data.len);
     }
 
-    if (full_chunks > 0 and last_chunk_data > 0) {
-        const chunk = pw.packet.data.items.ptr + (full_chunks * 1280);
-        media.write.packedStruct(media.Header, chunk, header);
-        media.write.packedStruct(media.Video, chunk + header_size, .{
-            .chunk_id = @intCast(full_chunks),
-            .total_chunks = @intCast(total_chunks),
-            .keyframe = keyframe,
-        });
-
-        @memcpy(
-            chunk + framing_size,
-            data[data_start + (full_chunk_data * (full_chunks - 1)) ..],
-        );
-    }
-
-    pw.packet.payload = if (keyframe) .video_keyframe else .video;
-    pw.packet.full_chunks = full_chunks;
-    pw.packet.last_chunk_data = last_chunk_data;
-    assert(full_chunks > 0 or last_chunk_data > 0);
-
-    packets.commitWrite(pw);
     core.outgoing_media_packet_ready.set(core.io);
 }
 

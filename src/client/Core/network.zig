@@ -8,7 +8,6 @@ const opus = @import("../media/Audio/opus.zig");
 const persistence = @import("../Core/persistence.zig");
 const Core = @import("../Core.zig");
 const Media = @import("../Media.zig");
-const PacketRing = @import("../media/packet_ring.zig").PacketRing;
 const ScreenCapture = @import("../media/Screen.zig");
 const HostView = Core.HostView;
 const TcpMessage = awebo.protocol.TcpMessage;
@@ -493,7 +492,6 @@ fn runHostMediaSender(
     server: *const Io.net.IpAddress,
     host_id: HostId,
 ) !void {
-    const gpa = core.gpa;
     const io = core.io;
 
     log.debug("{s} started", .{@src().fn_name});
@@ -511,159 +509,66 @@ fn runHostMediaSender(
     const max_batch_size: u32 = 32;
 
     const batch_interval: Io.Duration = .fromNanoseconds(interval_ns: {
-        const target_bitrate: u32 = 16_000_000; // 16 Mbps
+        const target_bitrate: u32 = 30_000_000; // 30 Mbps
         const batches_per_second = target_bitrate / (8 * max_bytes_per_message * max_batch_size);
         break :interval_ns 1_000_000_000 / batches_per_second;
     });
 
-    var batch_buf: [max_batch_size]Io.net.OutgoingMessage = undefined;
-    const batch_slices = try gpa.alloc([max_bytes_per_message]u8, max_batch_size);
-    defer gpa.free(batch_slices);
-
-    var pending: std.Deque(struct {
-        buf: [max_bytes_per_message]u8,
-        len: u16,
-    }) = .empty;
-    defer pending.deinit(gpa);
-
     var next_send_timestamp: Io.Timestamp = .now(io, .awake);
 
-    var sequence: u32 = 0;
-    var restart: u32 = 1;
-    var was_muted = true;
     while (true) {
+        defer core.audio.capture_packets.commitAllReads();
+        defer core.webcam_capture.packets.commitAllReads();
+        defer core.screen_capture.packets.commitAllReads();
+
+        var batch_buf: [max_batch_size]Io.net.OutgoingMessage = undefined;
         var batch_len: usize = 0;
 
-        fill_batch: while (batch_len < batch_buf.len) {
-            if (core.audio.capture_packets.beginRead()) |read| {
-                defer core.audio.capture_packets.commitRead(read);
-
-                if (debug != void) {
-                    if (debug.send_bad_capture_packet.swap(false, .acq_rel)) {
-                        const new_seq: u32 = 1 << 31;
-                        log.debug("<<SETTING CAPTURE PACKET SEQ TO {}>>", .{new_seq});
-                        sequence = new_seq;
-                    }
-
-                    // if (debug.dred_decoder.parse(debug.dred_state, read.data, .deferred)) |info| {
-                    //     log.debug("outbound dred = {any}", .{info});
-                    // } else |err| {
-                    //     log.debug("outbound dred err = {t}", .{err});
-                    // }
-                }
-
-                if (read.packet.len < 3) {
-                    if (!was_muted) {
-                        sequence = 0;
-                        restart += 1;
-                        was_muted = true;
-                    }
-                    continue :fill_batch;
-                }
-
-                sequence += 1;
-                was_muted = false;
-
-                const packet = awebo.protocol.media.Voice.serialize(
-                    &batch_slices[batch_len],
-                    .voice,
-                    sequence,
-                    restart,
-                    read.packet.data[0..read.packet.len],
-                ) catch unreachable;
-                batch_buf[batch_len] = .{
-                    .address = server,
-                    .data_ptr = packet.ptr,
-                    .data_len = packet.len,
-                };
-                batch_len += 1;
-
-                if (!read.packet.silence) try core.putEvent(.{
-                    .network = .{
+        while (batch_len < batch_buf.len) {
+            if (core.audio.capture_packets.beginReadMainChunk()) |p| {
+                _, const data = awebo.protocol.media.Voice.parse(p[@sizeOf(awebo.protocol.media.Header)..]).?;
+                if (opus.packetHasLbrr(data) catch false) {
+                    try core.putEvent(.{ .network = .{
                         .host_id = host_id,
-                        .cmd = .{
-                            .caller_speaking = .{
-                                .time_ns = core.now(),
-                                .caller = null,
-                            },
-                        },
-                    },
-                });
-
-                continue :fill_batch;
-            }
-
-            for ([2]*PacketRing(ScreenCapture.Packet, 8){
-                &core.screen_capture.packets,
-                &core.webcam_capture.packets,
-            }) |packets| {
-                if (packets.beginRead()) |read| {
-                    defer packets.commitRead(read);
-
-                    const first_chunk: []const u8 = switch (read.packet.full_chunks) {
-                        0 => read.packet.data.items[read.packet.data.items.len - (read.packet.last_chunk_data + udp_video_framing) ..],
-                        else => read.packet.data.items[0..max_bytes_per_message],
-                    };
-                    assert(first_chunk.len > 0);
-                    assert(first_chunk.len <= max_bytes_per_message);
-
-                    const dest_slice = batch_slices[batch_len][0..first_chunk.len];
-                    @memcpy(dest_slice, first_chunk);
-                    batch_buf[batch_len] = .{
-                        .address = server,
-                        .data_ptr = dest_slice.ptr,
-                        .data_len = dest_slice.len,
-                    };
-                    batch_len += 1;
-
-                    if (read.packet.full_chunks > 0) {
-                        // The other chunks are low-priority.
-                        try pending.ensureUnusedCapacity(gpa, read.packet.full_chunks);
-                        for (1..read.packet.full_chunks) |chunk_index| {
-                            pending.pushBackAssumeCapacity(undefined);
-                            const new_pending = pending.backPtr().?;
-                            new_pending.len = max_bytes_per_message;
-                            @memcpy(
-                                new_pending.buf[0..new_pending.len],
-                                read.packet.data.items[chunk_index * max_bytes_per_message ..][0..new_pending.len],
-                            );
-                        }
-                        if (read.packet.last_chunk_data > 0) {
-                            pending.pushBackAssumeCapacity(undefined);
-                            const new_pending = pending.backPtr().?;
-                            new_pending.len = @intCast(read.packet.last_chunk_data + udp_video_framing);
-                            @memcpy(
-                                new_pending.buf[0..new_pending.len],
-                                read.packet.data.items[read.packet.data.items.len - new_pending.len ..],
-                            );
-                        }
-                    }
-
-                    continue :fill_batch;
+                        .cmd = .{ .caller_speaking = .{
+                            .time_ns = core.now(),
+                            .caller = null,
+                        } },
+                    } });
                 }
+                batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
+                batch_len += 1;
+                continue;
             }
 
-            break :fill_batch;
-        }
+            assert(core.audio.capture_packets.beginReadAdditionalChunk() == null); // all audio packets fit in one chunk
 
-        // Everything high-priority is handled. If there's space left in the batch, fill it with
-        // pending low-priority messages. We mustn't do this until the above loop finishes because
-        // we need `pending` to have stable item pointers at this point.
-        const num_from_pending = @min(pending.len, batch_buf.len - batch_len);
-        for (0..num_from_pending) |pending_index| {
-            const pending_item = pending.atPtr(pending_index);
-            const payload = pending_item.buf[0..pending_item.len];
-            batch_buf[batch_len] = .{
-                .address = server,
-                .data_ptr = payload.ptr,
-                .data_len = payload.len,
-            };
-            batch_len += 1;
+            if (core.webcam_capture.packets.beginReadMainChunk()) |p| {
+                batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
+                batch_len += 1;
+                continue;
+            }
+
+            if (core.screen_capture.packets.beginReadMainChunk()) |p| {
+                batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
+                batch_len += 1;
+                continue;
+            }
+
+            if (core.webcam_capture.packets.beginReadAdditionalChunk()) |p| {
+                batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
+                batch_len += 1;
+                continue;
+            }
+
+            if (core.screen_capture.packets.beginReadAdditionalChunk()) |p| {
+                batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
+                batch_len += 1;
+                continue;
+            }
+
+            break;
         }
-        // TODO: this sucks, we should replace this deque by improving the packet ring
-        defer for (0..num_from_pending) |_| {
-            _ = pending.popFront();
-        };
 
         if (batch_len > 0) {
             try Io.Timeout.sleep(.{ .deadline = next_send_timestamp.withClock(.awake) }, io);
