@@ -193,8 +193,8 @@ fn videoThreadFallible(vs: *VideoStream) !void {
         } else vs.packet_buffer.nextPacket(io) catch |err| switch (err) {
             else => |e| return e,
             error.NoPacket => {
-                log.warn("lost packet, future decode may fail", .{});
-                last_seq = try vs.packet_buffer.skipOne(io);
+                log.warn("lost packet, restarting from keyframe", .{});
+                maybe_keyframe_pts = null;
                 continue;
             },
         };
