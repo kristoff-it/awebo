@@ -107,7 +107,7 @@ pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.proto
     };
 
     vs.packet_buffer = .init(awebo.protocol.media.Video.data_per_chunk, switch (profile) {
-        .screen => .fromMilliseconds(500),
+        .screen => .fromMilliseconds(1500),
         .camera => .fromMilliseconds(100),
     });
     errdefer vs.packet_buffer.deinit(core.gpa);
