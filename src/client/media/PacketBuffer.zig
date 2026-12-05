@@ -324,18 +324,6 @@ fn nextPacketInner(pb: *PacketBuffer, io: Io) SubmittedPacket {
         .correction = correction,
     };
 }
-pub fn skipOne(pb: *PacketBuffer, io: Io) Io.Cancelable!u32 {
-    const delay: Io.Duration, const seq: u32 = packet: {
-        try pb.mutex.lock(io);
-        defer pb.mutex.unlock(io);
-        const seq = pb.head_seq;
-        pb.head +%= 1;
-        pb.head_seq +%= 1;
-        break :packet .{ pb.inter_packet_delta, seq };
-    };
-    try io.sleep(delay, .awake);
-    return seq;
-}
 
 pub const Packet = struct {
     /// If this is 0, all other fields are `undefined`, other than `chunk_bits` and `buf` which
