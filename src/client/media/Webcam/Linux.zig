@@ -710,7 +710,7 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
             continue;
         };
 
-        ScreenCapture.pushPacket(gpa, &wc.sequence, &wc.packets, .camera, packet, extradata, @intCast(now - last_keyframe_ms));
+        ScreenCapture.pushPacket(core, &wc.sequence, &wc.packets, .camera, packet, extradata, @intCast(now - last_keyframe_ms));
 
         if (extradata.len > 0) last_keyframe_ms = now;
     }

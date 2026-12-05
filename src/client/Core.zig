@@ -55,6 +55,8 @@ error_messages: std.ArrayList([]const u8) = .empty,
 // this is only set to pass the message to `chat_panel`
 search_messages_reply: ?awebo.protocol.server.SearchMessagesReply = null,
 
+outgoing_media_packet_ready: Io.Event,
+
 pub const ui = @import("Core/ui.zig");
 pub const Device = @import("Device.zig");
 pub const StringPool = @import("StringPool.zig");
@@ -132,6 +134,7 @@ pub fn init(
         },
         .webcam_capture = undefined, // inited in Core.run
         .audio = undefined, // inited in Core.run
+        .outgoing_media_packet_ready = .unset,
     };
 }
 

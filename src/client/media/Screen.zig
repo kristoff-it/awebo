@@ -194,11 +194,11 @@ pub fn compressedFramePush(
     if (!sc.send.load(.unordered)) return;
 
     const core: *Core = @alignCast(@fieldParentPtr("screen_capture", sc));
-    pushPacket(core.gpa, &sc.sequence, &sc.packets, .screen, data, extradata, delta);
+    pushPacket(core, &sc.sequence, &sc.packets, .screen, data, extradata, delta);
 }
 
 pub fn pushPacket(
-    gpa: Allocator,
+    core: *Core,
     sequence: *u32,
     packets: *PacketRing(Packet, 8),
     kind: awebo.protocol.media.StreamKind,
@@ -206,6 +206,8 @@ pub fn pushPacket(
     extradata: []const u8,
     delta: u32,
 ) void {
+    const gpa = core.gpa;
+
     const pw = packets.beginWrite() orelse {
         std.log.debug("dropping screencapture frame, network thread is too slow!", .{});
         return;
@@ -296,6 +298,7 @@ pub fn pushPacket(
     assert(full_chunks > 0 or last_chunk_data > 0);
 
     packets.commitWrite(pw);
+    core.outgoing_media_packet_ready.set(core.io);
 }
 
 pub const DummyInterface = opaque {
