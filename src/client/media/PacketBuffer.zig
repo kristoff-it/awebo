@@ -23,6 +23,9 @@ head_seq: u32,
 last_target_update: ?Io.Timestamp,
 target_buffered_duration: Io.Duration,
 inter_packet_delta: Io.Duration,
+/// How far a packet's buffered duration can move either side of `target_buffered_duration` before
+/// we start assuming we have desynced and attempting to correct for it.
+allowance: Io.Duration,
 
 packets: [packet_buffer_len]Packet,
 submitted_buf: []u8,
@@ -141,19 +144,21 @@ fn updateTarget(pb: *PacketBuffer, io: Io) void {
     // buffering the packet for two standard deviations (this time of the *inter*-packet delta).
     target_buffered_ns += @round(2.0 * inter_packet_delta_stddev);
 
-    // Even on the most stable network in the world, it's probably a good idea to buffer by a single
-    // packet, in case of very rare packet loss or something.
-    target_buffered_ns = @max(target_buffered_ns, @as(u95, @round(inter_packet_delta_avg)));
+    // We should have a bit of extra leniency to account for possibilities such as very rare packet
+    // loss, a spike in encoding time for a single frame, etc. Adding an extra inter-packet delta
+    // (i.e. one frame's worth of time) seems like a good tradeoff.
+    target_buffered_ns += @round(inter_packet_delta_avg);
 
     target_buffered_ns = @intCast(@min(target_buffered_ns, pb.max_buffered_duration.toNanoseconds()));
 
     pb.target_buffered_duration = .fromNanoseconds(target_buffered_ns);
     pb.inter_packet_delta = .fromNanoseconds(@round(inter_packet_delta_avg));
+    pb.allowance = .fromNanoseconds(@round(@max(2.0 * inter_packet_delta_stddev, inter_packet_delta_avg)));
     pb.last_target_update = .now(io, .awake);
 
-    log.debug("inter-packet delta: {f} +/- {f}", .{ Io.Duration.fromNanoseconds(@round(inter_packet_delta_avg)), Io.Duration.fromNanoseconds(@round(inter_packet_delta_stddev)) });
-    log.debug("intra-keyframe delta: {f} +/- {f}", .{ Io.Duration.fromNanoseconds(@round(intra_keyframe_delta_avg)), Io.Duration.fromNanoseconds(@round(intra_keyframe_delta_stddev)) });
-    log.debug("target buffer duration: {f}", .{pb.target_buffered_duration});
+    log.debug("inter-packet delta: {f} (σ = {f})", .{ Io.Duration.fromNanoseconds(@round(inter_packet_delta_avg)), Io.Duration.fromNanoseconds(@round(inter_packet_delta_stddev)) });
+    log.debug("intra-keyframe delta: {f} (σ = {f})", .{ Io.Duration.fromNanoseconds(@round(intra_keyframe_delta_avg)), Io.Duration.fromNanoseconds(@round(intra_keyframe_delta_stddev)) });
+    log.debug("target buffer duration: {f} +/- {f}", .{ pb.target_buffered_duration, pb.allowance });
 }
 
 pub fn init(max_chunk_len: usize, max_buffered_duration: Io.Duration) PacketBuffer {
@@ -170,6 +175,7 @@ pub fn init(max_chunk_len: usize, max_buffered_duration: Io.Duration) PacketBuff
         .last_target_update = null,
         .target_buffered_duration = .zero,
         .inter_packet_delta = .zero,
+        .allowance = .zero,
 
         .packets = @splat(.{
             .seq = 0,
@@ -294,20 +300,20 @@ pub fn nextPacket(
 /// Assumes that `pb.mutex` is held and that `pb.packets[pb.head]` is an unsubmitted packet.
 fn nextPacketInner(pb: *PacketBuffer, io: Io) SubmittedPacket {
     const p = &pb.packets[pb.head];
+    assert(p.seq == pb.head_seq);
     pb.head +%= 1;
     pb.head_seq +%= 1;
-    assert(p.seq != 0);
     std.mem.swap([]u8, &p.buf, &pb.submitted_buf);
     const payload_len = (p.num_chunks - 1) * pb.max_chunk_len + p.last_chunk_len;
     const correction: Io.Duration = .fromNanoseconds(correction_ns: {
         const buffered_duration = p.timestamps.start.untilNow(io, .awake);
         const ns_from_ideal = buffered_duration.toNanoseconds() - pb.target_buffered_duration.toNanoseconds();
-        const inter_packet_ns = pb.inter_packet_delta.toNanoseconds();
-        if (ns_from_ideal >= 0 and ns_from_ideal < inter_packet_ns) {
+        if (ns_from_ideal > -pb.allowance.toNanoseconds() and ns_from_ideal < pb.allowance.toNanoseconds()) {
             break :correction_ns 0;
         } else {
+            const inter_packet_ns = pb.inter_packet_delta.toNanoseconds();
             break :correction_ns std.math.clamp(
-                @divFloor(-ns_from_ideal, 20),
+                @divFloor(-ns_from_ideal, 2),
                 @divFloor(-inter_packet_ns, 5),
                 @divFloor(inter_packet_ns, 5),
             );
