@@ -313,7 +313,6 @@ pub const Encoder = struct {
                 return error.SendFrameFailed;
             }
         }
-        // c.av_frame_unref(e.frame);
 
         // c.av_packet_unref(e.packet);
         {
@@ -336,7 +335,44 @@ pub const Decoder = struct {
     video_stream: *VideoStream,
     ctx: ?*c.AVCodecContext,
     packet: *c.AVPacket,
-    frames: [2]Frame,
+    /// Triple buffering: with 3 frames, the frontend can use a frame while the decoder is decoding
+    /// into one, while the frontend can still get a new front frame at any time (without tearing).
+    frames: [3]Frame,
+
+    frame_indices: std.atomic.Value(packed struct(u8) {
+        /// Index into `frames` of the frame which is currently being drawn to the screen and which
+        /// therefore must not be clobbered by the decoder.
+        ///
+        /// `.none` means there is no decoded frame available yet.
+        front: FrameIndex,
+        /// Index into `frames` of the frame which was most recently decoded. This frame is not
+        /// being written to by the decoder so is able to become the `front_frame`.
+        ///
+        /// `.none` means there is no decoded frame available yet.
+        latest: FrameIndex,
+        _: u4 = 0,
+    }),
+
+    const FrameIndex = enum(u2) { none = 3, _ };
+
+    /// Called by the UI thread to update a texture with this frame.
+    pub fn getFrontFrame(d: *Decoder) ?Frame {
+        // Set `front_frame` to the most recently rendered frame
+        var prev = d.frame_indices.load(.monotonic);
+        while (prev.front != prev.latest) {
+            prev = d.frame_indices.cmpxchgWeak(prev, .{
+                .front = prev.latest,
+                .latest = prev.latest,
+            }, .acq_rel, .monotonic) orelse .{
+                .front = prev.latest,
+                .latest = prev.latest,
+            };
+        }
+        return switch (prev.front) {
+            .none => null,
+            _ => |i| d.frames[@backingInt(i)],
+        };
+    }
 
     /// `avframe.data[0..3]` are the plane pointers (Y, U, V for YUV formats).
     /// `avframe.linesize[0..3]` are the row strides in bytes.
@@ -344,35 +380,38 @@ pub const Decoder = struct {
     /// describe the image layout.
     pub const Frame = struct {
         avframe: *c.AVFrame,
-        busy: std.atomic.Value(bool) = .init(false),
 
-        pub fn release(self: *Frame) void {
-            self.busy.store(false, .monotonic);
+        pub fn create() error{OutOfMemory}!Frame {
+            const avframe = c.av_frame_alloc() orelse return error.OutOfMemory;
+            return .{ .avframe = avframe };
         }
 
-        pub fn getImage(f: *Frame) VideoStream.Image {
+        pub fn destroy(f: *Frame) void {
+            var avframe: ?*c.AVFrame = f.avframe;
+            c.av_frame_free(&avframe);
+            assert(avframe == null);
+            f.* = undefined;
+        }
+
+        pub fn getImage(f: Frame) VideoStream.Image {
             return switch (f.avframe.format) {
-                c.AV_PIX_FMT_YUV420P, c.AV_PIX_FMT_YUVJ420P => .{
-                    .yuv = .{
-                        .height = @intCast(f.avframe.height),
-                        .width = @intCast(f.avframe.width),
-                        .y = @ptrCast(f.avframe.data[0]),
-                        .cb = @ptrCast(f.avframe.data[1]),
-                        .cr = @ptrCast(f.avframe.data[2]),
-                        .y_stride = @intCast(f.avframe.linesize[0]),
-                        .cb_stride = @intCast(f.avframe.linesize[1]),
-                        .cr_stride = @intCast(f.avframe.linesize[2]),
-                        .color = if (f.avframe.format == c.AV_PIX_FMT_YUV420P) .bt709v else .bt709f,
-                    },
-                },
-                c.AV_PIX_FMT_BGRA => .{
-                    .bgra = .{
-                        .height = @intCast(f.avframe.height),
-                        .width = @intCast(f.avframe.width),
-                        .pixels = @ptrCast(f.avframe.data[0]),
-                        .stride = @intCast(f.avframe.linesize[0]),
-                    },
-                },
+                c.AV_PIX_FMT_YUV420P, c.AV_PIX_FMT_YUVJ420P => .{ .yuv = .{
+                    .height = @intCast(f.avframe.height),
+                    .width = @intCast(f.avframe.width),
+                    .y = @ptrCast(f.avframe.data[0]),
+                    .cb = @ptrCast(f.avframe.data[1]),
+                    .cr = @ptrCast(f.avframe.data[2]),
+                    .y_stride = @intCast(f.avframe.linesize[0]),
+                    .cb_stride = @intCast(f.avframe.linesize[1]),
+                    .cr_stride = @intCast(f.avframe.linesize[2]),
+                    .color = if (f.avframe.format == c.AV_PIX_FMT_YUV420P) .bt709v else .bt709f,
+                } },
+                c.AV_PIX_FMT_BGRA => .{ .bgra = .{
+                    .height = @intCast(f.avframe.height),
+                    .width = @intCast(f.avframe.width),
+                    .pixels = @ptrCast(f.avframe.data[0]),
+                    .stride = @intCast(f.avframe.linesize[0]),
+                } },
 
                 else => |pix_fmt| {
                     std.debug.panic("found unexpected pix fmt: '{s}'\n", .{
@@ -391,20 +430,21 @@ pub const Decoder = struct {
         // so it won't try to call av_buffer_unref on it.
         packet.buf = null;
 
-        var avframe1: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
-        errdefer c.av_frame_free(@ptrCast(&avframe1));
+        var frame0: Frame = try .create();
+        errdefer frame0.destroy();
 
-        var avframe2: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
-        errdefer c.av_frame_free(@ptrCast(&avframe2));
+        var frame1: Frame = try .create();
+        errdefer frame1.destroy();
+
+        var frame2: Frame = try .create();
+        errdefer frame2.destroy();
 
         return .{
             .video_stream = vs,
             .ctx = null,
             .packet = packet,
-            .frames = .{
-                .{ .avframe = avframe1 },
-                .{ .avframe = avframe2 },
-            },
+            .frames = .{ frame0, frame1, frame2 },
+            .frame_indices = .init(.{ .front = .none, .latest = .none }),
         };
     }
 
@@ -481,7 +521,7 @@ pub const Decoder = struct {
     }
 
     pub fn deinit(d: *Decoder) void {
-        for (&d.frames) |*f| c.av_frame_free(@ptrCast(&f.avframe));
+        for (&d.frames) |*frame| frame.destroy();
         c.av_packet_free(@ptrCast(&d.packet));
         if (d.ctx != null) {
             c.avcodec_free_context(&d.ctx); // also frees extradata
@@ -516,35 +556,34 @@ pub const Decoder = struct {
         var ret = c.avcodec_send_packet(d.ctx, d.packet);
         if (ret < 0) return error.SendPacketFailed;
 
-        const frame: *Frame = frame: while (true) {
-            for (&d.frames) |*f| {
-                if (!f.busy.load(.monotonic)) {
-                    f.busy.store(true, .monotonic);
-                    break :frame f;
-                }
-            }
-
-            if (d.video_stream.swapFrontFrame(null)) |f| {
-                if (builtin.mode == .debug) assert(f.busy.load(.monotonic));
-                break :frame f;
-            }
-
-            if (d.video_stream.swapBackFrame(null)) |f| {
-                if (builtin.mode == .debug) assert(f.busy.load(.monotonic));
-                break :frame f;
-            }
+        var prev_frame_indices = d.frame_indices.load(.acquire);
+        const frame_index: FrameIndex = frame: {
+            const front = @backingInt(prev_frame_indices.front);
+            const latest = @backingInt(prev_frame_indices.latest);
+            if (front != 0 and latest != 0) break :frame @fromBackingInt(0);
+            if (front != 1 and latest != 1) break :frame @fromBackingInt(1);
+            if (front != 2 and latest != 2) break :frame @fromBackingInt(2);
+            unreachable; // i'm no mathematician but i don't think `{front,latest}` can be a superset of `{0,1,2}`
         };
 
-        ret = c.avcodec_receive_frame(d.ctx, frame.avframe);
+        ret = c.avcodec_receive_frame(d.ctx, d.frames[@backingInt(frame_index)].avframe);
         if (ret < 0) {
-            frame.release();
             const averror_eagain = -@as(c_int, c.EAGAIN);
             if (ret == averror_eagain) return error.NeedMoreData;
             if (ret == c.AVERROR_EOF) return error.EndOfStream;
             return error.ReceiveFrameFailed;
         }
 
-        if (d.video_stream.swapBackFrame(frame)) |dropped| dropped.release();
+        // Make the frame available by updating `frame_indices.latest`
+        while (d.frame_indices.cmpxchgWeak(prev_frame_indices, .{
+            .front = prev_frame_indices.front,
+            .latest = frame_index,
+        }, .release, .monotonic)) |new_frame_indices| {
+            assert(new_frame_indices.latest == prev_frame_indices.latest);
+            assert(new_frame_indices.front != frame_index);
+            prev_frame_indices = new_frame_indices;
+        }
+
         return delta;
     }
 };

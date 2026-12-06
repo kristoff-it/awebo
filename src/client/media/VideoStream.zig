@@ -79,17 +79,12 @@ format: awebo.protocol.media.Format,
 packet_buffer: PacketBuffer,
 video_thread: Io.Future(void),
 
-frame_back: std.atomic.Value(?*Decoder.Frame) = .init(null),
-frame_front: std.atomic.Value(?*Decoder.Frame) = .init(null),
-
 /// Convenience field that the UI can use to tie
 /// related artifacts to a video stream, e.g. the
 /// texture used to render the current frame.
 ui_data: ?UiData,
 
-decoder: Decoder,
-
-const Decoder = if (options.dummy) Dummy else ffmpeg.Decoder;
+decoder: ffmpeg.Decoder,
 
 pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.protocol.media.Format) !*VideoStream {
     const vs = try core.gpa.create(VideoStream);
@@ -100,8 +95,6 @@ pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.proto
         .format = format,
         .packet_buffer = undefined,
         .video_thread = undefined,
-        .frame_back = .init(null),
-        .frame_front = .init(null),
         .ui_data = null,
         .decoder = undefined,
     };
@@ -126,8 +119,6 @@ pub fn destroy(vs: *VideoStream, gpa: Allocator) void {
     vs.video_thread.cancel(vs.core.io);
     vs.decoder.deinit();
     vs.packet_buffer.deinit(gpa);
-    if (vs.swapBackFrame(null)) |frame| frame.release();
-    if (vs.swapFrontFrame(null)) |frame| frame.release();
     if (vs.ui_data) |ui| ui.deinit(gpa, ui.context, ui.data);
     gpa.destroy(vs);
     log.debug("video stream destroyed", .{});
@@ -152,15 +143,10 @@ pub fn pushChunk(vs: *VideoStream, seq: u32, body: []u8) void {
     };
 }
 
-/// Function with C callconv that the OS can invoke whenever
-/// a new video frame is ready.
-pub fn swapBackFrame(vs: *VideoStream, new: ?*Decoder.Frame) callconv(.c) ?*Decoder.Frame {
-    return vs.frame_back.swap(new, .acq_rel);
-}
-
 /// Called by the UI thread to update a texture with this frame.
-pub fn swapFrontFrame(vs: *VideoStream, new: ?*Decoder.Frame) ?*Decoder.Frame {
-    return vs.frame_front.swap(new, .acq_rel);
+pub fn getFrontFrame(vs: *VideoStream) ?Image {
+    const frame = vs.decoder.getFrontFrame() orelse return null;
+    return frame.getImage();
 }
 
 /// Runs as a high priority thread, pulls at regular intervals
@@ -265,48 +251,5 @@ fn videoThreadFallible(vs: *VideoStream) !void {
         }
 
         try Io.Timeout.sleep(.{ .deadline = frame_pts.withClock(.awake) }, io);
-
-        const front = vs.swapFrontFrame(vs.swapBackFrame(null));
-        if (front) |f| {
-            log.warn("UI did not consume front frame!", .{});
-            f.release();
-        }
     }
 }
-
-const Dummy = struct {
-    pub const Frame = opaque {
-        pub fn release(f: *Frame) void {
-            _ = f;
-        }
-
-        pub fn getImage(f: *Frame) Image {
-            _ = f;
-            return .{
-                .bgra = .{
-                    .height = 0,
-                    .width = 0,
-                    .pixels = &.{},
-                },
-            };
-        }
-    };
-
-    pub fn init(vs: *VideoStream) error{OutOfMemory}!Dummy {
-        _ = vs;
-        return .{};
-    }
-    pub fn start(d: *Dummy, data: []const u8) !void {
-        _ = d;
-        _ = data;
-    }
-    pub fn release(d: *Dummy) void {
-        _ = d;
-    }
-    pub fn decodeFrame(d: *Dummy, data: []const u8, keyframe: bool) !u32 {
-        _ = d;
-        _ = data;
-        _ = keyframe;
-        return 0;
-    }
-};

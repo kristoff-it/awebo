@@ -155,101 +155,65 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
 
             any_stream = true;
 
-            const maybe_frame = stream.swapFrontFrame(null);
+            if (stream.getFrontFrame()) |image| {
+                const backend = dvui.currentWindow().backend;
 
-            if (maybe_frame) |new| {
-                defer new.release();
-                const img = new.getImage();
+                const width: u32, const height: u32, const pixels: [*]const u8, const format: dvui.enums.TexturePixelFormat = switch (image) {
+                    .videotoolbox, .vaapi => unreachable,
+                    .yuv => |yuv| tex: {
+                        const ww: usize = @intCast(yuv.width);
+                        const hh: usize = @intCast(yuv.height);
+                        const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
+                        var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
+                        @memcpy(planes[0 .. ww * hh], yuv.y);
+                        @memcpy(planes[ww * hh ..][0..half], yuv.cr);
+                        @memcpy(planes[ww * hh + half ..][0..half], yuv.cb);
+                        break :tex .{
+                            @intCast(yuv.width),
+                            @intCast(yuv.height),
+                            @ptrCast(planes),
+                            .fourcc_yv12,
+                        };
+                    },
+                    .nv12 => |nv12| tex: {
+                        const ww: usize = @intCast(nv12.width);
+                        const hh: usize = @intCast(nv12.height);
+                        const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
+                        var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
+                        @memcpy(planes[0 .. ww * hh], nv12.y);
+                        @memcpy(planes[ww * hh ..], nv12.cbcr);
+                        break :tex .{
+                            @intCast(nv12.width),
+                            @intCast(nv12.height),
+                            @ptrCast(planes),
+                            .fourcc_yv12,
+                        };
+                    },
+                    .bgra => |bgra| .{
+                        @intCast(bgra.width),
+                        @intCast(bgra.height),
+                        @ptrCast(bgra.pixels),
+                        .bgra_32,
+                    },
+                };
 
-                // std.log.debug("swap!", .{});
-
-                var backend = dvui.currentWindow().backend;
-
-                if (stream.ui_data == null) {
+                if (stream.ui_data) |ui_data| {
+                    const tex: *dvui.Texture = @ptrCast(@alignCast(ui_data.data.?));
+                    try backend.textureUpdate(tex.*, pixels);
+                } else {
                     const tex: *dvui.Texture = try core.gpa.create(dvui.Texture);
                     errdefer core.gpa.destroy(tex);
-                    switch (img) {
-                        .videotoolbox, .vaapi => unreachable,
-                        .yuv => |yuv| {
-                            const ww: usize = @intCast(yuv.width);
-                            const hh: usize = @intCast(yuv.height);
-                            const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
-                            var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
-                            @memcpy(planes[0 .. ww * hh], yuv.y);
-                            @memcpy(planes[ww * hh ..][0..half], yuv.cr);
-                            @memcpy(planes[ww * hh + half ..][0..half], yuv.cb);
-                            tex.* = try backend.textureCreate(
-                                @ptrCast(planes),
-                                .{
-                                    .width = @intCast(yuv.width),
-                                    .height = @intCast(yuv.height),
-                                    .interpolation = .linear,
-                                    .format = .fourcc_yv12,
-                                },
-                            );
-                        },
-                        .nv12 => |nv12| {
-                            const ww: usize = @intCast(nv12.width);
-                            const hh: usize = @intCast(nv12.height);
-                            const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
-                            var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
-                            @memcpy(planes[0 .. ww * hh], nv12.y);
-                            @memcpy(planes[ww * hh ..], nv12.cbcr);
-                            tex.* = try backend.textureCreate(
-                                @ptrCast(planes),
-                                .{
-                                    .width = @intCast(nv12.width),
-                                    .height = @intCast(nv12.height),
-                                    .interpolation = .linear,
-                                    .format = .fourcc_yv12,
-                                },
-                            );
-                        },
-                        .bgra => |bgra| {
-                            tex.* = try backend.textureCreate(
-                                @ptrCast(bgra.pixels),
-                                .{
-                                    .width = @intCast(bgra.width),
-                                    .height = @intCast(bgra.height),
-                                    .interpolation = .linear,
-                                    .format = .bgra_32,
-                                },
-                            );
-                        },
-                    }
-
+                    tex.* = try backend.textureCreate(pixels, .{
+                        .width = width,
+                        .height = height,
+                        .interpolation = .linear,
+                        .format = format,
+                    });
                     stream.ui_data = .{
                         .context = vp,
                         .data = tex,
                         .deinit = deinitTexture,
                     };
-                } else {
-                    const tex: *dvui.Texture = @ptrCast(@alignCast(stream.ui_data.?.data.?));
-                    switch (img) {
-                        .videotoolbox, .vaapi => unreachable,
-                        .yuv => |yuv| {
-                            const ww: usize = @intCast(yuv.width);
-                            const hh: usize = @intCast(yuv.height);
-                            const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
-                            var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
-                            @memcpy(planes[0 .. ww * hh], yuv.y);
-                            @memcpy(planes[ww * hh ..][0..half], yuv.cr);
-                            @memcpy(planes[ww * hh + half ..][0..half], yuv.cb);
-                            try backend.textureUpdate(tex.*, @ptrCast(planes));
-                        },
-                        .nv12 => |nv12| {
-                            const ww: usize = @intCast(nv12.width);
-                            const hh: usize = @intCast(nv12.height);
-                            const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
-                            var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
-                            @memcpy(planes[0 .. ww * hh], nv12.y);
-                            @memcpy(planes[ww * hh ..], nv12.cbcr);
-                            try backend.textureUpdate(tex.*, @ptrCast(planes));
-                        },
-                        .bgra => |bgra| {
-                            try backend.textureUpdate(tex.*, @ptrCast(bgra.pixels));
-                        },
-                    }
                 }
             }
         }
