@@ -40,6 +40,7 @@ ext_output_image_capture_source_manager: ?*wl_ext.OutputImageCaptureSourceManage
 
 /// Each `wl_output` is bound from the registry and stored here.
 outputs: std.array_hash_map.Auto(*wl.Output, struct {
+    done: bool,
     /// arena-allocated string
     name: ?[]const u8,
     /// arena-allocated string
@@ -460,7 +461,7 @@ fn registryListener(registry: *wl.Registry, event: wl.Registry.Event, i: *Interf
             const output = registry.bind(global.name, wl.Output, 4) catch |err| {
                 std.debug.panic("error binding: {s}", .{@errorName(err)});
             };
-            i.outputs.putNoClobber(i.gpa, output, .{ .name = null, .description = null }) catch @panic("oom");
+            i.outputs.putNoClobber(i.gpa, output, .{ .done = false, .name = null, .description = null }) catch @panic("oom");
             i.pending_outputs += 1;
             output.setListener(*Interface, outputListener, i);
         } else if (std.mem.orderZ(u8, global.interface, wl.Shm.interface.name).compare(.eq)) {
@@ -490,10 +491,17 @@ fn outputListener(output: *wl.Output, event: wl.Output.Event, i: *Interface) voi
     defer i.mutex.unlock(i.io);
 
     const dest = i.outputs.getPtr(output).?;
+    if (dest.done) {
+        i.pending_outputs += 1;
+        dest.done = false;
+    }
     switch (event) {
         .name => |n| dest.name = i.arena.allocator().dupe(u8, std.mem.span(n.name)) catch @panic("oom"),
         .description => |d| dest.description = i.arena.allocator().dupe(u8, std.mem.span(d.description)) catch @panic("oom"),
-        .done => i.pending_outputs -= 1,
+        .done => {
+            dest.done = true;
+            i.pending_outputs -= 1;
+        },
         .scale, .mode, .geometry => {},
     }
 }
