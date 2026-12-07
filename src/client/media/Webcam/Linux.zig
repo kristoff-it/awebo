@@ -6,8 +6,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Core = @import("../../Core.zig");
 const ffmpeg = @import("../ffmpeg.zig");
-const VideoStream = @import("../VideoStream.zig");
-const VideoCapture = @import("../VideoCapture.zig");
+const video = @import("../video.zig");
 const WebcamCapture = @import("../Webcam.zig");
 const c = @import("c");
 const log = std.log.scoped(.v4l2);
@@ -17,8 +16,9 @@ pub const Webcam = struct {};
 
 capture_thread: ?Io.Future(void) = null,
 
-pub fn init(i: *Interface, core: *Core) void {
+pub fn init(i: *Interface, core: *Core, wc: *WebcamCapture) void {
     _ = core;
+    _ = wc;
     i.* = .{};
 }
 
@@ -137,7 +137,7 @@ pub fn startCapture(
     i: *Interface,
     core: *Core,
     device: ?*WebcamCapture.Device,
-    vc: *VideoCapture,
+    vc: *video.Capture,
 ) !void {
     i.capture_thread = try core.io.concurrent(captureThread, .{ core, device, vc });
 }
@@ -145,7 +145,7 @@ pub fn startCapture(
 fn captureThread(
     core: *Core,
     device: ?*WebcamCapture.Device,
-    vc: *VideoCapture,
+    vc: *video.Capture,
 ) void {
     captureThreadFallible(core, device, vc) catch |err| switch (err) {
         error.Canceled => {
@@ -166,7 +166,7 @@ fn captureThread(
 fn captureThreadFallible(
     core: *Core,
     device: ?*WebcamCapture.Device,
-    vc: *VideoCapture,
+    vc: *video.Capture,
 ) !noreturn {
     const io = core.io;
     const gpa = core.gpa;
@@ -272,16 +272,13 @@ fn captureThreadFallible(
     };
 
     for (&vc.frames, frame_slices) |*frame_images, frame_slice| {
-        const image: VideoStream.Image = .{ .nv12 = .{
-            .width = config.width,
-            .height = config.height,
+        frame_images.* = .{ .in_memory = .{ .nv12 = .{
             .y = frame_slice.ptr,
             .y_stride = config.width,
             .cbcr = frame_slice[width * height ..].ptr,
             .cbcr_stride = config.width,
             .color = .bt709f,
-        } };
-        frame_images.* = .{ .preview = image, .encode = image };
+        } } };
     }
 
     defer vc.waitToFreeFrames(io);
@@ -657,11 +654,11 @@ fn captureThreadFallible(
         }
 
         vc.newFrame(frame_index);
-        vc.encodeFrame(core, .camera, @intCast(start.durationTo(now).toMilliseconds()));
+        vc.encodeFrame(@intCast(start.durationTo(now).toMilliseconds()));
     }
 }
 
-pub fn stopCapture(i: *Interface, core: *Core, vc: *VideoCapture) void {
+pub fn stopCapture(i: *Interface, core: *Core, vc: *video.Capture) void {
     _ = vc;
     const io = core.io;
     i.capture_thread.?.cancel(io);

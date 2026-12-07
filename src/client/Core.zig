@@ -20,7 +20,7 @@ const persistence = @import("Core/persistence.zig");
 pub const ScreenCapture = @import("media/Screen.zig");
 pub const WebcamCapture = @import("media/Webcam.zig");
 pub const Audio = @import("media/Audio.zig");
-pub const VideoStream = @import("media/VideoStream.zig");
+pub const video = @import("media/video.zig");
 
 io: Io,
 gpa: Allocator,
@@ -679,8 +679,8 @@ pub const ActiveCall = struct {
 
     pub const ActiveCaller = struct {
         audio: *Audio.Caller,
-        screen: ?*VideoStream = null,
-        camera: ?*VideoStream = null,
+        screen: ?*video.Stream = null,
+        camera: ?*video.Stream = null,
     };
 
     pub const ShareStatus = enum {
@@ -702,15 +702,11 @@ pub const ActiveCall = struct {
     pub fn screenshareBegin(
         ac: *ActiveCall,
         core: *Core,
-        lossless: bool,
         config: awebo.protocol.media.Config,
         display_index: ?u32,
     ) !void {
         assert(ac.screen == .off);
-        const format = try core.screen_capture.startCapture(core, .{
-            .config = config,
-            .lossless = lossless,
-        }, display_index);
+        const format = try core.screen_capture.startCapture(core, config, display_index);
 
         const host = core.hosts.get(ac.host_id).?;
         const msg: awebo.protocol.client.CallShareBegin = .{

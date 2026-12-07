@@ -6,66 +6,18 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const awebo = @import("../../awebo.zig");
+const awebo = @import("../../../awebo.zig");
 const media = awebo.protocol.media;
-const Core = @import("../Core.zig");
+const Core = @import("../../Core.zig");
 const log = std.log.scoped(.@"video-stream");
-const ffmpeg = @import("ffmpeg.zig");
-const PacketBuffer = @import("PacketBuffer.zig");
+const ffmpeg = @import("../ffmpeg.zig");
+const PacketBuffer = @import("../PacketBuffer.zig");
+const video = @import("../video.zig");
 
-// Must be kept in sync with OS definitions:
-// - macos/video.h
-pub const ImageKind = enum(u8) {
-    yuv = 0,
-    nv12 = 1,
-    videotoolbox = 2, // macos
-    bgra = 3,
-    vaapi = 4, // linux
-};
-
-pub const Image = union(ImageKind) {
-    yuv: Yuv,
-    nv12: Nv12,
-    videotoolbox: struct {
-        width: u32,
-        height: u32,
-        ptr: *anyopaque,
-    },
-    bgra: BGRx,
-    vaapi: struct {
-        width: u32,
-        height: u32,
-        ptr: *anyopaque,
-    },
-
-    pub const BGRx = struct {
-        width: u32,
-        height: u32,
-        pixels: [*]u8,
-        stride: u32,
-    };
-
-    pub const YuvColor = enum(u8) { bt601v, bt601f, bt709v, bt709f, bt2020v, bt2020f };
-    pub const Yuv = extern struct {
-        width: u32,
-        height: u32,
-        y: [*]u8,
-        y_stride: u32,
-        cb: [*]u8,
-        cb_stride: u32,
-        cr: [*]u8,
-        cr_stride: u32,
-        color: YuvColor,
-    };
-    pub const Nv12 = extern struct {
-        width: u32,
-        height: u32,
-        y: [*]u8,
-        y_stride: u32,
-        cbcr: [*]u8,
-        cbcr_stride: u32,
-        color: YuvColor,
-    };
+pub const Frame = struct {
+    width: u32,
+    height: u32,
+    image: video.Image,
 };
 
 pub const UiData = struct {
@@ -144,9 +96,8 @@ pub fn pushChunk(vs: *VideoStream, seq: u32, body: []u8) void {
 }
 
 /// Called by the UI thread to update a texture with this frame.
-pub fn getFrontFrame(vs: *VideoStream) ?Image {
-    const frame = vs.decoder.getFrontFrame() orelse return null;
-    return frame.getImage();
+pub fn getFrontFrame(vs: *VideoStream) ?Frame {
+    return vs.decoder.getFrontFrame();
 }
 
 /// Runs as a high priority thread, pulls at regular intervals

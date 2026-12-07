@@ -7,9 +7,9 @@ const Io = std.Io;
 const awebo = @import("../../awebo.zig");
 const Core = @import("../Core.zig");
 const PacketQueue = @import("PacketQueue.zig");
-const VideoStream = @import("VideoStream.zig");
 const MacOsInterface = @import("Webcam/MacOs.zig");
 const LinuxInterface = @import("Webcam/Linux.zig");
+const video = @import("video.zig");
 const log = std.log.scoped(.webcam_capture);
 
 /// The unique id of the device currently selected.
@@ -20,7 +20,7 @@ selected: ?[:0]const u8,
 /// Keyed by the device unique ID.
 devices: std.StringArrayHashMapUnmanaged(Device),
 
-vc: @import("VideoCapture.zig"),
+vc: video.Capture,
 
 /// Os interface
 os: switch (builtin.target.os.tag) {
@@ -41,10 +41,10 @@ pub fn init(wc: *WebcamCapture, core: *Core) void {
     wc.* = .{
         .selected = null,
         .devices = .empty,
-        .vc = .init,
+        .vc = .init(.camera, core),
         .os = undefined,
     };
-    wc.os.init(core);
+    wc.os.init(core, wc);
 
     wc.vc.packets.prepareBuffers(core.gpa, 200_000) catch |err| switch (err) {
         error.OutOfMemory => @panic("oom"),
@@ -72,10 +72,9 @@ pub fn discoverDevicesAndListen(wc: *WebcamCapture, core: *Core) void {
 pub fn startCapture(wc: *WebcamCapture, core: *Core) !awebo.protocol.media.Format {
     const device = if (wc.selected) |s| wc.devices.getPtr(s) else null;
     const config: awebo.protocol.media.Config = .{ .fps = 30, .width = 1280, .height = 720 };
-    try wc.vc.start(.camera, .{ .config = config, .lossless = false });
+    const codec = try wc.vc.start(config);
     try wc.os.startCapture(core, device, &wc.vc);
-    assert(wc.vc.active.?.encoder.codec.kind == .h264);
-    return .{ .config = config, .codec = .h264 };
+    return .{ .config = config, .codec = codec };
 }
 
 pub fn stopCapture(wc: *WebcamCapture, core: *Core) void {

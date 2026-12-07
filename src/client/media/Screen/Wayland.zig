@@ -9,8 +9,7 @@ const wl = wayland.client.wl;
 const wl_ext = wayland.client.ext;
 const Allocator = std.mem.Allocator;
 const awebo = @import("../../../awebo.zig");
-const VideoStream = @import("../VideoStream.zig");
-const VideoCapture = @import("../VideoCapture.zig");
+const video = @import("../video.zig");
 const Core = @import("../../Core.zig");
 const log = std.log.scoped(.wayland_screen_capture);
 
@@ -158,7 +157,7 @@ fn eventLoop(i: *Interface) Io.Cancelable!void {
 pub fn startCapture(
     i: *Interface,
     core: *Core,
-    vc: *VideoCapture,
+    vc: *video.Capture,
     display_index: usize,
 ) void {
     assert(core == i.core);
@@ -182,7 +181,7 @@ pub const CaptureSessionError = error{
 
 fn captureSessionLoop(
     i: *Interface,
-    vc: *VideoCapture,
+    vc: *video.Capture,
     display_idx: usize,
 ) CaptureSessionError!void {
     const io = i.core.io;
@@ -347,17 +346,14 @@ fn captureSessionLoop(
         },
     };
 
-    for (&vc.frames, &i.frames) |*images, *wayland_frame| {
-        const image: VideoStream.Image = .{ .nv12 = .{
-            .height = height,
-            .width = width,
+    for (&vc.frames, &i.frames) |*image, *wayland_frame| {
+        image.* = .{ .in_memory = .{ .nv12 = .{
             .y = wayland_frame.nv12_buffer_bytes,
             .y_stride = width,
             .cbcr = wayland_frame.nv12_buffer_bytes[height * width ..],
             .cbcr_stride = width,
             .color = .bt709f,
-        } };
-        images.* = .{ .preview = image, .encode = image };
+        } } };
     }
     defer vc.waitToFreeFrames(io);
 
@@ -365,7 +361,7 @@ fn captureSessionLoop(
     // definitely isn't a great way of doing it, but for screen sharing it's... probably fine.
     const start_time: std.Io.Timestamp = .now(io, .awake);
 
-    var wip_frame_index: VideoCapture.FrameIndex = .none;
+    var wip_frame_index: video.Capture.FrameIndex = .none;
     var wip_capture_frame: ?*wl_ext.ImageCopyCaptureFrameV1 = null;
     defer if (wip_capture_frame) |frame| frame.destroy();
 
@@ -437,11 +433,11 @@ fn captureSessionLoop(
             vc.newFrame(wip_frame_index);
         }
 
-        vc.encodeFrame(i.core, .screen, delta_from_start_ms);
+        vc.encodeFrame(delta_from_start_ms);
     }
 }
 
-pub fn stopCapture(i: *Interface, core: *Core, vc: *VideoCapture) void {
+pub fn stopCapture(i: *Interface, core: *Core, vc: *video.Capture) void {
     _ = vc;
     assert(core == i.core);
     i.capture_session_loop.cancel(core.io) catch {};

@@ -30,7 +30,6 @@ pub const Format = struct {
         h264 = 0,
         hevc = 1,
         av1 = 2,
-        ffv1 = 3,
 
         pub const protocol = struct {};
     };

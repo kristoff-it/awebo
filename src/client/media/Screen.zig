@@ -5,7 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const awebo = @import("../../awebo.zig");
 const Core = @import("../Core.zig");
-const VideoCapture = @import("VideoCapture.zig");
+const video = @import("video.zig");
 
 // This is where we might want to store state such as an array list of
 // ScreenCapture sources in case that we can't rely on an OS-provided
@@ -13,11 +13,11 @@ const VideoCapture = @import("VideoCapture.zig");
 // windows: []Window
 // displays: []Display
 
-vc: VideoCapture,
+vc: video.Capture,
 os: Os,
 
 const Os = switch (builtin.target.os.tag) {
-    .macos => @import("Screen/MacOS.zig"),
+    .macos => @import("Screen/MacOs.zig"),
     .linux => @import("Screen/Wayland.zig"),
     else => struct {
         pub fn init(_: *Os, _: *Core) void {}
@@ -25,8 +25,8 @@ const Os = switch (builtin.target.os.tag) {
 
         pub const supports_os_picker = false;
 
-        pub fn startCapture(_: *Os, _: *Core, _: *VideoCapture, _: usize) !void {}
-        pub fn stopCapture(_: *Os, _: *Core, _: *VideoCapture) void {}
+        pub fn startCapture(_: *Os, _: *Core, _: *video.Capture, _: usize) !void {}
+        pub fn stopCapture(_: *Os, _: *Core, _: *video.Capture) void {}
     },
 };
 
@@ -35,7 +35,7 @@ pub const supports_os_picker: bool = Os.supports_os_picker;
 pub fn init(sc: *ScreenCapture, core: *Core) void {
     const gpa = core.gpa;
     sc.* = .{
-        .vc = .init,
+        .vc = .init(.screen, core),
         .os = undefined,
     };
     sc.os.init(core);
@@ -52,17 +52,17 @@ pub fn deinit(sc: *ScreenCapture, core: *Core) void {
 pub fn startCapture(
     sc: *ScreenCapture,
     core: *Core,
-    options: VideoCapture.StartOptions,
+    config: awebo.protocol.media.Config,
     display_index: ?u32,
 ) !awebo.protocol.media.Format {
-    try sc.vc.start(.screen, options);
+    const codec = try sc.vc.start(config);
     if (supports_os_picker) {
         assert(display_index == null);
         sc.os.startCapture(core, &sc.vc);
     } else {
         sc.os.startCapture(core, &sc.vc, display_index.?);
     }
-    return .{ .config = options.config, .codec = sc.vc.active.?.encoder.codec.kind };
+    return .{ .config = config, .codec = codec };
 }
 
 pub fn stopCapture(sc: *ScreenCapture, core: *Core) void {

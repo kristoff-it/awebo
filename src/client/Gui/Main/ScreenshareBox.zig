@@ -5,7 +5,7 @@ const std = @import("std");
 const dvui = @import("dvui");
 const Backend = @import("SDLBackend");
 const Core = @import("../../Core.zig");
-const VideoCapture = @import("../../media/VideoCapture.zig");
+const video = @import("../../media/video.zig");
 
 texture: ?dvui.Texture,
 visible: bool,
@@ -19,27 +19,28 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
     const millis_per_frame = std.time.ms_per_s / 60;
 
     if (dvui.timerDoneOrNone(id)) {
-        const vc: *VideoCapture = switch (source) {
+        const vc: *video.Capture = switch (source) {
             .screen => &core.screen_capture.vc,
             .camera => &core.webcam_capture.vc,
         };
         if (vc.acquireFrontFrame()) |image| {
             defer vc.releaseFrontFrame(core.io);
-            const width, const height, const planes: [*]u8, const format: dvui.enums.TexturePixelFormat = blk: switch (image) {
-                .videotoolbox, .vaapi => unreachable,
+            const width = vc.active.?.config.width;
+            const height = vc.active.?.config.height;
+            const planes: [*]u8, const format: dvui.enums.TexturePixelFormat = blk: switch (image.toMemory()) {
                 .yuv => |yuv| {
-                    const ww: usize = @intCast(yuv.width);
-                    const hh: usize = @intCast(yuv.height);
+                    const ww: usize = width;
+                    const hh: usize = height;
                     const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
                     var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
                     @memcpy(planes[0 .. ww * hh], yuv.y);
                     @memcpy(planes[ww * hh ..][0..half], yuv.cr);
                     @memcpy(planes[ww * hh + half ..][0..half], yuv.cb);
-                    break :blk .{ ww, hh, planes.ptr, .fourcc_yv12 };
+                    break :blk .{ planes.ptr, .fourcc_yv12 };
                 },
                 .nv12 => |nv12| {
-                    const ww: usize = @intCast(nv12.width);
-                    const hh: usize = @intCast(nv12.height);
+                    const ww: usize = width;
+                    const hh: usize = height;
                     const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
                     var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
                     @memcpy(planes[0 .. ww * hh], nv12.y);
@@ -48,11 +49,9 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
                         planes[ww * hh ..][idx] = nv12.cbcr[idx * 2 + 1];
                         planes[ww * hh ..][idx + half] = nv12.cbcr[idx * 2];
                     }
-                    break :blk .{ ww, hh, planes.ptr, .fourcc_yv12 };
+                    break :blk .{ planes.ptr, .fourcc_yv12 };
                 },
-                .bgra => |bgrx| {
-                    break :blk .{ bgrx.width, bgrx.height, bgrx.pixels, .bgra_32 };
-                },
+                .bgra => |bgra| .{ bgra.pixels, .bgra_32 },
             };
 
             var backend = dvui.currentWindow().backend;

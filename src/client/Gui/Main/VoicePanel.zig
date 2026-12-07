@@ -7,7 +7,6 @@ const awebo = @import("../../../awebo.zig");
 const Channel = awebo.Channel;
 const Core = @import("../../Core.zig");
 const VideoPreviewBox = @import("ScreenshareBox.zig");
-const UiData = Core.VideoStream.UiData;
 
 const Resolution = enum { @"1440p", @"1080p", @"720p" };
 const Fps = enum { @"30", @"60" };
@@ -16,7 +15,6 @@ textureBin: std.ArrayList(dvui.Texture) = .empty,
 show_screenshare_window: bool = false,
 screen_config: struct {
     resolution: Resolution = .@"1080p",
-    lossless: bool = false,
     fps: Fps = .@"30",
     display_idx: u32 = 0,
 } = .{},
@@ -105,7 +103,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         const caller_meta = h.client.callers.get(id).?;
 
         for (
-            [2]?*Core.VideoStream{ caller.screen, caller.camera },
+            [2]?*Core.video.Stream{ caller.screen, caller.camera },
             [2]awebo.protocol.media.StreamKind{ .screen, .camera },
         ) |maybe_stream, kind| {
             const stream = maybe_stream orelse {
@@ -155,46 +153,36 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
 
             any_stream = true;
 
-            if (stream.getFrontFrame()) |image| {
+            if (stream.getFrontFrame()) |frame| {
                 const backend = dvui.currentWindow().backend;
 
-                const width: u32, const height: u32, const pixels: [*]const u8, const format: dvui.enums.TexturePixelFormat = switch (image) {
-                    .videotoolbox, .vaapi => unreachable,
+                const pixels: [*]const u8, const format: dvui.enums.TexturePixelFormat = switch (frame.image.toMemory()) {
                     .yuv => |yuv| tex: {
-                        const ww: usize = @intCast(yuv.width);
-                        const hh: usize = @intCast(yuv.height);
+                        const ww: usize = frame.width;
+                        const hh: usize = frame.height;
                         const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
                         var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
                         @memcpy(planes[0 .. ww * hh], yuv.y);
                         @memcpy(planes[ww * hh ..][0..half], yuv.cr);
                         @memcpy(planes[ww * hh + half ..][0..half], yuv.cb);
                         break :tex .{
-                            @intCast(yuv.width),
-                            @intCast(yuv.height),
                             @ptrCast(planes),
                             .fourcc_yv12,
                         };
                     },
                     .nv12 => |nv12| tex: {
-                        const ww: usize = @intCast(nv12.width);
-                        const hh: usize = @intCast(nv12.height);
+                        const ww: usize = frame.width;
+                        const hh: usize = frame.height;
                         const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
                         var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
                         @memcpy(planes[0 .. ww * hh], nv12.y);
                         @memcpy(planes[ww * hh ..], nv12.cbcr);
                         break :tex .{
-                            @intCast(nv12.width),
-                            @intCast(nv12.height),
                             @ptrCast(planes),
                             .fourcc_yv12,
                         };
                     },
-                    .bgra => |bgra| .{
-                        @intCast(bgra.width),
-                        @intCast(bgra.height),
-                        @ptrCast(bgra.pixels),
-                        .bgra_32,
-                    },
+                    .bgra => |bgra| .{ bgra.pixels, .bgra_32 },
                 };
 
                 if (stream.ui_data) |ui_data| {
@@ -204,8 +192,8 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                     const tex: *dvui.Texture = try core.gpa.create(dvui.Texture);
                     errdefer core.gpa.destroy(tex);
                     tex.* = try backend.textureCreate(pixels, .{
-                        .width = width,
-                        .height = height,
+                        .width = frame.width,
+                        .height = frame.height,
                         .interpolation = .linear,
                         .format = format,
                     });
@@ -240,7 +228,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         const extraf: f32 = @floatFromInt(idx);
 
         for (
-            [2]?*Core.VideoStream{ caller.screen, caller.camera },
+            [2]?*Core.video.Stream{ caller.screen, caller.camera },
             [2]awebo.protocol.media.StreamKind{ .screen, .camera },
         ) |maybe_stream, kind| {
             const stream = maybe_stream orelse continue;
@@ -356,13 +344,6 @@ fn configureScreensharePopup(vp: *VoicePanel, ac: *Core.ActiveCall, core: *Core)
         const choice: dvui.DropdownChoice(Fps) = .{ .choice = &vp.screen_config.fps };
         if (dvui.dropdownEnum(@src(), Fps, choice, .{}, .{})) {}
     }
-    {
-        var hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{});
-        defer hbox.deinit();
-
-        dvui.labelNoFmt(@src(), "Lossless compression:", .{}, .{});
-        if (dvui.checkbox(@src(), &vp.screen_config.lossless, "", .{})) {}
-    }
 
     const display: ?u32 = if (!Core.ScreenCapture.supports_os_picker) blk: {
         core.screen_capture.os.mutex.lock(core.io) catch |err| switch (err) {
@@ -437,7 +418,7 @@ fn configureScreensharePopup(vp: *VoicePanel, ac: *Core.ActiveCall, core: *Core)
                 .@"60" => 60,
             };
 
-            ac.screenshareBegin(core, vp.screen_config.lossless, .{
+            ac.screenshareBegin(core, .{
                 .width = width,
                 .height = height,
                 .fps = fps,

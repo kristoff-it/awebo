@@ -1,49 +1,66 @@
 const VideoCapture = @This();
 
+kind: Kind,
+core: *Core,
+
 packets: PacketQueue,
 frame_indices: std.atomic.Value(FrameIndices),
-frames: [3]struct {
-    encode: VideoStream.Image,
-    preview: VideoStream.Image,
-},
+frames: [3]video.Image,
 
 active: ?struct {
     config: awebo.protocol.media.Config,
-    encoder: ffmpeg.Encoder,
-    last_keyframe_ms: u64,
+    encoder: Encoder,
+    last_keyframe_ms: ?u64,
     sequence: u32,
 },
 
-pub const Profile = enum { camera, screen };
-
-pub const init: VideoCapture = .{
-    .packets = .empty,
-    .frame_indices = .init(.{ .latest = .none, .front = .none }),
-    .frames = undefined,
-    .active = null,
+const Encoder = switch (builtin.target.os.tag) {
+    .macos => @import("Capture/MacosEncoder.zig"),
+    else => @import("Capture/FfmpegEncoder.zig"),
 };
+
+pub const Kind = enum {
+    camera,
+    screen,
+    fn streamKind(k: Kind) awebo.protocol.media.StreamKind {
+        return switch (k) {
+            .camera => .camera,
+            .screen => .screen,
+        };
+    }
+};
+
+pub fn init(kind: Kind, core: *Core) VideoCapture {
+    return .{
+        .kind = kind,
+        .core = core,
+        .packets = .empty,
+        .frame_indices = .init(.{ .latest = .none, .front = .none }),
+        .frames = undefined,
+        .active = null,
+    };
+}
 pub fn deinit(vc: *VideoCapture, gpa: Allocator) void {
     assert(vc.active == null);
     vc.packets.deinit(gpa);
 }
 
-pub const StartOptions = struct {
-    config: awebo.protocol.media.Config,
-    lossless: bool,
-};
-pub fn start(vc: *VideoCapture, profile: Profile, opts: StartOptions) error{
+pub fn start(vc: *VideoCapture, config: awebo.protocol.media.Config) error{
     OutOfMemory,
     NoSuitableCodec,
-    FailedHardwareInit,
-}!void {
+    EncoderInitFail,
+}!awebo.protocol.media.Format.Codec {
     assert(vc.active == null);
-    const encoder: ffmpeg.Encoder = try .init(opts.lossless, opts.config, profile);
+
     vc.active = .{
-        .config = opts.config,
-        .encoder = encoder,
+        .config = config,
+        .encoder = undefined,
         .last_keyframe_ms = 0,
         .sequence = 0,
     };
+    errdefer vc.active = null;
+
+    return vc.active.?.encoder.init(vc, config);
 }
 pub fn stop(vc: *VideoCapture) void {
     defer vc.active = null;
@@ -60,7 +77,7 @@ const FrameIndices = packed struct(u32) {
 };
 
 /// Called by UI to pull a new frame to show as a preview.
-pub fn acquireFrontFrame(vc: *VideoCapture) ?VideoStream.Image {
+pub fn acquireFrontFrame(vc: *VideoCapture) ?video.Image {
     // Set `front` to the most recently rendered frame.
     var prev = vc.frame_indices.load(.monotonic);
     while (prev.front != prev.latest) {
@@ -74,7 +91,7 @@ pub fn acquireFrontFrame(vc: *VideoCapture) ?VideoStream.Image {
     }
     return switch (prev.front) {
         .none => null,
-        _ => |i| vc.frames[@backingInt(i)].preview,
+        _ => |i| vc.frames[@backingInt(i)],
     };
 }
 pub fn releaseFrontFrame(vc: *VideoCapture, io: Io) void {
@@ -131,49 +148,36 @@ pub fn newFrame(vc: *VideoCapture, new_index: FrameIndex) void {
 /// Must be called from the same thread which is calling `newFrame`. Usually, `newFrame` and
 /// `encodeFrame` are called alternately; however, if the video does not change for a frame, the
 /// same image may be reused by eliding the `newFrame` call.
-pub fn encodeFrame(
-    vc: *VideoCapture,
-    core: *Core,
-    kind: awebo.protocol.media.StreamKind,
-    delta_from_start_ms: u64,
-) void {
+pub fn encodeFrame(vc: *VideoCapture, pts_ms: u64) void {
     const frame_index = vc.frame_indices.load(.monotonic).latest;
     if (frame_index == .none) return;
-
-    const maybe_packet = vc.active.?.encoder.encode(
-        vc.frames[@backingInt(frame_index)].encode,
-        delta_from_start_ms,
+    vc.active.?.encoder.encode(
+        vc,
+        vc.frames[@backingInt(frame_index)],
+        pts_ms,
     ) catch |err| switch (err) {
-        error.SendFrameFailed, error.ReceivePacketFailed => |e| packet: {
-            std.log.err("failed to encode frame: {t}", .{e});
-            break :packet null;
-        },
+        error.AlreadyReported => return,
     };
-    if (maybe_packet) |packet| {
-        vc.pushPacket(
-            core,
-            kind,
-            packet.data,
-            packet.extradata,
-            @intCast(delta_from_start_ms - vc.active.?.last_keyframe_ms),
-        );
-        if (packet.extradata.len > 0) { // keyframe
-            vc.active.?.last_keyframe_ms = delta_from_start_ms;
-        }
-    }
 }
 
-fn pushPacket(
+/// Called by the encoder.
+pub fn processEncodedFrame(
     vc: *VideoCapture,
-    core: *Core,
-    kind: awebo.protocol.media.StreamKind,
-    data: []const u8,
-    extradata: []const u8,
-    delta: u32,
+    frame: video.EncodedFrame,
+    pts_ms: u64,
 ) void {
     const media = awebo.protocol.media;
 
+    const core = vc.core;
     const gpa = core.gpa;
+
+    const delta: u32 = delta: {
+        const keyframe_pts_ms = vc.active.?.last_keyframe_ms orelse break :delta 0;
+        break :delta @intCast(pts_ms - keyframe_pts_ms);
+    };
+    if (frame.extradata.len > 0) { // keyframe
+        vc.active.?.last_keyframe_ms = pts_ms;
+    }
 
     const header_size = @sizeOf(media.Header);
     const video_size = @sizeOf(media.Video);
@@ -181,13 +185,13 @@ fn pushPacket(
     const delta_size = @sizeOf(@TypeOf(delta));
     const extradata_size_size = @sizeOf(u16);
     const full_chunk_data = 1280 - framing_size;
-    const total_size = delta_size + extradata_size_size + extradata.len + data.len;
+    const total_size = delta_size + extradata_size_size + frame.extradata.len + frame.data.len;
     const last_chunk_data: u16 = switch (total_size % full_chunk_data) {
         0 => full_chunk_data,
         else => |n| @intCast(n),
     };
     const total_chunks = std.math.divCeil(usize, total_size, full_chunk_data) catch unreachable;
-    const keyframe = extradata.len > 0;
+    const keyframe = frame.extradata.len > 0;
 
     {
         const packet_buf = (vc.packets.beginWrite(gpa, .{
@@ -207,11 +211,11 @@ fn pushPacket(
         //     vc.active.?.sequence,
         //     total_size,
         //     (total_chunks * framing_size) + total_size,
-        //     extradata,
+        //     frame.extradata,
         // });
 
         const header: media.Header = .{
-            .stream_id = .{ .client_id = .{ .slot = 0, .user_id = .invalid }, .kind = kind },
+            .stream_id = .{ .client_id = .{ .slot = 0, .user_id = .invalid }, .kind = vc.kind.streamKind() },
             .sequence = vc.active.?.sequence,
         };
 
@@ -229,28 +233,29 @@ fn pushPacket(
             if (chunk_index == 0) {
                 media.write.int(u32, chunk[offset_in_chunk..][0..delta_size], delta);
                 offset_in_chunk += delta_size;
-                media.write.int(u16, chunk[offset_in_chunk..][0..extradata_size_size], @intCast(extradata.len));
+                media.write.int(u16, chunk[offset_in_chunk..][0..extradata_size_size], @intCast(frame.extradata.len));
                 offset_in_chunk += extradata_size_size;
-                @memcpy(chunk[offset_in_chunk..][0..extradata.len], extradata);
-                offset_in_chunk += @intCast(extradata.len);
+                @memcpy(chunk[offset_in_chunk..][0..frame.extradata.len], frame.extradata);
+                offset_in_chunk += @intCast(frame.extradata.len);
             }
             const chunk_data_len = chunk.len - offset_in_chunk;
-            @memcpy(chunk[offset_in_chunk..], data[offset..][0..chunk_data_len]);
+            @memcpy(chunk[offset_in_chunk..], frame.data[offset..][0..chunk_data_len]);
             offset += chunk_data_len;
         }
-        assert(offset == data.len);
+        assert(offset == frame.data.len);
     }
 
     core.outgoing_media_packet_ready.set(core.io);
 }
 
-const awebo = @import("../../awebo.zig");
-const ffmpeg = @import("ffmpeg.zig");
-const VideoStream = @import("VideoStream.zig");
-const Core = @import("../Core.zig");
-const PacketQueue = @import("PacketQueue.zig");
+const awebo = @import("../../../awebo.zig");
+const video = @import("../video.zig");
+const Core = @import("../../Core.zig");
+const PacketQueue = @import("../PacketQueue.zig");
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const assert = std.debug.assert;
+
+const builtin = @import("builtin");
