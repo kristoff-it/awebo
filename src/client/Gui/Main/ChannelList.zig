@@ -569,10 +569,10 @@ fn renderAVDebugWindow(cl: *ChannelList, core: *Core) void {
     if (dvui.button(@src(), webcam_label, .{}, .{})) {
         if (cl.debug.webcam) {
             cl.debug.webcam = false;
-            _ = core.webcam_capture.stopCapture();
+            _ = core.webcam_capture.stopCapture(core);
         } else {
             cl.debug.webcam = true;
-            _ = core.webcam_capture.startCapture() catch {};
+            _ = core.webcam_capture.startCapture(core) catch {};
         }
     }
 

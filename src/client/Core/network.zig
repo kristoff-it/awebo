@@ -8,7 +8,6 @@ const opus = @import("../media/Audio/opus.zig");
 const persistence = @import("../Core/persistence.zig");
 const Core = @import("../Core.zig");
 const Media = @import("../Media.zig");
-const ScreenCapture = @import("../media/Screen.zig");
 const HostView = Core.HostView;
 const TcpMessage = awebo.protocol.TcpMessage;
 const ClientRequestReply = awebo.protocol.server.ClientRequestReply;
@@ -518,8 +517,8 @@ fn runHostMediaSender(
 
     while (true) {
         defer core.audio.capture_packets.commitAllReads();
-        defer core.webcam_capture.packets.commitAllReads();
-        defer core.screen_capture.packets.commitAllReads();
+        defer core.webcam_capture.vc.packets.commitAllReads();
+        defer core.screen_capture.vc.packets.commitAllReads();
 
         var batch_buf: [max_batch_size]Io.net.OutgoingMessage = undefined;
         var batch_len: usize = 0;
@@ -543,25 +542,25 @@ fn runHostMediaSender(
 
             assert(core.audio.capture_packets.beginReadAdditionalChunk() == null); // all audio packets fit in one chunk
 
-            if (core.webcam_capture.packets.beginReadMainChunk()) |p| {
+            if (core.webcam_capture.vc.packets.beginReadMainChunk()) |p| {
                 batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
                 batch_len += 1;
                 continue;
             }
 
-            if (core.screen_capture.packets.beginReadMainChunk()) |p| {
+            if (core.screen_capture.vc.packets.beginReadMainChunk()) |p| {
                 batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
                 batch_len += 1;
                 continue;
             }
 
-            if (core.webcam_capture.packets.beginReadAdditionalChunk()) |p| {
+            if (core.webcam_capture.vc.packets.beginReadAdditionalChunk()) |p| {
                 batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
                 batch_len += 1;
                 continue;
             }
 
-            if (core.screen_capture.packets.beginReadAdditionalChunk()) |p| {
+            if (core.screen_capture.vc.packets.beginReadAdditionalChunk()) |p| {
                 batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
                 batch_len += 1;
                 continue;

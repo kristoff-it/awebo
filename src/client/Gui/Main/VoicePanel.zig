@@ -18,7 +18,7 @@ screen_config: struct {
     resolution: Resolution = .@"1080p",
     lossless: bool = false,
     fps: Fps = .@"30",
-    display_idx: usize = 0,
+    display_idx: u32 = 0,
 } = .{},
 subviews: struct {
     screen_preview: VideoPreviewBox = .init,
@@ -364,7 +364,7 @@ fn configureScreensharePopup(vp: *VoicePanel, ac: *Core.ActiveCall, core: *Core)
         if (dvui.checkbox(@src(), &vp.screen_config.lossless, "", .{})) {}
     }
 
-    const display: ?usize = if (!Core.ScreenCapture.supports_os_picker) blk: {
+    const display: ?u32 = if (!Core.ScreenCapture.supports_os_picker) blk: {
         core.screen_capture.os.mutex.lock(core.io) catch |err| switch (err) {
             error.Canceled => return,
         };
@@ -376,7 +376,7 @@ fn configureScreensharePopup(vp: *VoicePanel, ac: *Core.ActiveCall, core: *Core)
             defer hbox.deinit();
 
             dvui.labelNoFmt(@src(), "Display:", .{}, .{});
-            const choice: dvui.DropdownChoice(usize) = .{ .choice = &vp.screen_config.display_idx };
+            const choice: dvui.DropdownChoice(u32) = .{ .choice = &vp.screen_config.display_idx };
             const selected_index = vp.screen_config.display_idx;
 
             if (entries.len != 0) {
@@ -390,7 +390,7 @@ fn configureScreensharePopup(vp: *VoicePanel, ac: *Core.ActiveCall, core: *Core)
                     for (entries, 0..) |e, i| {
                         if (dd.addChoiceLabel(e.name orelse "loading...")) {
                             switch (choice) {
-                                inline else => |ch| ch.* = i,
+                                inline else => |ch| ch.* = @intCast(i),
                             }
                         }
                     }

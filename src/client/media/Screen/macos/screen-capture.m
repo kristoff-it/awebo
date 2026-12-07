@@ -310,13 +310,16 @@ void screenCaptureManagerStopCapture(void *manager) {
 }
 
 - (void)stopCapture {
+  dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
   [self.stream stopCaptureWithCompletionHandler:^(NSError *error) {
     if (error) {
       NSLog(@"Error stopping: %@", error);
     }
+    dispatch_semaphore_signal(stopped);
   }];
-
   [self.picker removeObserver:self];
+  dispatch_semaphore_wait(stopped, DISPATCH_TIME_FOREVER);
+  dispatch_release(stopped);
 }
 
 // VTSessionSetProperty(_compressionSession,

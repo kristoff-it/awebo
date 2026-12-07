@@ -119,7 +119,11 @@ pub const Encoder = struct {
     frame: *c.AVFrame,
     packet: *c.AVPacket,
 
-    pub fn init(lossless: bool, config: media.Config, profile: enum { camera, screen }) !Encoder {
+    pub fn init(lossless: bool, config: media.Config, profile: @import("VideoCapture.zig").Profile) error{
+        OutOfMemory,
+        NoSuitableCodec,
+        FailedHardwareInit,
+    }!Encoder {
         // disable logging from ffmpeg
         c.av_log_set_level(c.AV_LOG_FATAL);
 
@@ -260,7 +264,14 @@ pub const Encoder = struct {
         c.av_frame_free(@ptrCast(&e.frame));
     }
 
-    pub fn encode(e: *Encoder, img: VideoStream.Image, delta_from_start_ms: u64) !?struct { []const u8, []const u8 } {
+    pub fn encode(e: *Encoder, img: VideoStream.Image, delta_from_start_ms: u64) error{
+        SendFrameFailed,
+        ReceivePacketFailed,
+    }!?struct {
+        data: []const u8,
+        /// non-empty iff this packet is a keyframe
+        extradata: []const u8,
+    } {
         e.frame.pts = @intCast(delta_from_start_ms);
         switch (e.codec.pix_fmt) {
             c.AV_PIX_FMT_VIDEOTOOLBOX => {
@@ -327,7 +338,7 @@ pub const Encoder = struct {
 
         const keyframe = e.packet.flags & c.AV_PKT_FLAG_KEY != 0;
         const extradata = if (keyframe) e.ctx.extradata[0..@intCast(e.ctx.extradata_size)] else &.{};
-        return .{ e.packet.data[0..@intCast(e.packet.size)], extradata };
+        return .{ .data = e.packet.data[0..@intCast(e.packet.size)], .extradata = extradata };
     }
 };
 
@@ -357,7 +368,7 @@ pub const Decoder = struct {
 
     /// Called by the UI thread to update a texture with this frame.
     pub fn getFrontFrame(d: *Decoder) ?Frame {
-        // Set `front_frame` to the most recently rendered frame
+        // Set `front` to the most recently rendered frame.
         var prev = d.frame_indices.load(.monotonic);
         while (prev.front != prev.latest) {
             prev = d.frame_indices.cmpxchgWeak(prev, .{

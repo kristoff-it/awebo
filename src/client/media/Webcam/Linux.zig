@@ -7,56 +7,28 @@ const Io = std.Io;
 const Core = @import("../../Core.zig");
 const ffmpeg = @import("../ffmpeg.zig");
 const VideoStream = @import("../VideoStream.zig");
-const ScreenCapture = @import("../Screen.zig");
+const VideoCapture = @import("../VideoCapture.zig");
 const WebcamCapture = @import("../Webcam.zig");
 const c = @import("c");
 const log = std.log.scoped(.v4l2);
 const errno = std.os.linux.errno;
 
 pub const Webcam = struct {};
-pub const LinuxFrame = struct {
-    width: u32,
-    height: u32,
-    bytes: [*]u8,
-    busy: std.atomic.Value(bool) = .init(false),
 
-    pub fn getImage(f: *LinuxFrame) VideoStream.Image {
-        return .{
-            .nv12 = .{
-                .height = f.height,
-                .width = f.width,
-                .y = f.bytes,
-                .y_stride = f.width,
-                .cbcr = f.bytes[f.height * f.width ..],
-                .cbcr_stride = f.width,
-                .color = .bt709f,
-            },
-        };
-    }
-
-    pub fn release(lf: *LinuxFrame) void {
-        lf.busy.store(false, .release);
-    }
-};
-
-frames: [2]LinuxFrame = undefined,
 capture_thread: ?Io.Future(void) = null,
 
-pub fn init(i: *Interface) void {
+pub fn init(i: *Interface, core: *Core) void {
+    _ = core;
     i.* = .{};
 }
 
-pub fn deinit(i: *Interface) void {
-    const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
+pub fn deinit(i: *Interface, core: *Core) void {
     const io = core.io;
-
     if (i.capture_thread) |*as| as.cancel(io);
 }
 
-pub fn discoverDevicesAndListen(i: *Interface) !void {
-    const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
+pub fn discoverDevicesAndListen(i: *Interface, core: *Core, wc: *WebcamCapture) !void {
+    _ = i;
     const io = core.io;
 
     const v4l_dir = Io.Dir.cwd().openDir(io, "/dev", .{ .iterate = true }) catch |err| switch (err) {
@@ -157,18 +129,25 @@ pub fn discoverDevicesAndListen(i: *Interface) !void {
             continue;
         }
 
-        wc.upsertDevice(entry.name, &caps.card, true, .{});
+        wc.upsertDevice(entry.name, &caps.card, true);
     }
 }
 
-pub fn startCapture(i: *Interface, device: ?*WebcamCapture.Device, width: i32, height: i32, fps: i32) !void {
-    const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
-    i.capture_thread = try core.io.concurrent(captureThread, .{ i, device, width, height, fps });
+pub fn startCapture(
+    i: *Interface,
+    core: *Core,
+    device: ?*WebcamCapture.Device,
+    vc: *VideoCapture,
+) !void {
+    i.capture_thread = try core.io.concurrent(captureThread, .{ core, device, vc });
 }
 
-fn captureThread(i: *Interface, device: ?*WebcamCapture.Device, width: i32, height: i32, fps: i32) void {
-    captureThreadFallible(i, device, width, height, fps) catch |err| switch (err) {
+fn captureThread(
+    core: *Core,
+    device: ?*WebcamCapture.Device,
+    vc: *VideoCapture,
+) void {
+    captureThreadFallible(core, device, vc) catch |err| switch (err) {
         error.Canceled => {
             // This indicates a non-error exit of the capture loop.
             // We don't need to propagate cancelation as this is the end of this
@@ -179,19 +158,20 @@ fn captureThread(i: *Interface, device: ?*WebcamCapture.Device, width: i32, heig
             // Something went wrong, we must cancel the webcam streaming session
             log.debug("capture loop exited with an error", .{});
             if (@errorReturnTrace()) |et| std.debug.dumpErrorReturnTrace(et);
-
-            const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-            const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
             core.putEvent(.{ .capture_failed = .camera }) catch {};
         },
     };
 }
 
-fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i32, height: i32, fps: i32) !noreturn {
-    const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
+fn captureThreadFallible(
+    core: *Core,
+    device: ?*WebcamCapture.Device,
+    vc: *VideoCapture,
+) !noreturn {
     const io = core.io;
     const gpa = core.gpa;
+
+    const config = vc.active.?.config;
 
     const dev_dir = Io.Dir.cwd().openDir(io, "/dev", .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
@@ -273,13 +253,6 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
         break :blk frame;
     };
 
-    var encoder: ffmpeg.Encoder = try .init(false, .{
-        .width = @intCast(width),
-        .height = @intCast(height),
-        .fps = @intCast(fps),
-    }, .camera);
-    assert(encoder.codec.kind == .h264);
-
     defer if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) {} else {
         c.av_frame_free(@ptrCast(&decoder_frame));
     };
@@ -287,35 +260,31 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
     var maybe_sws_context: ?*c.SwsContext = null;
     defer if (maybe_sws_context) |sws_context| c.sws_freeContext(sws_context);
 
-    const c_width: usize = @intCast(width);
-    const c_height: usize = @intCast(height);
-    const nv12_bufs = try gpa.alloc(u8, 2 * ((c_height * c_width) + (c_width * c_height / 2)));
+    const width: u32 = config.width;
+    const height: u32 = config.height;
+    const frame_buf_len = width * height + width * height / 2;
+    const nv12_bufs = try gpa.alloc(u8, 3 * frame_buf_len);
     defer gpa.free(nv12_bufs);
-
-    i.frames = .{
-        .{
-            .width = @intCast(width),
-            .height = @intCast(height),
-            .bytes = nv12_bufs.ptr,
-        },
-        .{
-            .width = @intCast(width),
-            .height = @intCast(height),
-            .bytes = nv12_bufs.ptr + @divExact(nv12_bufs.len, 2),
-        },
+    const frame_slices: [3][]u8 = .{
+        nv12_bufs.ptr[0..frame_buf_len],
+        nv12_bufs.ptr[frame_buf_len..][0..frame_buf_len],
+        nv12_bufs.ptr[2 * frame_buf_len ..][0..frame_buf_len],
     };
 
-    defer {
-        if (wc.framePull()) |f| f.release();
-        for (&i.frames) |*f| {
-            // A busy frame is still being read by the GUI thread.
-            while (f.busy.load(.monotonic)) {
-                io.sleep(.fromMilliseconds(5), .awake) catch {};
-                log.debug("waiting for frame to be released before exiting...", .{});
-            }
-        }
-        log.debug("all frames released, returning", .{});
+    for (&vc.frames, frame_slices) |*frame_images, frame_slice| {
+        const image: VideoStream.Image = .{ .nv12 = .{
+            .width = config.width,
+            .height = config.height,
+            .y = frame_slice.ptr,
+            .y_stride = config.width,
+            .cbcr = frame_slice[width * height ..].ptr,
+            .cbcr_stride = config.width,
+            .color = .bt709f,
+        } };
+        frame_images.* = .{ .preview = image, .encode = image };
     }
+
+    defer vc.waitToFreeFrames(io);
 
     var reqbuf = std.mem.zeroes(c.v4l2_requestbuffers);
     reqbuf.type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -485,9 +454,8 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
 
     // main capture loop
     defer log.debug("exiting main loop", .{});
-    const start = Io.Timestamp.now(io, .awake).toMilliseconds();
-    var last_keyframe_ms: i64 = start;
-    var last_frame: i64 = start;
+    const start: Io.Timestamp = .now(io, .awake);
+    //var last_frame: Io.Timestamp = start;
     while (true) {
         var buffer_info = std.mem.zeroes(c.v4l2_buffer);
         buffer_info.type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -525,21 +493,9 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
                 .SUCCESS => {},
             }
         }
-        const now = Io.Timestamp.now(io, .awake).toMilliseconds();
+        const now: Io.Timestamp = .now(io, .awake);
         // log.debug("frame delta {}ms", .{now - last_frame});
-        last_frame = now;
-
-        const awebo_frame: *LinuxFrame = frame: while (true) {
-            for (&i.frames) |*f| {
-                const busy = f.busy.load(.acquire);
-                if (busy == false) {
-                    f.busy.store(true, .release);
-                    break :frame f;
-                }
-            }
-
-            unreachable; // this function fails to call awebo_frame.release() in some branch
-        };
+        // last_frame = now;
 
         const b = buffers[buffer_info.index];
         const src_format: c.AVPixelFormat, const src_color_is_full_range: bool, const src_planes: [8]?[*]const u8, const src_strides: [8]c_int = switch (src.pixfmt) {
@@ -563,7 +519,6 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
                     const ret = c.avcodec_send_packet(decoder, decoder_packet);
                     if (ret < 0) {
                         log.err("avcodec_send_packet failed", .{});
-                        awebo_frame.release();
                         continue;
                     }
                 }
@@ -572,7 +527,6 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
                     const ret = c.avcodec_receive_frame(decoder, decoder_frame);
                     if (ret < 0) {
                         log.err("avcodec_receive_frame failed", .{});
-                        awebo_frame.release();
                         continue;
                     }
                 }
@@ -659,9 +613,11 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
             }
         }
 
+        const frame_index = vc.writableFrame();
+
         const nv12_planes: [4:null]?[*]u8 = .{
-            awebo_frame.bytes[0..],
-            awebo_frame.bytes[c_height * c_width ..],
+            frame_slices[@backingInt(frame_index)].ptr,
+            frame_slices[@backingInt(frame_index)][height * width ..].ptr,
             null,
             null,
         };
@@ -700,27 +656,14 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
             }
         }
 
-        wc.framePush(awebo_frame);
-
-        const packet, const extradata = (try encoder.encode(
-            awebo_frame.getImage(),
-            @intCast(now - start),
-        )) orelse {
-            awebo_frame.release();
-            continue;
-        };
-
-        ScreenCapture.pushPacket(core, &wc.sequence, &wc.packets, .camera, packet, extradata, @intCast(now - last_keyframe_ms));
-
-        if (extradata.len > 0) last_keyframe_ms = now;
+        vc.newFrame(frame_index);
+        vc.encodeFrame(core, .camera, @intCast(start.durationTo(now).toMilliseconds()));
     }
 }
 
-pub fn stopCapture(i: *Interface) void {
-    const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
+pub fn stopCapture(i: *Interface, core: *Core, vc: *VideoCapture) void {
+    _ = vc;
     const io = core.io;
-
     i.capture_thread.?.cancel(io);
 }
 

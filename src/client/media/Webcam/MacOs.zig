@@ -4,16 +4,50 @@ const std = @import("std");
 const Io = std.Io;
 const Core = @import("../../Core.zig");
 const WebcamCapture = @import("../Webcam.zig");
+const VideoCapture = @import("../VideoCapture.zig");
 
 const ObjcInterface = opaque {};
 
 ptr: *ObjcInterface,
+vc: *VideoCapture,
 
 // See `media/webcam-capture-macos.m`
 comptime {
-    @export(&WebcamCapture.upsertDeviceC, .{ .linkage = .strong, .name = "aweboWebcamUpsert" });
-    @export(&WebcamCapture.framePushC, .{ .linkage = .strong, .name = "aweboWebcamFramePush" });
     @export(&compressedFramePushC, .{ .linkage = .strong, .name = "aweboWebcamCompressedFramePush" });
+}
+
+export fn aweboWebcamUpsert(
+    wc: *WebcamCapture,
+    raw_id: [*:0]const u8,
+    raw_name: [*:0]const u8,
+    connected: bool,
+    camera: extern struct {},
+) void {
+    _ = camera;
+    wc.upsertDevice(std.mem.span(raw_id), std.mem.span(raw_name), connected);
+}
+
+export fn aweboWebcamFramePush(
+    macos: *Interface,
+    frame: *MacOsFrame,
+    delta_from_start_ms: u64,
+) void {
+    const vc = macos.vc.?;
+    const frame_index = vc.writableFrame();
+    if (macos.frames[@backingInt(frame_index)]) |old_frame| {
+        old_frame.release();
+    }
+    macos.frames[@backingInt(frame_index)] = frame;
+    vc.frames[@backingInt(frame_index)] = .{
+        .preview = frame.previewImage(),
+        .encode = .{ .videotoolbox = .{
+            .width = vc.active.?.config.width,
+            .height = vc.active.?.config.height,
+            .ptr = frame,
+        } },
+    };
+    vc.newFrame(frame_index);
+    vc.encodeFrame(macos.core, .screen, delta_from_start_ms);
 }
 
 pub const MacOsFrame = @import("../Screen/MacOS.zig").Interface.MacOsFrame;

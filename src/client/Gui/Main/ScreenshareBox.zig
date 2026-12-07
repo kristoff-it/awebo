@@ -5,6 +5,7 @@ const std = @import("std");
 const dvui = @import("dvui");
 const Backend = @import("SDLBackend");
 const Core = @import("../../Core.zig");
+const VideoCapture = @import("../../media/VideoCapture.zig");
 
 texture: ?dvui.Texture,
 visible: bool,
@@ -18,16 +19,13 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
     const millis_per_frame = std.time.ms_per_s / 60;
 
     if (dvui.timerDoneOrNone(id)) {
-        const maybe_frame = switch (source) {
-            .screen => core.screen_capture.framePull(),
-            .camera => core.webcam_capture.framePull(),
+        const vc: *VideoCapture = switch (source) {
+            .screen => &core.screen_capture.vc,
+            .camera => &core.webcam_capture.vc,
         };
-
-        if (maybe_frame) |new| {
-            defer new.release();
-
-            const img = new.getImage();
-            const width, const height, const planes = blk: switch (img) {
+        if (vc.acquireFrontFrame()) |image| {
+            defer vc.releaseFrontFrame(core.io);
+            const width, const height, const planes: [*]u8, const format: dvui.enums.TexturePixelFormat = blk: switch (image) {
                 .videotoolbox, .vaapi => unreachable,
                 .yuv => |yuv| {
                     const ww: usize = @intCast(yuv.width);
@@ -37,7 +35,7 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
                     @memcpy(planes[0 .. ww * hh], yuv.y);
                     @memcpy(planes[ww * hh ..][0..half], yuv.cr);
                     @memcpy(planes[ww * hh + half ..][0..half], yuv.cb);
-                    break :blk .{ ww, hh, planes.ptr };
+                    break :blk .{ ww, hh, planes.ptr, .fourcc_yv12 };
                 },
                 .nv12 => |nv12| {
                     const ww: usize = @intCast(nv12.width);
@@ -50,29 +48,23 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
                         planes[ww * hh ..][idx] = nv12.cbcr[idx * 2 + 1];
                         planes[ww * hh ..][idx + half] = nv12.cbcr[idx * 2];
                     }
-                    break :blk .{ ww, hh, planes.ptr };
+                    break :blk .{ ww, hh, planes.ptr, .fourcc_yv12 };
                 },
                 .bgra => |bgrx| {
-                    break :blk .{ bgrx.width, bgrx.height, bgrx.pixels };
+                    break :blk .{ bgrx.width, bgrx.height, bgrx.pixels, .bgra_32 };
                 },
             };
 
             var backend = dvui.currentWindow().backend;
             if (sb.texture) |tex| {
-                try backend.textureUpdate(tex, @ptrCast(planes));
+                try backend.textureUpdate(tex, planes);
             } else {
-                sb.texture = try backend.textureCreate(
-                    @ptrCast(planes),
-                    .{
-                        .width = @intCast(width),
-                        .height = @intCast(height),
-                        .interpolation = .nearest,
-                        .format = switch (img) {
-                            .bgra => .bgra_32,
-                            .nv12, .videotoolbox, .vaapi, .yuv => .fourcc_yv12,
-                        },
-                    },
-                );
+                sb.texture = try backend.textureCreate(planes, .{
+                    .width = @intCast(width),
+                    .height = @intCast(height),
+                    .interpolation = .linear,
+                    .format = format,
+                });
             }
         }
         const millis = @divFloor(dvui.frameTimeNS(), 1_000_000);

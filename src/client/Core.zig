@@ -172,13 +172,13 @@ pub fn run(core: *Core) void {
     defer core.audio.deinit();
 
     log.debug("starting screen capture support", .{});
-    core.screen_capture.init(core.io, core.gpa);
-    defer core.screen_capture.deinit(core.gpa);
+    core.screen_capture.init(core);
+    defer core.screen_capture.deinit(core);
 
     log.debug("discovering camera devices", .{});
-    core.webcam_capture.init();
-    core.webcam_capture.discoverDevicesAndListen();
-    defer core.webcam_capture.deinit();
+    core.webcam_capture.init(core);
+    core.webcam_capture.discoverDevicesAndListen(core);
+    defer core.webcam_capture.deinit(core);
 
     log.debug("load state and begin connecting to hosts", .{});
     var first_connect_group: Io.Group = .init;
@@ -602,8 +602,9 @@ fn mediaConnectionDetails(
         }
     }
 
+    core.screen_capture.vc.packets.reset();
+    core.webcam_capture.vc.packets.reset();
     core.audio.capture_packets.reset();
-    core.screen_capture.packets.reset();
 
     // Activate audio streams, which we know will not fail for missing
     // microphone permissions because callJoin esures it.
@@ -703,11 +704,13 @@ pub const ActiveCall = struct {
         core: *Core,
         lossless: bool,
         config: awebo.protocol.media.Config,
-        display_idx: ?usize,
+        display_index: ?u32,
     ) !void {
         assert(ac.screen == .off);
-        const format = try core.screen_capture.startCapture(lossless, config, display_idx);
-        core.screen_capture.send.store(true, .unordered);
+        const format = try core.screen_capture.startCapture(core, .{
+            .config = config,
+            .lossless = lossless,
+        }, display_index);
 
         const host = core.hosts.get(ac.host_id).?;
         const msg: awebo.protocol.client.CallShareBegin = .{
@@ -738,7 +741,7 @@ pub const ActiveCall = struct {
 
     pub fn screenshareEnd(ac: *ActiveCall, core: *Core) !void {
         assert(ac.screen != .off);
-        core.screen_capture.stopCapture();
+        core.screen_capture.stopCapture(core);
         ac.screen = .off;
 
         const host = core.hosts.get(ac.host_id).?;
@@ -751,8 +754,7 @@ pub const ActiveCall = struct {
 
     pub fn cameraShareBegin(ac: *ActiveCall, core: *Core) !void {
         assert(ac.camera == .off);
-        core.webcam_capture.send.store(true, .unordered);
-        const format = try core.webcam_capture.startCapture();
+        const format = try core.webcam_capture.startCapture(core);
 
         const host = core.hosts.get(ac.host_id).?;
         const msg: awebo.protocol.client.CallShareBegin = .{
@@ -782,7 +784,7 @@ pub const ActiveCall = struct {
 
     pub fn cameraShareEnd(ac: *ActiveCall, core: *Core) !void {
         assert(ac.camera != .off);
-        core.webcam_capture.stopCapture();
+        core.webcam_capture.stopCapture(core);
         ac.camera = .off;
 
         const host = core.hosts.get(ac.host_id).?;
@@ -924,7 +926,7 @@ pub const ActiveCall = struct {
         const call = &(core.active_call orelse return);
         core.audio.callEnd();
 
-        if (ac.screen != .off) core.screen_capture.stopCapture();
+        if (ac.screen != .off) core.screen_capture.stopCapture(core);
 
         log.debug("stopped capturing, cleaning up futures", .{});
         if (call.push_future) |*push_future| push_future.cancel(io) catch {};

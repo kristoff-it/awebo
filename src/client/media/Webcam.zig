@@ -2,137 +2,87 @@ const WebcamCapture = @This();
 
 const builtin = @import("builtin");
 const std = @import("std");
+const assert = std.debug.assert;
 const Io = std.Io;
 const awebo = @import("../../awebo.zig");
 const Core = @import("../Core.zig");
-const ScreenCapture = @import("Screen.zig");
 const PacketQueue = @import("PacketQueue.zig");
+const VideoStream = @import("VideoStream.zig");
 const MacOsInterface = @import("Webcam/MacOs.zig");
 const LinuxInterface = @import("Webcam/Linux.zig");
 const log = std.log.scoped(.webcam_capture);
 
 /// The unique id of the device currently selected.
-/// Null means system default.
+/// `null` means system default.
 /// The device might not be connected.
-selected: ?[:0]const u8 = null,
+selected: ?[:0]const u8,
 
 /// Keyed by the device unique ID.
-devices: std.StringArrayHashMapUnmanaged(Device) = .empty,
+devices: std.StringArrayHashMapUnmanaged(Device),
 
-/// While capturing, this value is atomically replaced with a new frame by
-/// the OS. Should be processed by the UI to show a preview of the current
-/// stream, if desireable. The application can ignore this value, in which
-/// case the OS is expected to clean it up but, if used, the client is
-/// expected to:
-/// 1. call frameSwap() to swap the value with null
-/// 2. if it got a new frame, quickly copy pixel data out and call deinit.
-new_frame: std.atomic.Value(?*Frame) = .init(null),
-
-/// True when we should be sending packets over the network.
-send: std.atomic.Value(bool) = .init(false),
-packets: PacketQueue,
-sequence: u32 = 0,
+vc: @import("VideoCapture.zig"),
 
 /// Os interface
 os: switch (builtin.target.os.tag) {
-    .macos => MacOsInterface,
-    .linux => LinuxInterface,
-    else => *DummyInterface,
+    .macos => @import("Webcam/MacOs.zig"),
+    .linux => @import("Webcam/Linux.zig"),
+    else => DummyInterface,
 },
-
-pub const Frame = switch (builtin.target.os.tag) {
-    .macos => MacOsInterface.MacOsFrame,
-    .linux => LinuxInterface.LinuxFrame,
-    else => DummyInterface.DummyFrame,
-};
 
 pub const Device = struct {
     id: [:0]const u8,
     name: [:0]const u8,
     connected: bool,
-    os: OsDevice,
-};
-
-pub const OsDevice = switch (builtin.target.os.tag) {
-    .macos => extern struct {},
-    .linux => LinuxInterface.Webcam,
-    else => void,
 };
 
 /// Must call start() next to subscribe to device update notifications.
 /// WebcamCapture must be kept stored in Core as it uses fieldParentPtr to access it.
-pub fn init(wc: *WebcamCapture) void {
-    wc.* = .{ .packets = .empty, .os = undefined };
-    wc.os.init();
+pub fn init(wc: *WebcamCapture, core: *Core) void {
+    wc.* = .{
+        .selected = null,
+        .devices = .empty,
+        .vc = .init,
+        .os = undefined,
+    };
+    wc.os.init(core);
 
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
-    wc.packets.prepareBuffers(core.gpa, 200_000) catch |err| switch (err) {
+    wc.vc.packets.prepareBuffers(core.gpa, 200_000) catch |err| switch (err) {
         error.OutOfMemory => @panic("oom"),
     };
 }
 
-pub fn deinit(wc: *WebcamCapture) void {
-    if (builtin.mode != .debug) return;
-
+pub fn deinit(wc: *WebcamCapture, core: *Core) void {
+    const gpa = core.gpa;
     // Must be done first to ensure objc stops messing with our data
-    wc.os.deinit();
-
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
+    wc.os.deinit(core);
+    wc.vc.deinit(gpa);
     for (wc.devices.values()) |cam| {
-        core.gpa.free(cam.id);
-        core.gpa.free(cam.name);
+        gpa.free(cam.id);
+        gpa.free(cam.name);
     }
-
-    wc.packets.deinit(core.gpa);
-
-    wc.devices.deinit(core.gpa);
+    wc.devices.deinit(gpa);
 }
 
-pub fn discoverDevicesAndListen(wc: *WebcamCapture) void {
-    wc.os.discoverDevicesAndListen() catch {
+pub fn discoverDevicesAndListen(wc: *WebcamCapture, core: *Core) void {
+    wc.os.discoverDevicesAndListen(core, wc) catch {
         @panic("error while discovering webcams");
     };
 }
 
-pub fn startCapture(wc: *WebcamCapture) !awebo.protocol.media.Format {
+pub fn startCapture(wc: *WebcamCapture, core: *Core) !awebo.protocol.media.Format {
     const device = if (wc.selected) |s| wc.devices.getPtr(s) else null;
-    try wc.os.startCapture(device, 1280, 720, 30);
-    return .{
-        .config = .{ .fps = 30, .width = 1280, .height = 720 },
-        .codec = .h264,
-    };
+    const config: awebo.protocol.media.Config = .{ .fps = 30, .width = 1280, .height = 720 };
+    try wc.vc.start(.camera, .{ .config = config, .lossless = false });
+    try wc.os.startCapture(core, device, &wc.vc);
+    assert(wc.vc.active.?.encoder.codec.kind == .h264);
+    return .{ .config = config, .codec = .h264 };
 }
 
-pub fn stopCapture(wc: *WebcamCapture) void {
-    wc.os.stopCapture();
-}
-
-pub fn framePull(sc: *WebcamCapture) ?*Frame {
-    return sc.frameSwap(null);
-}
-
-pub fn framePushC(sc: *WebcamCapture, new: ?*Frame) callconv(.c) void {
-    sc.framePush(new);
-}
-
-pub fn framePush(sc: *WebcamCapture, new: ?*Frame) void {
-    if (sc.frameSwap(new)) |old| old.release();
-}
-
-fn frameSwap(sc: *WebcamCapture, new: ?*Frame) ?*Frame {
-    return sc.new_frame.swap(new, .acq_rel);
-}
-
-/// C-ABI compatible wrapper around 'upsertDevice' for C libraries.
-/// Requires OsDevice to be C-compatible.
-pub fn upsertDeviceC(
-    wc: *WebcamCapture,
-    raw_id: [*:0]const u8,
-    raw_name: [*:0]const u8,
-    connected: bool,
-    os: OsDevice,
-) callconv(.c) void {
-    upsertDevice(wc, std.mem.span(raw_id), std.mem.span(raw_name), connected, os);
+pub fn stopCapture(wc: *WebcamCapture, core: *Core) void {
+    std.log.debug("stop webcam capture requested", .{});
+    wc.os.stopCapture(core, &wc.vc);
+    wc.vc.stop();
+    std.log.debug("webcam capture canceled", .{});
 }
 
 /// Called by OS implementations to update the device list.
@@ -143,7 +93,6 @@ pub fn upsertDevice(
     id: []const u8,
     name: []const u8,
     connected: bool,
-    os: OsDevice,
 ) void {
     const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
     var locked = Core.lockState(core);
@@ -160,17 +109,13 @@ pub fn upsertDevice(
             .id = key,
             .name = core.gpa.dupeSentinel(u8, name, 0) catch oom(),
             .connected = connected,
-            .os = os,
         };
     } else {
         gop.value_ptr.connected = connected;
-        gop.value_ptr.os = os;
     }
 }
 
 const DummyInterface = opaque {
-    pub const DummyFrame = ScreenCapture.DummyInterface.DummyFrame;
-
     pub fn init() *DummyInterface {
         return undefined;
     }
