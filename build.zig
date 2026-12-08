@@ -292,7 +292,7 @@ pub fn setupGui(
     gui.root_module.addImport("miniaudio", miniaudio.module("miniaudio"));
     gui.root_module.addImport("c", t.mod);
 
-    if (b.systemIntegrationOption("ffmpeg", .{ .default = true })) {
+    if (b.systemIntegrationOption("ffmpeg", .{})) {
         gui.root_module.linkSystemLibrary("avutil", .{
             .needed = true,
             .preferred_link_mode = switch (target.result.os.tag) {
