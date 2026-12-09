@@ -1,10 +1,23 @@
 pub const Capture = @import("video/Capture.zig");
 pub const Stream = @import("video/Stream.zig");
+pub const Decoder = @import("video/Decoder.zig");
+pub const FfmpegScaler = @import("video/FfmpegScaler.zig");
 
-pub const EncodedFrame = struct {
-    data: []const u8,
-    /// non-empty iff this packet is a keyframe
-    extradata: []const u8,
+pub const ColorRepr = union(enum) {
+    rgb: Rgb,
+    yuv: Yuv,
+    pub const Rgb = enum {
+        /// Non-linear sRGB (BT.709 primaries, IEC 61966-2-1 transfer function)
+        srgb,
+    };
+    pub const Yuv = enum {
+        bt601v,
+        bt601f,
+        bt709v,
+        bt709f,
+        bt2020v,
+        bt2020f,
+    };
 };
 
 pub const Image = union(enum) {
@@ -27,31 +40,53 @@ pub const Image = union(enum) {
     }
 
     pub const InMemory = union(enum) {
-        yuv: Yuv,
+        yuv_planar: YuvPlanar,
+        yuv_packed: YuvPacked,
         nv12: Nv12,
-        bgra: BGRx,
+        rgb: Rgb,
 
-        pub const BGRx = struct {
+        pub const Rgb = struct {
+            layout: Layout,
             pixels: [*]u8,
             stride: u32,
+            color: ColorRepr.Rgb,
+
+            pub const Layout = enum {
+                /// 4 byte array format {B,G,R,x}; also equivalent to 32-bit little-endian x:R:G:B
+                bgrx8888,
+                /// 4 byte array format {B,G,R,A}; also equivalent to 32-bit little-endian A:R:G:B
+                bgra8888,
+                /// 4 byte array format {R,G,B,x}; also equivalent to 32-bit little-endian x:B:G:R
+                rgbx8888,
+            };
         };
 
-        pub const YuvColor = enum(u8) { bt601v, bt601f, bt709v, bt709f, bt2020v, bt2020f };
-        pub const Yuv = extern struct {
+        pub const YuvPlanar = struct {
+            subsampling: Subsampling,
             y: [*]u8,
-            y_stride: u32,
             cb: [*]u8,
-            cb_stride: u32,
             cr: [*]u8,
-            cr_stride: u32,
-            color: YuvColor,
-        };
-        pub const Nv12 = extern struct {
-            y: [*]u8,
             y_stride: u32,
+            cb_stride: u32,
+            cr_stride: u32,
+            color: ColorRepr.Yuv,
+
+            pub const Subsampling = enum { @"420", @"422", @"444", @"440", @"411" };
+        };
+
+        pub const YuvPacked = struct {
+            layout: enum { yuyv422 },
+            data: [*]u8,
+            stride: u32,
+            color: ColorRepr.Yuv,
+        };
+
+        pub const Nv12 = struct {
+            y: [*]u8,
             cbcr: [*]u8,
+            y_stride: u32,
             cbcr_stride: u32,
-            color: YuvColor,
+            color: ColorRepr.Yuv,
         };
     };
 };
@@ -65,41 +100,50 @@ pub const CoreVideoPixelBuffer = struct {
     pub const release = frameRelease;
 
     const RawImage = extern struct {
+        image_format: enum(u8) {
+            yuv420p_limited = 0,
+            yuv420p_full = 1,
+            nv12_limited = 2,
+            nv12_full = 3,
+            bgra8888 = 4,
+        },
         ptr1: ?*anyopaque,
         ptr2: ?*anyopaque,
         ptr3: ?*anyopaque,
         stride1: u32,
         stride2: u32,
         stride3: u32,
-        pixel_format: enum(u8) {
-            yuv = 0,
-            nv12 = 1,
-            bgra = 2,
-        },
     };
     extern fn frameGetImage(*CoreVideoPixelBuffer) RawImage;
     pub fn toMemory(f: *CoreVideoPixelBuffer) Image.InMemory {
         const raw = frameGetImage(f);
-        return switch (raw.pixel_format) {
-            .yuv => .{ .yuv = .{
+        // TODO: we currently assume that YUV formats are using BT.709 color and that RGB formats
+        // are using sRGB color, which is completely unjustified. We *should* be querying the color
+        // space from Objective-C code using `CVImageBufferGetColorSpace`, but I can't be bothered
+        // to do that right now, so for the moment just pray macOS agrees with our guesses.
+        return switch (raw.image_format) {
+            .yuv420p_limited, .yuv420p_full => |img_fmt| .{ .yuv_planar = .{
+                .subsampling = .@"420",
                 .y = @ptrCast(raw.ptr1),
                 .y_stride = raw.stride1,
                 .cb = @ptrCast(raw.ptr2),
                 .cb_stride = raw.stride2,
                 .cr = @ptrCast(raw.ptr3),
-                .cr_stride = raw.stride2,
-                .color = .bt709f,
+                .cr_stride = raw.stride3,
+                .color = if (img_fmt == .yuv420p_limited) .bt601v else .bt601f,
             } },
-            .nv12 => .{ .nv12 = .{
+            .nv12_limited, .nv12_full => |img_fmt| .{ .nv12 = .{
                 .y = @ptrCast(raw.ptr1),
                 .y_stride = raw.stride1,
                 .cbcr = @ptrCast(raw.ptr2),
                 .cbcr_stride = raw.stride2,
-                .color = .bt709f,
+                .color = if (img_fmt == .nv12_limited) .bt601v else .bt601f,
             } },
-            .bgra => .{ .bgra = .{
+            .bgra8888 => .{ .rgb = .{
+                .layout = .bgra8888,
                 .pixels = @ptrCast(raw.ptr1),
                 .stride = raw.stride1,
+                .color = .srgb,
             } },
         };
     }

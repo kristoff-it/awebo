@@ -60,7 +60,7 @@ pub fn start(vc: *VideoCapture, config: awebo.protocol.media.Config) error{
     };
     errdefer vc.active = null;
 
-    return vc.active.?.encoder.init(vc, config);
+    return vc.active.?.encoder.init(vc, config, .{ .yuv = .bt601v });
 }
 pub fn stop(vc: *VideoCapture) void {
     defer vc.active = null;
@@ -163,7 +163,9 @@ pub fn encodeFrame(vc: *VideoCapture, pts_ms: u64) void {
 /// Called by the encoder.
 pub fn processEncodedFrame(
     vc: *VideoCapture,
-    frame: video.EncodedFrame,
+    frame_data: []const u8,
+    /// non-empty iff this is a keyframe
+    frame_extradata: []const u8,
     pts_ms: u64,
 ) void {
     const media = awebo.protocol.media;
@@ -175,7 +177,7 @@ pub fn processEncodedFrame(
         const keyframe_pts_ms = vc.active.?.last_keyframe_ms orelse break :delta 0;
         break :delta @intCast(pts_ms - keyframe_pts_ms);
     };
-    if (frame.extradata.len > 0) { // keyframe
+    if (frame_extradata.len > 0) { // keyframe
         vc.active.?.last_keyframe_ms = pts_ms;
     }
 
@@ -185,13 +187,13 @@ pub fn processEncodedFrame(
     const delta_size = @sizeOf(@TypeOf(delta));
     const extradata_size_size = @sizeOf(u16);
     const full_chunk_data = 1280 - framing_size;
-    const total_size = delta_size + extradata_size_size + frame.extradata.len + frame.data.len;
+    const total_size = delta_size + extradata_size_size + frame_extradata.len + frame_data.len;
     const last_chunk_data: u16 = switch (total_size % full_chunk_data) {
         0 => full_chunk_data,
         else => |n| @intCast(n),
     };
     const total_chunks = std.math.divCeil(usize, total_size, full_chunk_data) catch unreachable;
-    const keyframe = frame.extradata.len > 0;
+    const keyframe = frame_extradata.len > 0;
 
     {
         const packet_buf = (vc.packets.beginWrite(gpa, .{
@@ -211,7 +213,7 @@ pub fn processEncodedFrame(
         //     vc.active.?.sequence,
         //     total_size,
         //     (total_chunks * framing_size) + total_size,
-        //     frame.extradata,
+        //     frame_extradata,
         // });
 
         const header: media.Header = .{
@@ -233,16 +235,16 @@ pub fn processEncodedFrame(
             if (chunk_index == 0) {
                 media.write.int(u32, chunk[offset_in_chunk..][0..delta_size], delta);
                 offset_in_chunk += delta_size;
-                media.write.int(u16, chunk[offset_in_chunk..][0..extradata_size_size], @intCast(frame.extradata.len));
+                media.write.int(u16, chunk[offset_in_chunk..][0..extradata_size_size], @intCast(frame_extradata.len));
                 offset_in_chunk += extradata_size_size;
-                @memcpy(chunk[offset_in_chunk..][0..frame.extradata.len], frame.extradata);
-                offset_in_chunk += @intCast(frame.extradata.len);
+                @memcpy(chunk[offset_in_chunk..][0..frame_extradata.len], frame_extradata);
+                offset_in_chunk += @intCast(frame_extradata.len);
             }
             const chunk_data_len = chunk.len - offset_in_chunk;
-            @memcpy(chunk[offset_in_chunk..], frame.data[offset..][0..chunk_data_len]);
+            @memcpy(chunk[offset_in_chunk..], frame_data[offset..][0..chunk_data_len]);
             offset += chunk_data_len;
         }
-        assert(offset == frame.data.len);
+        assert(offset == frame_data.len);
     }
 
     core.outgoing_media_packet_ready.set(core.io);

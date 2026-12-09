@@ -7,12 +7,20 @@ pub fn init(
     encoder: *Encoder,
     vc: *video.Capture,
     config: awebo.protocol.media.Config,
+    color_repr: video.ColorRepr,
 ) error{EncoderInitFail}!awebo.protocol.media.Format.Codec {
     var codec: c.CMVideoCodecType = undefined;
     const manager = Manager.init(encoder, &.{
         .width = config.width,
         .height = config.height,
         .fps = config.fps,
+        .color_repr = switch (color_repr) {
+            .rgb => @panic("requested unimplemented RGB color repr from VideoToolbox encoder"),
+            .yuv => |yuv| switch (yuv) {
+                .bt601v => .bt601,
+                else => @panic("requested unimplemented non-BT.601 YUV color repr from VideoToolbox encoder"),
+            },
+        },
     }, &codec) orelse {
         return error.EncoderInitFail;
     };
@@ -50,6 +58,9 @@ const Manager = opaque {
         width: u32,
         height: u32,
         fps: u32,
+        color_repr: enum(u8) {
+            bt601 = 0,
+        },
     };
 
     extern fn encoderManagerInit(*Encoder, *const Config, *c.CMVideoCodecType) ?*Manager;
@@ -72,10 +83,7 @@ export fn aweboProcessEncodedFrame(
 ) void {
     const data = data_ptr[0..data_len];
     const extradata = extradata_ptr[0..extradata_len];
-    encoder.vc.processEncodedFrame(
-        .{ .data = data, .extradata = extradata },
-        pts_ms,
-    );
+    encoder.vc.processEncodedFrame(data, extradata, pts_ms);
 }
 
 const Core = @import("../../../Core.zig");

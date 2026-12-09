@@ -5,6 +5,7 @@ typedef struct {
   UInt32 width;
   UInt32 height;
   UInt32 fps;
+  UInt8 color_repr;
 } Config;
 
 void aweboProcessEncodedFrame(
@@ -89,6 +90,21 @@ void *encoderManagerInit(void *userdata, const Config *config, CMVideoCodecType 
       session,
       kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
       kCFBooleanTrue);
+
+  if (config->color_repr == 0) { // BT.601
+    VTSessionSetProperty(session,
+                         kVTCompressionPropertyKey_YCbCrMatrix,
+                         kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+    VTSessionSetProperty(session,
+                         kVTCompressionPropertyKey_ColorPrimaries,
+                         kCVImageBufferColorPrimaries_SMPTE_C);
+    VTSessionSetProperty(session,
+                         kVTCompressionPropertyKey_TransferFunction,
+                         kCVImageBufferTransferFunction_ITU_R_709_2);
+  } else {
+    NSLog(@"Zig requested unknown color_repr: %d", (int)config->color_repr);
+    __builtin_unreachable();
+  }
 
   status = VTCompressionSessionPrepareToEncodeFrames(session);
   if (status != noErr) {

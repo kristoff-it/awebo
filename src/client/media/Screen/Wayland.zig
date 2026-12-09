@@ -13,8 +13,6 @@ const video = @import("../video.zig");
 const Core = @import("../../Core.zig");
 const log = std.log.scoped(.wayland_screen_capture);
 
-const c = @import("c");
-
 pub const supports_os_picker = false;
 
 /// This mutex protects this entire struct. All reading or writing
@@ -60,7 +58,6 @@ frames: [3]WaylandFrame = undefined,
 pub const WaylandFrame = struct {
     wl_buffer: *wl.Buffer,
     wl_buffer_bytes: [*]u8,
-    nv12_buffer_bytes: [*]u8,
 };
 
 pub fn init(i: *Interface, core: *Core) void {
@@ -234,15 +231,19 @@ fn captureSessionLoop(
     // support either `.argb8888` or `.xrgb8888`. Note that those are written from least-significant
     // bit to most-significant bit of a little-endian u32, so in terms of *byte* order, they're
     // actually BGRA and BGRx respectively.
-    const shm_format: wl.Shm.Format = for (i.shm_formats.items) |shm_format| {
-        switch (shm_format) {
-            .xrgb8888,
-            .argb8888,
-            .xbgr8888,
-            => break shm_format,
-            else => {},
-        }
+    const shm_format: wl.Shm.Format, const shm_rgb_layout: video.Image.InMemory.Rgb.Layout = for (i.shm_formats.items) |shm_format| {
+        break switch (shm_format) {
+            else => continue,
+            .xrgb8888 => .{ shm_format, .bgrx8888 },
+            .argb8888 => .{ shm_format, .bgra8888 },
+            .xbgr8888 => .{ shm_format, .rgbx8888 },
+        };
     } else @panic("pixel format not supported");
+
+    // Although technically unspecified, the captured image almost always uses sRGB. In the future
+    // we may be able to use the xx-image-capture-color-management-v1 protocol (if it's available)
+    // to reliably determine the color space, but that extension is way too new right now.
+    const shm_rgb_color: video.ColorRepr.Rgb = .srgb;
 
     // Either way, this is the number of bytes we need:
     const buf_size = i.buf_width * i.buf_height * 4 * 3;
@@ -295,66 +296,40 @@ fn captureSessionLoop(
     );
     defer shm_buf3.destroy();
 
-    const src_pix_fmt = switch (shm_format) {
-        .xrgb8888 => c.AV_PIX_FMT_BGR0,
-        .argb8888 => c.AV_PIX_FMT_BGRA,
-        .xbgr8888 => c.AV_PIX_FMT_RGB0,
-        else => unreachable,
-    };
+    var scaler: video.FfmpegScaler = try .init(.{
+        .src_width = i.buf_width,
+        .src_height = i.buf_height,
+        .dst_width = config.width,
+        .dst_height = config.height,
+        .dst_format = .nv12_bt601v,
+    });
+    defer scaler.deinit();
 
-    const width: u32 = config.width;
-    const height: u32 = config.height;
-
-    const sws_context = c.sws_getContext(
-        //src
-        @intCast(i.buf_width),
-        @intCast(i.buf_height),
-        src_pix_fmt,
-
-        //dest
-        @intCast(width),
-        @intCast(height),
-        c.AV_PIX_FMT_NV12,
-        c.SWS_FAST_BILINEAR,
-
-        //filters
-        null,
-        null,
-        null,
-    ) orelse {
-        std.debug.panic("ffmpeg sws context creation failed", .{});
-    };
-
-    const nv12_bufs = try gpa.alloc(u8, 3 * (width * height + width * height / 2));
+    const nv12_buf_len = scaler.destBufferSize();
+    const nv12_bufs = try gpa.alloc(u8, 3 * nv12_buf_len);
     defer gpa.free(nv12_bufs);
+
+    const nv12_slices: [3][]u8 = .{
+        nv12_bufs[0 * nv12_buf_len ..][0..nv12_buf_len],
+        nv12_bufs[1 * nv12_buf_len ..][0..nv12_buf_len],
+        nv12_bufs[2 * nv12_buf_len ..][0..nv12_buf_len],
+    };
 
     i.frames = .{
         .{
             .wl_buffer = shm_buf1,
             .wl_buffer_bytes = buf_mapped.ptr,
-            .nv12_buffer_bytes = nv12_bufs[0..].ptr,
         },
         .{
             .wl_buffer = shm_buf2,
             .wl_buffer_bytes = buf_mapped[@divExact(buf_size, 3)..].ptr,
-            .nv12_buffer_bytes = nv12_bufs[@divExact(nv12_bufs.len, 3)..].ptr,
         },
         .{
             .wl_buffer = shm_buf3,
             .wl_buffer_bytes = buf_mapped[@divExact(buf_size, 3) * 2 ..].ptr,
-            .nv12_buffer_bytes = nv12_bufs[@divExact(nv12_bufs.len, 3) * 2 ..].ptr,
         },
     };
 
-    for (&vc.frames, &i.frames) |*image, *wayland_frame| {
-        image.* = .{ .in_memory = .{ .nv12 = .{
-            .y = wayland_frame.nv12_buffer_bytes,
-            .y_stride = width,
-            .cbcr = wayland_frame.nv12_buffer_bytes[height * width ..],
-            .cbcr_stride = width,
-            .color = .bt709f,
-        } } };
-    }
     defer vc.waitToFreeFrames(io);
 
     // Now we're ready to start actually capturing frames! We'll use sleeps to limit the FPS. This
@@ -399,38 +374,22 @@ fn captureSessionLoop(
         if (false) log.debug("capture frame @ {d}!", .{delta_from_start_ms});
 
         if (i.frame_ready.isSet()) {
-            defer {
-                wip_capture_frame.?.destroy();
-                wip_capture_frame = null;
-                wip_frame_index = .none;
-            }
+            const src_image: video.Image = .{ .in_memory = .{ .rgb = .{
+                .layout = shm_rgb_layout,
+                .pixels = i.frames[@backingInt(wip_frame_index)].wl_buffer_bytes,
+                .stride = i.buf_width * 4,
+                .color = shm_rgb_color,
+            } } };
 
-            const frame = &i.frames[@backingInt(wip_frame_index)];
-            const rgb_planes: [4:null]?[*]const u8 = .{
-                frame.wl_buffer_bytes,
-                null,
-                null,
-                null,
+            const dst_image = scaler.frame(src_image, nv12_slices[@backingInt(wip_frame_index)]) catch |err| switch (err) {
+                error.ScaleFail => @panic("image scaling failed"),
             };
-            const rgb_strides: [4]c_int = .{ @intCast(i.buf_width * 4), 0, 0, 0 };
-            const nv12_planes: [4:null]?[*]u8 = .{
-                frame.nv12_buffer_bytes[0..],
-                frame.nv12_buffer_bytes[height * width ..],
-                null,
-                null,
-            };
-            const nv12_strides: [4]c_int = .{ @intCast(width), @intCast(width), 0, 0 };
-            _ = c.sws_scale(
-                sws_context,
-                &rgb_planes,
-                &rgb_strides,
-                0,
-                @intCast(i.buf_height),
-                &nv12_planes,
-                &nv12_strides,
-            );
-
+            vc.frames[@backingInt(wip_frame_index)] = dst_image;
             vc.newFrame(wip_frame_index);
+
+            wip_capture_frame.?.destroy();
+            wip_capture_frame = null;
+            wip_frame_index = .none;
         }
 
         vc.encodeFrame(delta_from_start_ms);

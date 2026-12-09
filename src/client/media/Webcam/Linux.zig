@@ -5,7 +5,6 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Core = @import("../../Core.zig");
-const ffmpeg = @import("../ffmpeg.zig");
 const video = @import("../video.zig");
 const WebcamCapture = @import("../Webcam.zig");
 const c = @import("c");
@@ -201,85 +200,42 @@ fn captureThreadFallible(
         @as([4]u8, @bitCast(src.pixfmt)),
     });
 
-    var decoder: *c.AVCodecContext = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else blk: {
-        const codec = c.avcodec_find_decoder(c.AV_CODEC_ID_MJPEG) orelse {
-            log.debug("unable to find decoder for mjpeg", .{});
-            return error.Failed;
+    var decoder: video.Decoder = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else blk: {
+        break :blk video.Decoder.init(.{
+            .width = @intCast(src.width),
+            .height = @intCast(src.height),
+            .fps = @intCast(src.fps),
+        }, .mjpeg) catch |err| switch (err) {
+            else => |e| return e,
+            error.NoSuitableCodec => return error.Failed,
         };
-
-        var ctx: *c.AVCodecContext = c.avcodec_alloc_context3(codec) orelse
-            return error.OutOfMemory;
-        errdefer c.avcodec_free_context(@ptrCast(&ctx));
-
-        ctx.width = @intCast(src.width);
-        ctx.height = @intCast(src.height);
-        ctx.framerate = .{ .num = @intCast(src.fps), .den = 1 };
-
-        ctx.flags = c.AV_CODEC_FLAG_LOW_DELAY;
-        ctx.flags2 = c.AV_CODEC_FLAG2_FAST;
-        ctx.thread_type = c.FF_THREAD_SLICE;
-        ctx.thread_count = 0;
-
-        {
-            const ret = c.avcodec_open2(ctx, codec, null);
-            if (ret < 0) {
-                log.debug(
-                    "unable to open decoder: '{s}'",
-                    .{ffmpeg.err2str(ret)},
-                );
-                return error.NoSuitableCodec;
-            }
-        }
-
-        break :blk ctx;
     };
-
     defer if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) {} else {
-        c.avcodec_free_context(@ptrCast(&decoder));
+        decoder.deinit();
     };
 
-    var decoder_packet = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else blk: {
-        var packet: *c.AVPacket = c.av_packet_alloc() orelse return error.OutOfMemory;
-        packet.buf = null;
-        break :blk packet;
-    };
+    var decoder_frame: video.Decoder.Frame = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else try .create();
+    defer if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) {} else decoder_frame.destroy();
 
-    defer if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) {} else {
-        c.av_packet_free(@ptrCast(&decoder_packet));
-    };
+    var scaler: video.FfmpegScaler = try .init(.{
+        .src_width = src.width,
+        .src_height = src.height,
+        .dst_width = config.width,
+        .dst_height = config.height,
+        .dst_format = .nv12_bt601v,
+    });
+    defer scaler.deinit();
 
-    var decoder_frame = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else blk: {
-        const frame: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
-        break :blk frame;
-    };
+    const frame_buf_len = scaler.destBufferSize();
 
-    defer if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) {} else {
-        c.av_frame_free(@ptrCast(&decoder_frame));
-    };
-
-    var maybe_sws_context: ?*c.SwsContext = null;
-    defer if (maybe_sws_context) |sws_context| c.sws_freeContext(sws_context);
-
-    const width: u32 = config.width;
-    const height: u32 = config.height;
-    const frame_buf_len = width * height + width * height / 2;
     const nv12_bufs = try gpa.alloc(u8, 3 * frame_buf_len);
     defer gpa.free(nv12_bufs);
-    const frame_slices: [3][]u8 = .{
-        nv12_bufs.ptr[0..frame_buf_len],
-        nv12_bufs.ptr[frame_buf_len..][0..frame_buf_len],
-        nv12_bufs.ptr[2 * frame_buf_len ..][0..frame_buf_len],
-    };
 
-    for (&vc.frames, frame_slices) |*frame_images, frame_slice| {
-        frame_images.* = .{ .in_memory = .{ .nv12 = .{
-            .y = frame_slice.ptr,
-            .y_stride = config.width,
-            .cbcr = frame_slice[width * height ..].ptr,
-            .cbcr_stride = config.width,
-            .color = .bt709f,
-        } } };
-    }
+    const nv12_slices: [3][]u8 = .{
+        nv12_bufs[0 * frame_buf_len ..][0..frame_buf_len],
+        nv12_bufs[1 * frame_buf_len ..][0..frame_buf_len],
+        nv12_bufs[2 * frame_buf_len ..][0..frame_buf_len],
+    };
 
     defer vc.waitToFreeFrames(io);
 
@@ -495,7 +451,7 @@ fn captureThreadFallible(
         // last_frame = now;
 
         const b = buffers[buffer_info.index];
-        const src_format: c.AVPixelFormat, const src_color_is_full_range: bool, const src_planes: [8]?[*]const u8, const src_strides: [8]c_int = switch (src.pixfmt) {
+        const src_image: video.Image = switch (src.pixfmt) {
             else => {
                 log.err(
                     "missing support for V4L2 pixel format '{s}'",
@@ -503,133 +459,43 @@ fn captureThreadFallible(
                 );
                 return error.Failed;
             },
-            c.V4L2_PIX_FMT_YUYV => .{
-                c.AV_PIX_FMT_YUYV422,
-                false,
-                .{ b.bytes.ptr, null, null, null, null, null, null, null },
-                .{ @intCast(src.stride), 0, 0, 0, 0, 0, 0, 0 },
-            },
-            c.V4L2_PIX_FMT_MJPEG => blk: {
-                decoder_packet.data = b.bytes.ptr;
-                decoder_packet.size = @intCast(buffer_info.length);
-                {
-                    const ret = c.avcodec_send_packet(decoder, decoder_packet);
-                    if (ret < 0) {
-                        log.err("avcodec_send_packet failed", .{});
-                        continue;
-                    }
-                }
-
-                {
-                    const ret = c.avcodec_receive_frame(decoder, decoder_frame);
-                    if (ret < 0) {
-                        log.err("avcodec_receive_frame failed", .{});
-                        continue;
-                    }
-                }
-
-                break :blk .{
-                    // These formats are deprecated ways to communicate the color range which we
-                    // will instead get from `decoder_frame.color_range`. Unfortunately, libavcodec
-                    // gives us the deprecated formats anyway, so it's our job to convert to the
-                    // correct ones so that libswscale doesn't scream at us.
-                    switch (decoder_frame.format) {
-                        c.AV_PIX_FMT_YUVJ420P => c.AV_PIX_FMT_YUV420P,
-                        c.AV_PIX_FMT_YUVJ422P => c.AV_PIX_FMT_YUV422P,
-                        c.AV_PIX_FMT_YUVJ444P => c.AV_PIX_FMT_YUV444P,
-                        c.AV_PIX_FMT_YUVJ440P => c.AV_PIX_FMT_YUV440P,
-                        c.AV_PIX_FMT_YUVJ411P => c.AV_PIX_FMT_YUV411P,
-                        else => |format| format,
-                    },
-                    decoder_frame.color_range == c.AVCOL_RANGE_JPEG,
-                    decoder_frame.data,
-                    decoder_frame.linesize,
+            c.V4L2_PIX_FMT_YUYV => .{ .in_memory = .{ .yuv_packed = .{
+                .layout = .yuyv422,
+                .data = b.bytes.ptr,
+                .stride = src.stride,
+                .color = color: {
+                    const full: bool = switch (src.quantization) {
+                        c.V4L2_QUANTIZATION_DEFAULT => false,
+                        c.V4L2_QUANTIZATION_LIM_RANGE => false,
+                        c.V4L2_QUANTIZATION_FULL_RANGE => true,
+                        else => |quantization| std.debug.panic(
+                            "unsupported V4L2 YCbCr quantization '{d}'",
+                            .{quantization},
+                        ),
+                    };
+                    break :color switch (src.ycbcr_encoding) {
+                        c.V4L2_YCBCR_ENC_601 => if (full) .bt601f else .bt601v,
+                        c.V4L2_YCBCR_ENC_709 => if (full) .bt709f else .bt709v,
+                        c.V4L2_YCBCR_ENC_BT2020 => if (full) .bt2020f else .bt2020v,
+                        else => |encoding| std.debug.panic(
+                            "unsupported V4L2 YCbCr encoding '{d}'",
+                            .{encoding},
+                        ),
+                    };
+                },
+            } } },
+            c.V4L2_PIX_FMT_MJPEG => image: {
+                const data = b.bytes.ptr[0..buffer_info.length];
+                decoder.decodeFrame(&decoder_frame, data, &.{}) catch |err| {
+                    log.err("failed to decode frame: {t}", .{err});
+                    continue;
                 };
+                break :image decoder_frame.image();
             },
         };
-
-        const sws_context = c.sws_getCachedContext(
-            maybe_sws_context,
-
-            @intCast(src.width),
-            @intCast(src.height),
-            src_format,
-
-            @intCast(width),
-            @intCast(height),
-            c.AV_PIX_FMT_NV12,
-
-            c.SWS_FAST_BILINEAR,
-
-            // filters
-            null,
-            null,
-
-            null,
-        ) orelse {
-            @panic("ffmpeg sws context creation failed");
-        };
-        maybe_sws_context = sws_context;
-
-        // Annoyingly, `sws_getCachedContext` doesn't allow setting the color range, so we need to
-        // do that ourself. Even more annoyingly, the only way to do that is with a setter for like
-        // a million attributes we do not give a fuck about.
-        {
-            var inv_table: ?[*]c_int = undefined;
-            var table: ?[*]c_int = undefined;
-            var src_range: c_int = undefined;
-            var dst_range: c_int = undefined;
-            var brightness: c_int = undefined;
-            var contrast: c_int = undefined;
-            var saturation: c_int = undefined;
-            if (c.sws_getColorspaceDetails(
-                sws_context,
-                &inv_table,
-                &src_range,
-                &table,
-                &dst_range,
-                &brightness,
-                &contrast,
-                &saturation,
-            ) < 0) {
-                @panic("ffmpeg sws_getColorspaceDetails failed");
-            }
-            if (src_range != @intFromBool(src_color_is_full_range)) {
-                // This sometimes fails, but libswscale's own calls to this damn function ignore the
-                // errors, so I'm going to do that too! :)
-                _ = c.sws_setColorspaceDetails(
-                    sws_context,
-                    inv_table,
-                    @intFromBool(src_color_is_full_range),
-                    table,
-                    dst_range,
-                    brightness,
-                    contrast,
-                    saturation,
-                );
-            }
-        }
 
         const frame_index = vc.writableFrame();
-
-        const nv12_planes: [4:null]?[*]u8 = .{
-            frame_slices[@backingInt(frame_index)].ptr,
-            frame_slices[@backingInt(frame_index)][height * width ..].ptr,
-            null,
-            null,
-        };
-
-        const nv12_strides: [4]c_int = .{ @intCast(width), @intCast(width), 0, 0 };
-
-        assert(c.sws_scale(
-            sws_context,
-            &src_planes,
-            &src_strides,
-            0,
-            @intCast(src.height),
-            &nv12_planes,
-            &nv12_strides,
-        ) == height);
+        const dst_image = try scaler.frame(src_image, nv12_slices[@backingInt(frame_index)]);
 
         // Release v4l2 frame
         {
@@ -653,6 +519,7 @@ fn captureThreadFallible(
             }
         }
 
+        vc.frames[@backingInt(frame_index)] = dst_image;
         vc.newFrame(frame_index);
         vc.encodeFrame(@intCast(start.durationTo(now).toMilliseconds()));
     }
@@ -668,6 +535,8 @@ const SrcFormat = struct {
     height: u32,
     width: u32,
     pixfmt: u32,
+    ycbcr_encoding: u32,
+    quantization: u32,
     stride: u32,
     fps: u32,
 };
@@ -833,6 +702,8 @@ fn negotiateFormat(io: Io, device_file: Io.File) !SrcFormat {
         .width = active.fmt.pix.width,
         .height = active.fmt.pix.height,
         .pixfmt = active.fmt.pix.pixelformat,
+        .ycbcr_encoding = active.fmt.pix.unnamed_0.ycbcr_enc,
+        .quantization = active.fmt.pix.quantization,
         .stride = active.fmt.pix.bytesperline,
         .fps = 30,
     };

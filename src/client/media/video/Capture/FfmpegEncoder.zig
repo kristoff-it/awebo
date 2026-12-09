@@ -1,6 +1,5 @@
 const Encoder = @This();
 
-codec: ffmpeg.Codec,
 ctx: *c.AVCodecContext,
 frame: *c.AVFrame,
 packet: *c.AVPacket,
@@ -9,6 +8,7 @@ pub fn init(
     encoder: *Encoder,
     vc: *video.Capture,
     config: awebo.protocol.media.Config,
+    color_repr: video.ColorRepr,
 ) error{
     OutOfMemory,
     NoSuitableCodec,
@@ -76,6 +76,13 @@ pub fn init(
         ctx.gop_size = config.fps * 2;
         ctx.max_b_frames = 0;
 
+        ffmpeg.populateColorInfo(color_repr, .{
+            .range = &ctx.color_range,
+            .space = &ctx.colorspace,
+            .primaries = &ctx.color_primaries,
+            .trc = &ctx.color_trc,
+        });
+
         ctx.bit_rate = switch (vc.kind) {
             .camera => 1_500_000,
             .screen => 2_000_000,
@@ -94,7 +101,7 @@ pub fn init(
             continue;
         }
 
-        log.debug("initialized encoder '{s}' ({t}, {d})", .{ candidate.name, candidate.kind, candidate.pix_fmt });
+        log.debug("initialized encoder '{s}' ({t}, {d})", .{ candidate.name, candidate.format, candidate.pix_fmt });
 
         var frame = c.av_frame_alloc() orelse return error.OutOfMemory;
         errdefer c.av_frame_free(@ptrCast(&frame));
@@ -102,8 +109,8 @@ pub fn init(
         var packet = c.av_packet_alloc() orelse return error.OutOfMemory;
         errdefer c.av_packet_free(@ptrCast(&packet));
 
-        encoder.* = .{ .codec = candidate, .ctx = ctx, .frame = frame, .packet = packet };
-        return candidate.kind;
+        encoder.* = .{ .ctx = ctx, .frame = frame, .packet = packet };
+        return candidate.format;
     }
 
     return error.NoSuitableCodec;
@@ -124,44 +131,18 @@ pub fn encode(
     e.frame.pts = @intCast(pts_ms);
     e.frame.width = vc.active.?.config.width;
     e.frame.height = vc.active.?.config.height;
-    switch (image) {
-        .videotoolbox => comptime unreachable,
-        .vaapi => |vaapi| {
-            e.frame.format = c.AV_PIX_FMT_VAAPI;
-            e.frame.data[3] = @ptrCast(vaapi);
-            e.frame.buf[0] = c.av_buffer_create(@ptrCast(vaapi), 0, &struct {
-                fn noop(_: ?*anyopaque, _: ?[*]u8) callconv(.c) void {}
-            }.noop, @ptrCast(vaapi), c.AV_BUFFER_FLAG_READONLY);
-            e.frame.hw_frames_ctx = c.av_buffer_ref(e.ctx.hw_frames_ctx);
-        },
-        .in_memory => |in_memory| switch (in_memory) {
-            .yuv => |yuv| {
-                e.frame.format = switch (yuv.color) {
-                    .bt709v => c.AV_PIX_FMT_YUV420P,
-                    .bt709f => c.AV_PIX_FMT_YUVJ420P,
-                    else => unreachable,
-                };
-                e.frame.data[0] = yuv.y;
-                e.frame.data[1] = yuv.cb;
-                e.frame.data[2] = yuv.cr;
-                e.frame.linesize[0] = @intCast(yuv.y_stride);
-                e.frame.linesize[1] = @intCast(yuv.cb_stride);
-                e.frame.linesize[2] = @intCast(yuv.cr_stride);
-            },
-            .nv12 => |nv12| {
-                e.frame.format = c.AV_PIX_FMT_NV12;
-                e.frame.data[0] = nv12.y;
-                e.frame.data[1] = nv12.cbcr;
-                e.frame.linesize[0] = @intCast(nv12.y_stride);
-                e.frame.linesize[1] = @intCast(nv12.cbcr_stride);
-            },
-            .bgra => |bgra| {
-                e.frame.format = c.AV_PIX_FMT_BGRA;
-                e.frame.data[0] = bgra.pixels;
-                e.frame.linesize[0] = @intCast(bgra.stride);
-            },
-        },
-    }
+    ffmpeg.imageToAvFrame(image, e.frame, e.ctx.hw_frames_ctx);
+
+    // If any of the following assertions trigger, an input image had a different color
+    // representation than was specified in the parameters to `init`.
+    assert(e.frame.color_range == e.ctx.color_range);
+    assert(e.frame.colorspace == e.ctx.colorspace);
+    assert(e.frame.color_primaries == e.ctx.color_primaries);
+    assert(e.frame.color_trc == e.ctx.color_trc);
+
+    e.ctx.color_trc = e.frame.color_trc;
+    e.ctx.colorspace = e.frame.colorspace;
+    e.ctx.color_range = e.frame.color_range;
     {
         // @breakpoint();
         const res = c.avcodec_send_frame(e.ctx, e.frame);
@@ -185,39 +166,44 @@ pub fn encode(
     const keyframe = e.packet.flags & c.AV_PKT_FLAG_KEY != 0;
     const extradata = if (keyframe) e.ctx.extradata[0..@intCast(e.ctx.extradata_size)] else &.{};
     const data = e.packet.data[0..@intCast(e.packet.size)];
-    vc.processEncodedFrame(.{ .data = data, .extradata = extradata }, pts_ms);
+    vc.processEncodedFrame(data, extradata, pts_ms);
 }
 
-const candidates: []const ffmpeg.Codec = switch (builtin.os.tag) {
+const candidates: []const struct {
+    name: [:0]const u8,
+    format: awebo.protocol.media.Format.Codec,
+    pix_fmt: c.AVPixelFormat,
+} = switch (builtin.os.tag) {
     else => @compileError("TODO: define codec candidates for OS"),
     .linux, .windows => &.{
         //av1
-        // .{ .name = "av1_nvenc", .kind = .av1, .pix_fmt = c.AV_PIX_FMT_NV12 },
-        // .{ .name = "av1_amf", .kind = .av1, .pix_fmt = c.AV_PIX_FMT_NV12 },
-        // .{ .name = "av1_qsv", .kind = .av1, .pix_fmt = c.AV_PIX_FMT_NV12 },
-        // .{ .name = "av1_vaapi", .kind = .av1, .pix_fmt = c.AV_PIX_FMT_VAAPI },
+        // .{ .name = "av1_nvenc", .format = .av1, .pix_fmt = c.AV_PIX_FMT_NV12 },
+        // .{ .name = "av1_amf", .format = .av1, .pix_fmt = c.AV_PIX_FMT_NV12 },
+        // .{ .name = "av1_qsv", .format = .av1, .pix_fmt = c.AV_PIX_FMT_NV12 },
+        // .{ .name = "av1_vaapi", .format = .av1, .pix_fmt = c.AV_PIX_FMT_VAAPI },
         //hevc
-        // .{ .name = "hevc_nvenc", .kind = .hevc, .pix_fmt = c.AV_PIX_FMT_NV12 },
-        // .{ .name = "hevc_amf", .kind = .hevc, .pix_fmt = c.AV_PIX_FMT_NV12 },
-        // .{ .name = "hevc_qsv", .kind = .hevc, .pix_fmt = c.AV_PIX_FMT_NV12 },
-        // .{ .name = "hevc_vaapi", .kind = .hevc, .pix_fmt = c.AV_PIX_FMT_VAAPI },
+        // .{ .name = "hevc_nvenc", .format = .hevc, .pix_fmt = c.AV_PIX_FMT_NV12 },
+        // .{ .name = "hevc_amf", .format = .hevc, .pix_fmt = c.AV_PIX_FMT_NV12 },
+        // .{ .name = "hevc_qsv", .format = .hevc, .pix_fmt = c.AV_PIX_FMT_NV12 },
+        // .{ .name = "hevc_vaapi", .format = .hevc, .pix_fmt = c.AV_PIX_FMT_VAAPI },
         //h264
-        // .{ .name = "h264_nvenc", .kind = .h264, .pix_fmt = c.AV_PIX_FMT_NV12 },
-        // .{ .name = "h264_amf", .kind = .h264, .pix_fmt = c.AV_PIX_FMT_NV12 },
-        // .{ .name = "h264_qsv", .kind = .h264, .pix_fmt = c.AV_PIX_FMT_NV12 },
-        // .{ .name = "h264_vaapi", .kind = .h264, .pix_fmt = c.AV_PIX_FMT_VAAPI },
-        .{ .name = "libx264", .kind = .h264, .pix_fmt = c.AV_PIX_FMT_NV12 },
+        // .{ .name = "h264_nvenc", .format = .h264, .pix_fmt = c.AV_PIX_FMT_NV12 },
+        // .{ .name = "h264_amf", .format = .h264, .pix_fmt = c.AV_PIX_FMT_NV12 },
+        // .{ .name = "h264_qsv", .format = .h264, .pix_fmt = c.AV_PIX_FMT_NV12 },
+        // .{ .name = "h264_vaapi", .format = .h264, .pix_fmt = c.AV_PIX_FMT_VAAPI },
+        .{ .name = "libx264", .format = .h264, .pix_fmt = c.AV_PIX_FMT_NV12 },
     },
 };
 
 const Core = @import("../../../Core.zig");
-const ffmpeg = @import("../../ffmpeg.zig");
 const video = @import("../../video.zig");
 const awebo = @import("../../../../awebo.zig");
+const ffmpeg = @import("../ffmpeg.zig");
 
 const c = @import("c");
 
 const std = @import("std");
+const assert = std.debug.assert;
 const log = std.log.scoped(.@"ffmpeg-encoder");
 
 const builtin = @import("builtin");

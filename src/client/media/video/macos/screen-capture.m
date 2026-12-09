@@ -53,7 +53,8 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height, 
   self.width = width;
   self.height = height;
   self.fps = fps;
-  self.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+  // TODO: currently this is hardcoded to match a hardcoded `.{ .yuv = .bt601v }` in Awebo
+  self.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
   [self showPicker];
 }
 

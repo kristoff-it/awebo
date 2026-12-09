@@ -1,5 +1,3 @@
-const VideoStream = @This();
-
 const builtin = @import("builtin");
 const options = @import("options");
 const std = @import("std");
@@ -10,7 +8,6 @@ const awebo = @import("../../../awebo.zig");
 const media = awebo.protocol.media;
 const Core = @import("../../Core.zig");
 const log = std.log.scoped(.@"video-stream");
-const ffmpeg = @import("../ffmpeg.zig");
 const PacketBuffer = @import("../PacketBuffer.zig");
 const video = @import("../video.zig");
 
@@ -36,10 +33,29 @@ video_thread: Io.Future(void),
 /// texture used to render the current frame.
 ui_data: ?UiData,
 
-decoder: ffmpeg.Decoder,
+decoder: video.Decoder,
 
-pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.protocol.media.Format) !*VideoStream {
-    const vs = try core.gpa.create(VideoStream);
+/// Triple buffering: with 3 frames, the frontend can use a frame while the decoder is decoding
+/// into one, while the frontend can still get a new front frame at any time (without tearing).
+frames: [3]video.Decoder.Frame,
+frame_indices: std.atomic.Value(packed struct(u8) {
+    /// Index into `frames` of the frame which is currently being drawn to the screen and which
+    /// therefore must not be clobbered by the decoder.
+    ///
+    /// `.none` means there is no decoded frame available yet.
+    front: FrameIndex,
+    /// Index into `frames` of the frame which was most recently decoded. This frame is not
+    /// being written to by the decoder so is able to become the `front_frame`.
+    ///
+    /// `.none` means there is no decoded frame available yet.
+    latest: FrameIndex,
+    _: u4 = 0,
+}),
+
+const FrameIndex = enum(u2) { none = 3, _ };
+
+pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.protocol.media.Format) !*video.Stream {
+    const vs = try core.gpa.create(video.Stream);
     errdefer core.gpa.destroy(vs);
 
     vs.* = .{
@@ -49,6 +65,8 @@ pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.proto
         .video_thread = undefined,
         .ui_data = null,
         .decoder = undefined,
+        .frames = undefined,
+        .frame_indices = .init(.{ .front = .none, .latest = .none }),
     };
 
     vs.packet_buffer = .init(awebo.protocol.media.Video.data_per_chunk, switch (profile) {
@@ -57,8 +75,16 @@ pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.proto
     });
     errdefer vs.packet_buffer.deinit(core.gpa);
 
-    vs.decoder = try .init(vs);
+    vs.decoder = try .init(vs.format.config, .fromProtoCodec(vs.format.codec));
     errdefer vs.decoder.deinit();
+
+    var frame0: video.Decoder.Frame = try .create();
+    errdefer frame0.destroy();
+    var frame1: video.Decoder.Frame = try .create();
+    errdefer frame1.destroy();
+    var frame2: video.Decoder.Frame = try .create();
+    errdefer frame2.destroy();
+    vs.frames = .{ frame0, frame1, frame2 };
 
     vs.video_thread = try core.io.concurrent(videoThread, .{vs});
     errdefer vs.video_thread.cancel(core.io);
@@ -66,9 +92,10 @@ pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.proto
     return vs;
 }
 
-pub fn destroy(vs: *VideoStream, gpa: Allocator) void {
+pub fn destroy(vs: *video.Stream, gpa: Allocator) void {
     // The video thread must exit before we can deinit decoder or packets.
     vs.video_thread.cancel(vs.core.io);
+    for (&vs.frames) |*f| f.destroy();
     vs.decoder.deinit();
     vs.packet_buffer.deinit(gpa);
     if (vs.ui_data) |ui| ui.deinit(gpa, ui.context, ui.data);
@@ -76,7 +103,7 @@ pub fn destroy(vs: *VideoStream, gpa: Allocator) void {
     log.debug("video stream destroyed", .{});
 }
 
-pub fn pushChunk(vs: *VideoStream, seq: u32, body: []u8) void {
+pub fn pushChunk(vs: *video.Stream, seq: u32, body: []u8) void {
     // const video_header: *align(1) awebo.protocol.media.Video = @ptrCast(body.ptr);
     const video_header, const video_data = media.Video.parse(body) orelse {
         log.debug("discarding malformed packet", .{});
@@ -96,14 +123,33 @@ pub fn pushChunk(vs: *VideoStream, seq: u32, body: []u8) void {
 }
 
 /// Called by the UI thread to update a texture with this frame.
-pub fn getFrontFrame(vs: *VideoStream) ?Frame {
-    return vs.decoder.getFrontFrame();
+pub fn getFrontFrame(vs: *video.Stream) ?Frame {
+    // Set `front` to the most recently rendered frame.
+    var prev = vs.frame_indices.load(.monotonic);
+    while (prev.front != prev.latest) {
+        prev = vs.frame_indices.cmpxchgWeak(prev, .{
+            .front = prev.latest,
+            .latest = prev.latest,
+        }, .acq_rel, .monotonic) orelse .{
+            .front = prev.latest,
+            .latest = prev.latest,
+        };
+    }
+    const frame: *video.Decoder.Frame = switch (prev.front) {
+        .none => return null,
+        _ => |i| &vs.frames[@backingInt(i)],
+    };
+    return .{
+        .width = frame.width(),
+        .height = frame.height(),
+        .image = frame.image(),
+    };
 }
 
 /// Runs as a high priority thread, pulls at regular intervals
 /// from the packet buffer, decodes and schedules decoded frames
 /// to the UI.
-fn videoThread(vs: *VideoStream) void {
+fn videoThread(vs: *video.Stream) void {
     log.debug("video thread started", .{});
     videoThreadFallible(vs) catch |err| switch (err) {
         error.Canceled => {
@@ -116,7 +162,7 @@ fn videoThread(vs: *VideoStream) void {
         },
     };
 }
-fn videoThreadFallible(vs: *VideoStream) !void {
+fn videoThreadFallible(vs: *video.Stream) !void {
     awebo.network_utils.setCurrentThreadRealtime(33);
 
     const io = vs.core.io;
@@ -156,7 +202,7 @@ fn videoThreadFallible(vs: *VideoStream) !void {
             log.warn("decoding partial packet with seq {d}", .{packet.seq});
         }
 
-        _ = vs.decoder.decodeFrame(packet.payload, packet.keyframe) catch |err| switch (err) {
+        const delta_ms: u32 = vs.decodeFrame(packet.payload, packet.keyframe) catch |err| switch (err) {
             error.OutOfMemory,
             error.NoSuitableCodec,
             => |e| return e,
@@ -188,8 +234,7 @@ fn videoThreadFallible(vs: *VideoStream) !void {
             continue;
         };
 
-        const delta: u32 = media.read.int(u32, packet.payload[0..@sizeOf(u32)]);
-        const frame_pts = keyframe_pts.addDuration(.fromMilliseconds(delta));
+        const frame_pts = keyframe_pts.addDuration(.fromMilliseconds(delta_ms));
 
         if (packet.keyframe) {
             maybe_keyframe_pts = frame_pts;
@@ -203,4 +248,45 @@ fn videoThreadFallible(vs: *VideoStream) !void {
 
         try Io.Timeout.sleep(.{ .deadline = frame_pts.withClock(.awake) }, io);
     }
+}
+fn decodeFrame(vs: *video.Stream, framed_data: []const u8, keyframe: bool) !u32 {
+    const delta: u32 = media.read.int(u32, framed_data[0..@sizeOf(u32)]);
+    const extradata_size = media.read.int(u16, framed_data[@sizeOf(u32)..][0..@sizeOf(u16)]);
+    const extradata = framed_data[@sizeOf(u32) + @sizeOf(u16) ..][0..extradata_size];
+    const data = framed_data[@sizeOf(u32) + @sizeOf(u16) + extradata_size ..];
+
+    if (keyframe) {
+        assert(extradata.len > 0);
+    } else {
+        assert(extradata.len == 0);
+    }
+
+    // std.log.debug("keyframe: {} extradata_size: {}", .{ keyframe, extradata_size });
+    // if (extradata_size > 0) std.log.debug("decoding frame - extradata: [{x}]", .{
+    //     framed_data[@sizeOf(u32) + @sizeOf(u16) ..][0..extradata_size],
+    // });
+
+    var prev_frame_indices = vs.frame_indices.load(.acquire);
+    const frame_index: FrameIndex = frame: {
+        const front = @backingInt(prev_frame_indices.front);
+        const latest = @backingInt(prev_frame_indices.latest);
+        if (front != 0 and latest != 0) break :frame @fromBackingInt(0);
+        if (front != 1 and latest != 1) break :frame @fromBackingInt(1);
+        if (front != 2 and latest != 2) break :frame @fromBackingInt(2);
+        unreachable; // i'm no mathematician but i don't think `{front,latest}` can be a superset of `{0,1,2}`
+    };
+
+    try vs.decoder.decodeFrame(&vs.frames[@backingInt(frame_index)], data, extradata);
+
+    // Make the frame available by updating `frame_indices.latest`
+    while (vs.frame_indices.cmpxchgWeak(prev_frame_indices, .{
+        .front = prev_frame_indices.front,
+        .latest = frame_index,
+    }, .release, .monotonic)) |new_frame_indices| {
+        assert(new_frame_indices.latest == prev_frame_indices.latest);
+        assert(new_frame_indices.front != frame_index);
+        prev_frame_indices = new_frame_indices;
+    }
+
+    return delta;
 }
