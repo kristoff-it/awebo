@@ -94,25 +94,19 @@ pub fn frame(scaler: *FfmpegScaler, src_image: video.Image, dst_buf: []u8) error
     // formats. The ability for libswscale to convert between different color primaries & tranfer
     // functions is relatively new. When you don't specify a transfer function for a frame, it will
     // usually infer the BT.709 transfer function, even for RGB formats where that is almost always
-    // incorrect. But libswscale seems to be designed such that with the default settings, RGB<->YUV
-    // transfers "just work" provided the frames are using the common color formats (sRGB and BT.601
-    // respectively). In order to get the correct behavior with an incorrect default, libswscale's
-    // RGB<->YUV conversions are incorrectly biased, such that if we *correctly* specify the sRGB
-    // transfer function, the gamma gets shifted way off (we essentially end up applying the color
-    // transfer conversion twice). Unfortunately, I'm not sure how much interest there will be in
-    // fixing this upstream, since libswscale's ability to convert between transfer functions seems
-    // to kind of be a "best-effort" thing. To work around this bug for now, if we are converting
-    // between sRGB and YUV, use the default behavior.
-    //
-    // Also, it seems like we go through a very slow path in libswscale if the color primaries or
-    // transfer characteristics are at all different between the src and dst frames, so we'll just
-    // set them all to unspecified in the case where they match the defaults.
+    // incorrect. But libswscale seems to be designed such that it uses the `colorspace` field to
+    // infer all information about the RGB<->YUV color conversion, and makes sure that things will
+    // generally "just work" if you specify the color spaces correctly. This means that if we
+    // *correctly* specify the sRGB transfer function, the gamma gets shifted way off, because we
+    // basically end up applying the color transfer conversion twice---once due to the `colorspace`
+    // field, and once due to the `color_trc` field). Unfortunately, I'm not sure how much interest
+    // there will be in fixing this upstream, since libswscale's ability to convert between transfer
+    // functions seems to kind of be a "best-effort" thing. To work around this bug, if we are
+    // converting between sRGB and a YUV color space, only specify the color spaces and ranges.
     if (scaler.src_frame.colorspace == c.AVCOL_SPC_RGB and
         scaler.src_frame.color_primaries == c.AVCOL_PRI_BT709 and
         scaler.src_frame.color_trc == c.AVCOL_TRC_IEC61966_2_1 and
-        scaler.dst_frame.colorspace != c.AVCOL_SPC_RGB and
-        scaler.dst_frame.color_primaries == c.AVCOL_PRI_SMPTE170M and
-        scaler.dst_frame.color_trc == c.AVCOL_TRC_SMPTE170M)
+        scaler.dst_frame.colorspace != c.AVCOL_SPC_RGB)
     {
         scaler.src_frame.color_primaries = c.AVCOL_PRI_UNSPECIFIED;
         scaler.dst_frame.color_primaries = c.AVCOL_PRI_UNSPECIFIED;
@@ -121,9 +115,14 @@ pub fn frame(scaler: *FfmpegScaler, src_image: video.Image, dst_buf: []u8) error
     } else if (scaler.dst_frame.colorspace == c.AVCOL_SPC_RGB and
         scaler.dst_frame.color_primaries == c.AVCOL_PRI_BT709 and
         scaler.dst_frame.color_trc == c.AVCOL_TRC_IEC61966_2_1 and
-        scaler.src_frame.colorspace != c.AVCOL_SPC_RGB and
-        scaler.src_frame.color_primaries == c.AVCOL_PRI_SMPTE170M and
-        scaler.src_frame.color_trc == c.AVCOL_TRC_SMPTE170M)
+        scaler.src_frame.colorspace != c.AVCOL_SPC_RGB)
+    {
+        scaler.src_frame.color_primaries = c.AVCOL_PRI_UNSPECIFIED;
+        scaler.dst_frame.color_primaries = c.AVCOL_PRI_UNSPECIFIED;
+        scaler.src_frame.color_trc = c.AVCOL_TRC_UNSPECIFIED;
+        scaler.dst_frame.color_trc = c.AVCOL_TRC_UNSPECIFIED;
+    } else if (scaler.src_frame.colorspace != c.AVCOL_SPC_RGB and
+        scaler.dst_frame.colorspace != c.AVCOL_SPC_RGB)
     {
         scaler.src_frame.color_primaries = c.AVCOL_PRI_UNSPECIFIED;
         scaler.dst_frame.color_primaries = c.AVCOL_PRI_UNSPECIFIED;
@@ -132,7 +131,7 @@ pub fn frame(scaler: *FfmpegScaler, src_image: video.Image, dst_buf: []u8) error
     } else if (scaler.src_frame.color_primaries != scaler.dst_frame.color_primaries or
         scaler.src_frame.color_trc != scaler.dst_frame.color_trc)
     {
-        // Since these paths are slow, let's try to avoid using them.
+        // These paths seem to be very slow, let's try to avoid using them.
         @panic("attempted to use slow libswscale path; check performance before bypassing this panic");
     }
 
