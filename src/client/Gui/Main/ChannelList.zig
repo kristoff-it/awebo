@@ -584,10 +584,6 @@ fn renderAVDebugWindow(cl: *ChannelList, core: *Core) void {
         @import("../../Core/network.zig").debug.drop_next_media_packets.store(3, .release);
     }
 
-    if (dvui.button(@src(), "Send bad capture packet", .{}, .{})) {
-        @import("../../Core/network.zig").debug.send_bad_capture_packet.store(true, .release);
-    }
-
     if (cl.debug.webcam) cl.debug.webcam_box.draw(core, .camera) catch unreachable;
 }
 

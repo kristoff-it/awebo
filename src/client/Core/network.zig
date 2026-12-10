@@ -15,7 +15,6 @@ const HostId = awebo.Host.ClientOnly.Id;
 const log = std.log.scoped(.net);
 
 pub const debug = if (builtin.mode != .debug) void else struct {
-    pub var send_bad_capture_packet: std.atomic.Value(bool) = .init(false);
     pub var drop_next_media_packets: std.atomic.Value(usize) = .init(0);
     var remaining_packets_to_drop: usize = 0;
     // var dred_decoder: *opus.DredDecoder = undefined;
