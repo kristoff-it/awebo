@@ -148,7 +148,7 @@ fn initialLoadingFrame() !dvui.App.Result {
     // Synchronization for the initial load happens via an atomic enum
     // because locking the entire state right now would either hang or
     // slow down the initial setup process.
-    dvui.spinner(@src(), .{
+    dvui.spinner(@src(), .{}, .{
         .gravity_x = 0.5,
         .gravity_y = 0.5,
         .expand = .both,

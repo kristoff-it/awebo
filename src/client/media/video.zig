@@ -88,6 +88,15 @@ pub const Image = union(enum) {
             cbcr_stride: u32,
             color: ColorRepr.Yuv,
         };
+
+        pub fn color(image: InMemory) ColorRepr {
+            return switch (image) {
+                .yuv_planar => |yuv| .{ .yuv = yuv.color },
+                .yuv_packed => |yuv| .{ .yuv = yuv.color },
+                .nv12 => |nv12| .{ .yuv = nv12.color },
+                .rgb => |rgb| .{ .rgb = rgb.color },
+            };
+        }
     };
 };
 

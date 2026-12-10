@@ -35,7 +35,9 @@ pub fn draw(main: *Main, core: *Core, active_scene: *Gui.ActiveScene) !void {
         });
         defer fw.deinit();
 
-        fw.dragAreaSet(dvui.windowHeader("Error Message(s)", "", null));
+        fw.dragAreaSet(dvui.windowHeader(.{
+            .title = "Error Message(s)",
+        }));
 
         const vbox = dvui.box(@src(), .{ .dir = .vertical }, .{});
         defer vbox.deinit();

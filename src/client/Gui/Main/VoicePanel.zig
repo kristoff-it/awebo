@@ -154,82 +154,77 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
             any_stream = true;
 
             if (stream.getFrontFrame()) |frame| {
-                const backend = dvui.currentWindow().backend;
-
-                const pixels: [*]const u8, const format: dvui.enums.TexturePixelFormat = switch (frame.image.toMemory()) {
-                    .yuv_planar => |yuv| switch (yuv.subsampling) {
-                        .@"420" => tex: {
-                            if (yuv.color != .bt601v) @panic("missing support for non-bt601v yuv420p dvui textures");
-                            if (yuv.y_stride != frame.width) @panic("missing support for weird yuv420p strides");
-                            if (yuv.cb_stride != (frame.width + 1) / 2) @panic("missing support for weird yuv420p strides");
-                            if (yuv.cr_stride != (frame.width + 1) / 2) @panic("missing support for weird yuv420p strides");
-                            const ww: usize = frame.width;
-                            const hh: usize = frame.height;
-                            const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
-                            var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
-                            @memcpy(planes[0 .. ww * hh], yuv.y);
-                            @memcpy(planes[ww * hh ..][0..half], yuv.cr);
-                            @memcpy(planes[ww * hh + half ..][0..half], yuv.cb);
-                            break :tex .{
-                                @ptrCast(planes),
-                                .fourcc_yv12,
-                            };
-                        },
-                        .@"422" => @panic("missing support for yuv422p dvui textures"),
-                        .@"444" => @panic("missing support for yuv444p dvui textures"),
-                        .@"440" => @panic("missing support for yuv440p dvui textures"),
-                        .@"411" => @panic("missing support for yuv411p dvui textures"),
-                    },
-                    .yuv_packed => |yuv| switch (yuv.layout) {
-                        .yuyv422 => tex: {
-                            if (yuv.color != .bt601v) @panic("missing support for non-bt601v yuyv422 dvui textures");
-                            if (yuv.stride != frame.width * 2) @panic("missing support for weird yuyv422 strides");
-                            break :tex .{ yuv.data, .fourcc_yuy2 };
-                        },
-                    },
-                    .nv12 => |nv12| tex: {
-                        if (nv12.color != .bt601v) @panic("missing support for non-bt601v nv12 dvui textures");
-                        if (nv12.y_stride != frame.width) @panic("missing support for weird nv12 strides");
-                        if (nv12.cbcr_stride != frame.width) @panic("missing support for weird nv12 strides");
-                        const ww: usize = frame.width;
-                        const hh: usize = frame.height;
-                        const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
-                        var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
-                        @memcpy(planes[0 .. ww * hh], nv12.y);
-                        @memcpy(planes[ww * hh ..], nv12.cbcr);
-                        break :tex .{
-                            @ptrCast(planes),
-                            .fourcc_yv12,
-                        };
-                    },
-                    .rgb => |rgb| tex: {
-                        if (rgb.color != .srgb) @panic("missing support for non-srgb rgb dvui textures");
-                        if (rgb.stride != frame.width * 4) @panic("missing support for weird rgb strides");
-                        break :tex .{ rgb.pixels, switch (rgb.layout) {
-                            .bgra8888 => .bgra_32,
-                            .bgrx8888 => .bgrx_32,
-                            .rgbx8888 => .rgbx_32,
-                        } };
-                    },
-                };
-
-                if (stream.ui_data) |ui_data| {
-                    const tex: *dvui.Texture = @ptrCast(@alignCast(ui_data.data.?));
-                    try backend.textureUpdate(tex.*, pixels);
-                } else {
-                    const tex: *dvui.Texture = try core.gpa.create(dvui.Texture);
-                    errdefer core.gpa.destroy(tex);
-                    tex.* = try backend.textureCreate(pixels, .{
+                const mem_image = frame.image.toMemory();
+                if (stream.ui_data == null) {
+                    const texture: *dvui.Texture = try core.gpa.create(dvui.Texture);
+                    errdefer core.gpa.destroy(texture);
+                    texture.* = try .create(null, .{
                         .width = frame.width,
                         .height = frame.height,
                         .interpolation = .linear,
-                        .format = format,
+                        .format = switch (mem_image) {
+                            .yuv_planar => |yuv| switch (yuv.subsampling) {
+                                .@"420" => .yuv420p,
+                                .@"422" => .yuv422p,
+                                .@"444" => .yuv444p,
+                                .@"440" => @panic("missing support for yuv440p dvui textures"),
+                                .@"411" => @panic("missing support for yuv411p dvui textures"),
+                            },
+                            .yuv_packed => |yuv| switch (yuv.layout) {
+                                .yuyv422 => .yuyv422,
+                            },
+                            .nv12 => .nv12,
+                            .rgb => |rgb| switch (rgb.layout) {
+                                .bgra8888 => .bgra_32,
+                                .bgrx8888 => .bgrx_32,
+                                .rgbx8888 => .rgbx_32,
+                            },
+                        },
+                        .color_space = switch (mem_image.color()) {
+                            .yuv => |yuv_color| switch (yuv_color) {
+                                .bt601v => .bt601_limited,
+                                .bt601f => .bt601_full,
+                                .bt709v => .bt709_limited,
+                                .bt709f => .bt709_full,
+                                .bt2020v => @panic("missing support for BT.2020 dvui textures"),
+                                .bt2020f => @panic("missing support for BT.2020 dvui textures"),
+                            },
+                            .rgb => |rgb_color| switch (rgb_color) {
+                                .srgb => .srgb,
+                            },
+                        },
                     });
                     stream.ui_data = .{
                         .context = vp,
-                        .data = tex,
+                        .data = texture,
                         .deinit = deinitTexture,
                     };
+                }
+                const tex: *dvui.Texture = @ptrCast(@alignCast(stream.ui_data.?.data.?));
+                switch (mem_image) {
+                    .yuv_planar => |yuv| {
+                        try tex.updatePlanar(&.{
+                            .{ .pixels = yuv.y, .stride = yuv.y_stride },
+                            .{ .pixels = yuv.cb, .stride = yuv.cb_stride },
+                            .{ .pixels = yuv.cr, .stride = yuv.cr_stride },
+                        });
+                    },
+                    .yuv_packed => |yuv| {
+                        try tex.updatePlanar(&.{
+                            .{ .pixels = yuv.data, .stride = yuv.stride },
+                        });
+                    },
+                    .nv12 => |nv12| {
+                        try tex.updatePlanar(&.{
+                            .{ .pixels = nv12.y, .stride = nv12.y_stride },
+                            .{ .pixels = nv12.cbcr, .stride = nv12.cbcr_stride },
+                        });
+                    },
+                    .rgb => |rgb| {
+                        try tex.updatePlanar(&.{
+                            .{ .pixels = rgb.pixels, .stride = rgb.stride },
+                        });
+                    },
                 }
             }
         }
@@ -351,7 +346,10 @@ fn configureScreensharePopup(vp: *VoicePanel, ac: *Core.ActiveCall, core: *Core)
     var fw = dvui.floatingWindow(@src(), .{ .modal = true }, .{});
     defer fw.deinit();
 
-    fw.dragAreaSet(dvui.windowHeader("Screenshare", "", &vp.show_screenshare_window));
+    fw.dragAreaSet(dvui.windowHeader(.{
+        .title = "Screenshare",
+        .open_flag = &vp.show_screenshare_window,
+    }));
 
     var vbox = dvui.box(@src(), .{ .dir = .vertical }, .{});
     defer vbox.deinit();

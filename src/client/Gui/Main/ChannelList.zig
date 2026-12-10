@@ -563,7 +563,10 @@ fn renderAVDebugWindow(cl: *ChannelList, core: *Core) void {
     });
     defer fw.deinit();
 
-    fw.dragAreaSet(dvui.windowHeader("Awebo A/V Debug", "", &cl.debug.window));
+    fw.dragAreaSet(dvui.windowHeader(.{
+        .title = "Awebo A/V Debug",
+        .open_flag = &cl.debug.window,
+    }));
 
     const webcam_label = if (cl.debug.webcam) "Camera OFF" else "Camera ON";
     if (dvui.button(@src(), webcam_label, .{}, .{})) {
