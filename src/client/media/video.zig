@@ -139,14 +139,14 @@ pub const CoreVideoPixelBuffer = struct {
                 .cb_stride = raw.stride2,
                 .cr = @ptrCast(raw.ptr3),
                 .cr_stride = raw.stride3,
-                .color = if (img_fmt == .yuv420p_limited) .bt601v else .bt601f,
+                .color = if (img_fmt == .yuv420p_limited) .bt709v else .bt709f,
             } },
             .nv12_limited, .nv12_full => |img_fmt| .{ .nv12 = .{
                 .y = @ptrCast(raw.ptr1),
                 .y_stride = raw.stride1,
                 .cbcr = @ptrCast(raw.ptr2),
                 .cbcr_stride = raw.stride2,
-                .color = if (img_fmt == .nv12_limited) .bt601v else .bt601f,
+                .color = if (img_fmt == .nv12_limited) .bt709v else .bt709f,
             } },
             .bgra8888 => .{ .rgb = .{
                 .layout = .bgra8888,

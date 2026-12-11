@@ -30,7 +30,6 @@ void aweboScreenCaptureUpdate(void *);
 @property int32_t width;
 @property int32_t height;
 @property int32_t fps;
-@property OSType pixelFormat;
 @end
 
 @implementation ScreenCaptureManager
@@ -53,8 +52,6 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height, 
   self.width = width;
   self.height = height;
   self.fps = fps;
-  // TODO: currently this is hardcoded to match a hardcoded `.{ .yuv = .bt601v }` in Awebo
-  self.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
   [self showPicker];
 }
 
@@ -105,10 +102,16 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height, 
   config.width = self.width;
   config.height = self.height;
   config.minimumFrameInterval = CMTimeMake(1, self.fps);
-  config.pixelFormat = self.pixelFormat;
+
+  // TODO: currently these values are hardcoded to match a hardcoded `.{ .yuv = .bt709f }` in Awebo
+  config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+  config.colorSpaceName = kCGColorSpaceITUR_709;
+  config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+
   config.ignoreGlobalClipDisplay = true;
   config.ignoreGlobalClipSingleWindow = true;
   config.scalesToFit = true;
+  config.preservesAspectRatio = false;
   // config.showMouseClicks = false;
   // config.showsCursor = true;
 

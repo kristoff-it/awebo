@@ -17,7 +17,8 @@ pub fn init(
         .color_repr = switch (color_repr) {
             .rgb => @panic("requested unimplemented RGB color repr from VideoToolbox encoder"),
             .yuv => |yuv| switch (yuv) {
-                .bt601v => .bt601,
+                .bt601v, .bt601f => .bt601,
+                .bt709v, .bt709f => .bt709,
                 else => @panic("requested unimplemented non-BT.601 YUV color repr from VideoToolbox encoder"),
             },
         },
@@ -60,6 +61,7 @@ const Manager = opaque {
         fps: u32,
         color_repr: enum(u8) {
             bt601 = 0,
+            bt709 = 1,
         },
     };
 

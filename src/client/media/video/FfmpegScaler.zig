@@ -8,7 +8,7 @@ src_frame: *c.AVFrame,
 dst_frame: *c.AVFrame,
 dst_format: OutputFormat,
 
-pub const OutputFormat = enum { nv12_bt601v, bgra8888 };
+pub const OutputFormat = enum { nv12_bt709f, bgra8888 };
 
 pub fn init(opts: struct {
     src_width: u32,
@@ -60,7 +60,7 @@ pub fn destBufferSize(scaler: *const FfmpegScaler) u32 {
     const w: u32 = @intCast(scaler.dst_frame.width);
     const h: u32 = @intCast(scaler.dst_frame.height);
     return switch (scaler.dst_format) {
-        .nv12_bt601v => w * h + w * h / 2,
+        .nv12_bt709f => w * h + w * h / 2,
         .bgra8888 => w * h * 4,
     };
 }
@@ -72,12 +72,12 @@ pub fn frame(scaler: *FfmpegScaler, src_image: video.Image, dst_buf: []u8) error
     const dst_height: u32 = @intCast(scaler.dst_frame.height);
 
     const dst_image: video.Image = switch (scaler.dst_format) {
-        .nv12_bt601v => .{ .in_memory = .{ .nv12 = .{
+        .nv12_bt709f => .{ .in_memory = .{ .nv12 = .{
             .y = dst_buf[0 .. dst_width * dst_height].ptr,
             .cbcr = dst_buf[dst_width * dst_height ..].ptr,
             .y_stride = dst_width,
             .cbcr_stride = dst_width,
-            .color = .bt601v,
+            .color = .bt709f,
         } } },
         .bgra8888 => .{ .in_memory = .{ .rgb = .{
             .layout = .bgra8888,

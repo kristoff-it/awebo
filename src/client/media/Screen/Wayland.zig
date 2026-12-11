@@ -301,7 +301,7 @@ fn captureSessionLoop(
         .src_height = i.buf_height,
         .dst_width = config.width,
         .dst_height = config.height,
-        .dst_format = .nv12_bt601v,
+        .dst_format = .nv12_bt709f,
     });
     defer scaler.deinit();
 

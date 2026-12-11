@@ -101,6 +101,16 @@ void *encoderManagerInit(void *userdata, const Config *config, CMVideoCodecType 
     VTSessionSetProperty(session,
                          kVTCompressionPropertyKey_TransferFunction,
                          kCVImageBufferTransferFunction_ITU_R_709_2);
+  } else if (config->color_repr == 1) { // BT.709
+    VTSessionSetProperty(session,
+                         kVTCompressionPropertyKey_YCbCrMatrix,
+                         kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+    VTSessionSetProperty(session,
+                         kVTCompressionPropertyKey_ColorPrimaries,
+                         kCVImageBufferColorPrimaries_ITU_R_709_2);
+    VTSessionSetProperty(session,
+                         kVTCompressionPropertyKey_TransferFunction,
+                         kCVImageBufferTransferFunction_ITU_R_709_2);
   } else {
     NSLog(@"Zig requested unknown color_repr: %d", (int)config->color_repr);
     __builtin_unreachable();

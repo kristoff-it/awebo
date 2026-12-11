@@ -60,7 +60,7 @@ pub fn start(vc: *VideoCapture, config: awebo.protocol.media.Config) error{
     };
     errdefer vc.active = null;
 
-    return vc.active.?.encoder.init(vc, config, .{ .yuv = .bt601v });
+    return vc.active.?.encoder.init(vc, config, .{ .yuv = .bt709f });
 }
 pub fn stop(vc: *VideoCapture) void {
     defer vc.active = null;
