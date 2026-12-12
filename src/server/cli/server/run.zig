@@ -121,11 +121,52 @@ pub fn run(io: Io, gpa: Allocator, it: *std.process.Args.Iterator) void {
     awebo.network_utils.setUdpDscp(io, udp);
     awebo.network_utils.setUdpBufferSize(io, udp);
 
-    var udp_future = io.concurrent(runUdpSocket, .{ io, gpa, udp }) catch |err| fatalIo(err);
-    defer {
-        server_log.info("shutting down udp interface", .{});
-        udp_future.cancel(io) catch {};
-    }
+    // We will sometimes receive UDP datagrams faster than we can broadcast them back out (assuming
+    // we're doing appropriate flow control). To ensure we *process* incoming packets ASAP (which
+    // also helps to avoid cases where a burst of incoming packets fills up our kernel UDP buffer),
+    // we split UDP into two concurrent tasks: one receiving packets and one sending them. The first
+    // task receives a packet, validates it, and if it decides that the packet should be broadcast
+    // to a room, pushes it to a queue of "pending" packets. The second task pops a pending packet
+    // and forwards it to all recipients, with appropriate flow control to ensure that the server
+    // neither sends packets faster than *it* can handle nor sends packets to individual clients
+    // faster than *they* can handle.
+    const udp_buf_len = 64;
+
+    var udp_pending_packets_buf: [udp_buf_len]PendingUdpPacket = undefined;
+    var udp_pending_packets: Io.Queue(PendingUdpPacket) = .init(&udp_pending_packets_buf);
+
+    // To avoid complex memory management and a lot of gpa usage, we pre-allocate buffers for the
+    // packets, and pass them back from the UDP "send" thread to the UDP "receive" thread for reuse
+    // after a packet has been broadcast.
+    var udp_available_buffers_buf: [udp_buf_len]*[1280]u8 = undefined;
+    var udp_available_buffers: Io.Queue(*[1280]u8) = .init(&udp_available_buffers_buf);
+
+    const combined_udp_buffers = gpa.alloc([1280]u8, udp_buf_len) catch |err| switch (err) {
+        error.OutOfMemory => oom(),
+    };
+    defer gpa.free(combined_udp_buffers);
+    // No, this isn't just `putAll`: we're pushing a *pointer* to each element of the slice.
+    for (combined_udp_buffers) |*buf| udp_available_buffers.putOne(io, buf) catch |err| switch (err) {
+        error.Canceled => return, // TODO
+        error.Closed => unreachable,
+    };
+
+    var udp_receive_future = io.concurrent(runUdpReceive, .{
+        io,
+        gpa,
+        udp,
+        &udp_pending_packets,
+        &udp_available_buffers,
+    }) catch |err| fatalIo(err);
+    defer udp_receive_future.cancel(io) catch {};
+
+    var udp_send_future = io.concurrent(runUdpSend, .{
+        io,
+        udp,
+        &udp_pending_packets,
+        &udp_available_buffers,
+    }) catch |err| fatalIo(err);
+    defer udp_send_future.cancel(io) catch {};
 
     server_log.info("server started, send SIGINT (ctrl+c) to shutdown", .{});
     defer server_log.info("begin graceful shutdown", .{});
@@ -357,217 +398,350 @@ fn runClientTcpWrite(io: Io, gpa: Allocator, client: *Client) !void {
     }
 }
 
-fn runUdpSocket(io: Io, gpa: Allocator, udp: Io.net.Socket) !void {
+const PendingUdpPacket = struct {
+    buf: *[1280]u8,
+    len: usize,
+    dest: Destination,
+
+    const Destination = struct {
+        room: awebo.Channel.Id,
+        exclude: ?awebo.protocol.client.Id,
+        only_watching: ?awebo.protocol.media.StreamId,
+    };
+};
+
+fn runUdpReceive(
+    io: Io,
+    gpa: Allocator,
+    udp: Io.net.Socket,
+    pending_packets: *Io.Queue(PendingUdpPacket),
+    available_buffers: *Io.Queue(*[1280]u8),
+) !void {
     server_log.debug("{s} started", .{@src().fn_name});
     defer server_log.debug("{s} exiting", .{@src().fn_name});
 
     awebo.network_utils.setCurrentThreadRealtime(20);
-
-    var dbuf: [1280]u8 = undefined;
 
     while (true) {
         if (@hasDecl(Io.net.Socket, "receiveMany")) {
             @compileLog("please upgrade me");
         }
 
-        const packet = udp.receive(io, &dbuf) catch |err| {
-            switch (err) {
-                error.Canceled => {},
-                else => server_log.debug("udp socket error: '{t}'", .{err}),
-            }
-            return;
+        const buf = try available_buffers.getOne(io);
+
+        const packet = udp.receive(io, buf) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => {
+                server_log.debug("udp socket error: '{t}'", .{err});
+                return;
+            },
         };
 
-        if (packet.flags.trunc or packet.flags.errqueue) {
-            server_log.debug("dropping bad udp packet: {any}", .{packet.flags});
-            continue;
-        }
-
-        var header, const body = media.Header.parse(packet.data) orelse {
-            server_log.debug("not enough bytes to parse Header, ignoring", .{});
-            continue;
-        };
-
-        var locked = lockState(io);
-        defer locked.unlock(io);
-        const state = locked.state;
-
-        // OpenStream packet
-        if (header.sequence == 0) {
-            if (@backingInt(header.stream_id.kind) != 0) {
-                server_log.debug("dropping bad open stream packet", .{});
-                continue;
-            }
-
-            const os = media.OpenPath.parse(body) orelse {
-                server_log.debug("bad OpenStream packet, ignoring", .{});
-                continue;
-            };
-
-            server_log.debug("new udp client: {f} {any}", .{ packet.from, os });
-
-            const client = state.clients.tcp_index.get(header.stream_id.client_id) orelse {
-                server_log.debug("could not find matching TCP connection, ignoring", .{});
-                continue;
-            };
-
-            const v = client.voice orelse {
-                server_log.debug("TCP client did not request a UDP session, ignoring", .{});
-                continue;
-            };
-
-            if (v.nonce != os.nonce) {
-                server_log.debug("bad nonce, ignoring", .{});
-                continue;
-            }
-
-            if (client.udp != null) {
-                _ = state.removeUdp(io, gpa, client);
-            }
-
-            state.setUdp(gpa, client, packet.from);
-
-            {
-                server_log.debug("CU JOIN = {}", .{client.authenticated.?});
-                const cu: awebo.protocol.server.CallersUpdate = .{
-                    .id = client.authenticated.?,
-                    .action = .{
-                        .join = .{
-                            .voice = client.voice.?.id,
-                            .muted = false,
-                            .muted_server = false,
-                            .deafened = false,
-                        },
-                    },
-                };
-
-                const msg = cu.serializeAlloc(gpa) catch unreachable;
-                errdefer gpa.free(msg);
-
-                state.tcpBroadcast(io, gpa, msg);
-            }
-            continue;
-        }
-
-        // Media packet
-        const sender = state.clients.udp_index.get(packet.from) orelse {
-            server_log.debug("received media udp packet from unknown source: {f}", .{packet.from});
-
-            var it = state.clients.udp_index.iterator();
-            while (it.next()) |entry| {
-                server_log.debug("[{f}] = {f}", .{ entry.key_ptr.*, entry.value_ptr.*.authenticated.? });
-            }
-            continue;
-        };
-
-        // Make sure the client doesn't spoof the sender id
-        // sender.udp.?.last_msg_ms = state.id.new();
-        header.stream_id.client_id = sender.authenticated.?;
-        media.write.packedStruct(media.Header, packet.data.ptr, header);
-
-        if ((header.sequence >> 31) > 0) {
-            server_log.debug("client sent a sequence id > maxint/2, disconnecting", .{});
-            sender.deinit(io, gpa, state);
-            continue;
-        }
-
-        const room = state.clients.voice_index.get(sender.voice.?.id).?;
-        switch (header.stream_id.kind) {
-            else => unreachable,
-            .voice => {
-                const voice, _ = awebo.protocol.media.Voice.parse(body) orelse continue;
-                server_log.debug("Voice({f} seq: {} restart: {})", .{
-                    header.stream_id.client_id,
-                    header.sequence,
-                    voice.restart,
-                });
-            },
-            .screen => {
-                const sender_state = room.get(sender).?;
-                if (sender_state.share.screen == null) {
-                    server_log.debug(
-                        "client without screen sharing session is sending media packets, forcing disconnection",
-                        .{},
-                    );
-                    sender.deinit(io, gpa, state);
-                    continue;
-                }
-
-                const screen, _ = awebo.protocol.media.Video.parse(body) orelse continue;
-                server_log.debug("Screen({f} seq: {} chunk: [{}/{}]{s})", .{
-                    header.stream_id.client_id,
-                    header.sequence,
-                    screen.chunk_id,
-                    screen.total_chunks,
-                    if (screen.keyframe) "k" else "",
-                });
-            },
-            .camera => {
-                const sender_state = room.get(sender).?;
-                if (sender_state.share.camera == null) {
-                    server_log.debug(
-                        "client without camera sharing session is sending media packets, forcing disconnection",
-                        .{},
-                    );
-                    sender.deinit(io, gpa, state);
-                    continue;
-                }
-
-                const camera, _ = awebo.protocol.media.Video.parse(body) orelse continue;
-                server_log.debug("Camera({f} seq: {} chunk: [{}/{}]{s})", .{
-                    header.stream_id.client_id,
-                    header.sequence,
-                    camera.chunk_id,
-                    camera.total_chunks,
-                    if (camera.keyframe) "k" else "",
-                });
-            },
-        }
-
-        var batch: [64]Io.net.OutgoingMessage = undefined;
-        var batch_idx: usize = 0;
-        for (room.keys(), room.values()) |client, caller_state| {
-            const receiver_udp = &(client.udp orelse {
-                server_log.debug("client {} has no udp yet, skipping", .{client.authenticated.?});
-                continue;
+        if (try processUdpPacket(io, gpa, &packet)) |forward_dest| {
+            try pending_packets.putOne(io, .{
+                .buf = buf,
+                .len = packet.data.len,
+                .dest = forward_dest,
             });
-
-            if (header.stream_id.kind != .voice and !caller_state.watching.map.contains(header.stream_id)) continue;
-            if (!options.echo) {
-                if (client.authenticated.? == sender.authenticated.?) {
-                    server_log.debug("same user, skipping", .{});
-                    continue;
-                }
-            }
-
-            batch[batch_idx] = .{
-                .address = &receiver_udp.addr,
-                .data_ptr = packet.data.ptr,
-                .data_len = packet.data.len,
-            };
-
-            batch_idx += 1;
-
-            if (batch_idx == batch.len) {
-                udp.sendMany(io, batch[0..batch_idx], .{}) catch |err| {
-                    server_log.err("sendMany encountered error {t} while sending {} packets", .{
-                        err, batch_idx,
-                    });
-                    continue;
-                };
-                batch_idx = 0;
-            }
-        }
-
-        if (batch_idx > 0) {
-            udp.sendMany(io, batch[0..batch_idx], .{}) catch |err| {
-                server_log.err("sendMany encountered error {t} while sending {} packets", .{
-                    err, batch_idx,
-                });
-                continue;
-            };
+        } else {
+            try available_buffers.putOne(io, buf);
         }
     }
+}
+fn processUdpPacket(
+    io: Io,
+    gpa: Allocator,
+    packet: *const Io.net.IncomingMessage,
+) !?PendingUdpPacket.Destination {
+    if (packet.flags.trunc or packet.flags.errqueue) {
+        server_log.debug("dropping bad udp packet: {any}", .{packet.flags});
+        return null;
+    }
+
+    var header, const body = media.Header.parse(packet.data) orelse {
+        server_log.debug("not enough bytes to parse Header, ignoring", .{});
+        return null;
+    };
+
+    var locked = lockState(io);
+    defer locked.unlock(io);
+    const state = locked.state;
+
+    // OpenStream packet
+    if (header.sequence == 0) {
+        if (@backingInt(header.stream_id.kind) != 0) {
+            server_log.debug("dropping bad open stream packet", .{});
+            return null;
+        }
+
+        const os = media.OpenPath.parse(body) orelse {
+            server_log.debug("bad OpenStream packet, ignoring", .{});
+            return null;
+        };
+
+        server_log.debug("new udp client: {f} {any}", .{ packet.from, os });
+
+        const client = state.clients.tcp_index.get(header.stream_id.client_id) orelse {
+            server_log.debug("could not find matching TCP connection, ignoring", .{});
+            return null;
+        };
+
+        const v = client.voice orelse {
+            server_log.debug("TCP client did not request a UDP session, ignoring", .{});
+            return null;
+        };
+
+        if (v.nonce != os.nonce) {
+            server_log.debug("bad nonce, ignoring", .{});
+            return null;
+        }
+
+        if (client.udp != null) {
+            _ = state.removeUdp(io, gpa, client);
+        }
+
+        state.setUdp(gpa, client, packet.from);
+
+        {
+            server_log.debug("CU JOIN = {}", .{client.authenticated.?});
+            const cu: awebo.protocol.server.CallersUpdate = .{
+                .id = client.authenticated.?,
+                .action = .{
+                    .join = .{
+                        .voice = client.voice.?.id,
+                        .muted = false,
+                        .muted_server = false,
+                        .deafened = false,
+                    },
+                },
+            };
+
+            const msg = cu.serializeAlloc(gpa) catch unreachable;
+            errdefer gpa.free(msg);
+
+            state.tcpBroadcast(io, gpa, msg);
+        }
+        return null;
+    }
+
+    // Media packet
+    const sender = state.clients.udp_index.get(packet.from) orelse {
+        server_log.debug("received media udp packet from unknown source: {f}", .{packet.from});
+
+        var it = state.clients.udp_index.iterator();
+        while (it.next()) |entry| {
+            server_log.debug("[{f}] = {f}", .{ entry.key_ptr.*, entry.value_ptr.*.authenticated.? });
+        }
+        return null;
+    };
+
+    // Make sure the client doesn't spoof the sender id
+    // sender.udp.?.last_msg_ms = state.id.new();
+    header.stream_id.client_id = sender.authenticated.?;
+    media.write.packedStruct(media.Header, packet.data.ptr, header);
+
+    if ((header.sequence >> 31) > 0) {
+        server_log.debug("client sent a sequence id > maxint/2, disconnecting", .{});
+        sender.deinit(io, gpa, state);
+        return null;
+    }
+
+    const room = state.clients.voice_index.get(sender.voice.?.id).?;
+    switch (header.stream_id.kind) {
+        else => unreachable,
+        .voice => {
+            const voice, _ = awebo.protocol.media.Voice.parse(body) orelse return null;
+            server_log.debug("Voice({f} seq: {} restart: {})", .{
+                header.stream_id.client_id,
+                header.sequence,
+                voice.restart,
+            });
+        },
+        .screen => {
+            const sender_state = room.get(sender).?;
+            if (sender_state.share.screen == null) {
+                server_log.debug(
+                    "client without screen sharing session is sending media packets, forcing disconnection",
+                    .{},
+                );
+                sender.deinit(io, gpa, state);
+                return null;
+            }
+
+            const screen, _ = awebo.protocol.media.Video.parse(body) orelse return null;
+            server_log.debug("Screen({f} seq: {} chunk: [{}/{}]{s})", .{
+                header.stream_id.client_id,
+                header.sequence,
+                screen.chunk_id,
+                screen.total_chunks,
+                if (screen.keyframe) "k" else "",
+            });
+        },
+        .camera => {
+            const sender_state = room.get(sender).?;
+            if (sender_state.share.camera == null) {
+                server_log.debug(
+                    "client without camera sharing session is sending media packets, forcing disconnection",
+                    .{},
+                );
+                sender.deinit(io, gpa, state);
+                return null;
+            }
+
+            const camera, _ = awebo.protocol.media.Video.parse(body) orelse return null;
+            server_log.debug("Camera({f} seq: {} chunk: [{}/{}]{s})", .{
+                header.stream_id.client_id,
+                header.sequence,
+                camera.chunk_id,
+                camera.total_chunks,
+                if (camera.keyframe) "k" else "",
+            });
+        },
+    }
+
+    // Propagate the packet to anyone watching the stream.
+    return .{
+        .room = sender.voice.?.id,
+        .exclude = switch (options.echo) {
+            true => null,
+            false => sender.authenticated.?,
+        },
+        .only_watching = switch (header.stream_id.kind) {
+            .voice => null,
+            .camera, .screen, .reserved => header.stream_id,
+        },
+    };
+}
+
+fn runUdpSend(
+    io: Io,
+    udp: Io.net.Socket,
+    pending_packets: *Io.Queue(PendingUdpPacket),
+    available_buffers: *Io.Queue(*[1280]u8),
+) !void {
+    // We wait this interval not between every datagram we send, but each broadcast. In other words,
+    // we wait the same amount of time after broadcasting a datagram to 1 client as we do after
+    // broadcasting it to 10. This means that each *client* sees datagrams at a capped bitrate, but
+    // the server is assumed to be able to send packets faster than this.
+    const client_message_interval: Io.Duration = .fromNanoseconds(interval_ns: {
+        const max_bytes_per_message: u32 = 1280;
+        const target_bitrate: u32 = 20_000_000; // 20 Mbps
+        const messages_per_second = target_bitrate / (8 * max_bytes_per_message);
+        break :interval_ns 1_000_000_000 / messages_per_second;
+    });
+
+    // That said, there is also a cap on how fast we (the server) can send datagrams overall---if we
+    // didn't cap that we'd be dropping packets all over the place when a room got busy. But the
+    // server targets a much higher bandwidth.
+    const server_message_interval: Io.Duration = .fromNanoseconds(interval_ns: {
+        const max_bytes_per_message: u32 = 1280;
+        const target_bitrate: u32 = 200_000_000; // 200 Mbps
+        const messages_per_second = target_bitrate / (8 * max_bytes_per_message);
+        break :interval_ns 1_000_000_000 / messages_per_second;
+    });
+
+    var next_send_timestamp: Io.Timestamp = .now(io, .awake);
+
+    while (true) {
+        try Io.Timeout.sleep(.{ .deadline = next_send_timestamp.withClock(.awake) }, io);
+        const pending = try pending_packets.getOne(io);
+        const after_client_interval: Io.Timestamp = .addDuration(
+            .now(io, .awake),
+            client_message_interval,
+        );
+        const after_server_interval = try broadcastUdpPacket(
+            io,
+            udp,
+            pending.dest,
+            pending.buf[0..pending.len],
+            server_message_interval,
+        );
+        try available_buffers.putOne(io, pending.buf);
+        next_send_timestamp = .fromNanoseconds(@max(
+            after_client_interval.toNanoseconds(),
+            after_server_interval.toNanoseconds(),
+        ));
+    }
+}
+fn broadcastUdpPacket(
+    io: Io,
+    udp: Io.net.Socket,
+    packet_dest: PendingUdpPacket.Destination,
+    packet_data: []const u8,
+    server_message_interval: Io.Duration,
+) !Io.Timestamp {
+    var locked = lockState(io);
+    defer locked.unlock(io);
+    const state = locked.state;
+
+    var next_send_timestamp: Io.Timestamp = .now(io, .awake);
+
+    const room = state.clients.voice_index.get(packet_dest.room).?;
+
+    // We copy the destination addresses because the `OutgoingMessage`s contain a pointer to them
+    // and we don't want to be holding the state lock if we're just waiting to send a batch.
+    var batch_addrs: [32]Io.net.IpAddress = undefined;
+    var batch_buf: [32]Io.net.OutgoingMessage = undefined;
+    var batch_len: usize = 0;
+    for (room.keys(), room.values()) |client, caller_state| {
+        const receiver_udp = &(client.udp orelse {
+            server_log.debug("client {} has no udp yet, skipping", .{client.authenticated.?});
+            continue;
+        });
+
+        if (packet_dest.only_watching) |stream_id| {
+            if (!caller_state.watching.map.contains(stream_id)) continue;
+        }
+
+        if (packet_dest.exclude) |exclude_client_id| {
+            if (client.authenticated.? == exclude_client_id) {
+                server_log.debug("same user, skipping", .{});
+                continue;
+            }
+        }
+
+        batch_addrs[batch_len] = receiver_udp.addr;
+        batch_buf[batch_len] = .{
+            .address = &batch_addrs[batch_len],
+            .data_ptr = packet_data.ptr,
+            .data_len = packet_data.len,
+        };
+        batch_len += 1;
+
+        if (batch_len == batch_buf.len) {
+            locked.unlock(io);
+            defer locked = lockState(io);
+            try Io.Timeout.sleep(.{ .deadline = next_send_timestamp.withClock(.awake) }, io);
+            udp.sendMany(io, batch_buf[0..batch_len], .{}) catch |err| {
+                server_log.err(
+                    "sendMany encountered error {t} while sending {} packets",
+                    .{ err, batch_len },
+                );
+            };
+            next_send_timestamp = .addDuration(.now(io, .awake), .fromNanoseconds(
+                server_message_interval.toNanoseconds() * batch_len,
+            ));
+            batch_len = 0;
+        }
+    }
+
+    if (batch_len > 0) {
+        locked.unlock(io);
+        defer locked = lockState(io);
+        try Io.Timeout.sleep(.{ .deadline = next_send_timestamp.withClock(.awake) }, io);
+        udp.sendMany(io, batch_buf[0..batch_len], .{}) catch |err| {
+            server_log.err(
+                "sendMany encountered error {t} while sending {} packets",
+                .{ err, batch_len },
+            );
+        };
+        next_send_timestamp = .addDuration(.now(io, .awake), .fromNanoseconds(
+            server_message_interval.toNanoseconds() * batch_len,
+        ));
+        batch_len = 0;
+    }
+
+    return next_send_timestamp;
 }
 
 const TcpMessage = struct {
