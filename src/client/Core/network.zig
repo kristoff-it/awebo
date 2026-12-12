@@ -504,12 +504,10 @@ fn runHostMediaSender(
 
     const max_bytes_per_message: u32 = 1280;
 
-    const max_batch_size: u32 = 32;
-
-    const batch_interval: Io.Duration = .fromNanoseconds(interval_ns: {
-        const target_bitrate: u32 = 30_000_000; // 30 Mbps
-        const batches_per_second = target_bitrate / (8 * max_bytes_per_message * max_batch_size);
-        break :interval_ns 1_000_000_000 / batches_per_second;
+    const message_interval: Io.Duration = .fromNanoseconds(interval_ns: {
+        const target_bitrate: u32 = 20_000_000; // 20 Mbps
+        const messages_per_second = target_bitrate / (8 * max_bytes_per_message);
+        break :interval_ns 1_000_000_000 / messages_per_second;
     });
 
     var next_send_timestamp: Io.Timestamp = .now(io, .awake);
@@ -519,7 +517,7 @@ fn runHostMediaSender(
         defer core.webcam_capture.vc.packets.commitAllReads();
         defer core.screen_capture.vc.packets.commitAllReads();
 
-        var batch_buf: [max_batch_size]Io.net.OutgoingMessage = undefined;
+        var batch_buf: [32]Io.net.OutgoingMessage = undefined;
         var batch_len: usize = 0;
 
         while (batch_len < batch_buf.len) {
@@ -579,7 +577,9 @@ fn runHostMediaSender(
                 },
             };
             assert(num_sent == batch_len);
-            next_send_timestamp = Io.Timestamp.now(io, .awake).addDuration(batch_interval);
+            next_send_timestamp = Io.Timestamp.now(io, .awake).addDuration(
+                .fromNanoseconds(message_interval.toNanoseconds() * batch_len),
+            );
         } else {
             // Nothing to send, wait for a packet
             try core.outgoing_media_packet_ready.wait(io);
