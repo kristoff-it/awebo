@@ -561,10 +561,9 @@ fn processUdpPacket(
             const sender_state = room.get(sender).?;
             if (sender_state.share.screen == null) {
                 server_log.debug(
-                    "client without screen sharing session is sending media packets, forcing disconnection",
+                    "client without screen sharing session is sending media packets, ignoring",
                     .{},
                 );
-                sender.deinit(io, gpa, state);
                 return null;
             }
 
@@ -581,10 +580,9 @@ fn processUdpPacket(
             const sender_state = room.get(sender).?;
             if (sender_state.share.camera == null) {
                 server_log.debug(
-                    "client without camera sharing session is sending media packets, forcing disconnection",
+                    "client without camera sharing session is sending media packets, ignoring",
                     .{},
                 );
-                sender.deinit(io, gpa, state);
                 return null;
             }
 
@@ -817,6 +815,8 @@ const Client = struct {
         //     // TODO: queue should exprose its front and back slices
         //     gpa.free(client.tcp.queue.getOneUncancelable(io));
         // }
+
+        client.tcp.stream.close(io);
     }
 
     fn authenticateRequest(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
