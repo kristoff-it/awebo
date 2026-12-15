@@ -14,6 +14,10 @@ pub fn init(
         .width = config.width,
         .height = config.height,
         .fps = config.fps,
+        .bit_rate = switch (vc.kind) {
+            .camera => 1_000_000,
+            .screen => 3_000_000,
+        },
         .color_repr = switch (color_repr) {
             .rgb => @panic("requested unimplemented RGB color repr from VideoToolbox encoder"),
             .yuv => |yuv| switch (yuv) {
@@ -59,6 +63,7 @@ const Manager = opaque {
         width: u32,
         height: u32,
         fps: u32,
+        bit_rate: u32,
         color_repr: enum(u8) {
             bt601 = 0,
             bt709 = 1,

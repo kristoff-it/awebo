@@ -72,6 +72,9 @@ pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.proto
     vs.packet_buffer = .init(awebo.protocol.media.Video.data_per_chunk, switch (profile) {
         .screen => .fromMilliseconds(1500),
         .camera => .fromMilliseconds(100),
+    }, switch (profile) {
+        .screen => 3_000_000,
+        .camera => 1_000_000,
     });
     errdefer vs.packet_buffer.deinit(core.gpa);
 
@@ -196,10 +199,6 @@ fn videoThreadFallible(vs: *video.Stream) !void {
             // presentation. This is not a keyframe, so it's useless to us.
             log.debug("skipping non-keyframe", .{});
             continue;
-        }
-
-        if (packet.partial) {
-            log.warn("decoding partial packet with seq {d}", .{packet.seq});
         }
 
         const delta_ms: u32 = vs.decodeFrame(packet.payload, packet.keyframe) catch |err| switch (err) {

@@ -84,8 +84,8 @@ pub fn init(
         });
 
         ctx.bit_rate = switch (vc.kind) {
-            .camera => 1_500_000,
-            .screen => 2_000_000,
+            .camera => 1_000_000,
+            .screen => 3_000_000,
         };
         if (std.mem.eql(u8, candidate.name, "libx264")) {
             const preset: [*:0]const u8 = switch (vc.kind) {

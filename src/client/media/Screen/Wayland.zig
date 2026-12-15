@@ -128,7 +128,7 @@ fn eventLoop(i: *Interface) Io.Cancelable!void {
         switch (poll_result) {
             0 => i.display.cancelRead(), // timeout
             1 => switch (i.display.readEvents()) {
-                .SUCCESS => log.debug("received wayland events", .{}),
+                .SUCCESS => {},
                 else => |e| {
                     log.err("wayland event read failed: {t}", .{e});
                     return;

@@ -5,6 +5,7 @@ typedef struct {
   UInt32 width;
   UInt32 height;
   UInt32 fps;
+  UInt32 bit_rate;
   UInt8 color_repr;
 } Config;
 
@@ -54,8 +55,9 @@ void *encoderManagerInit(void *userdata, const Config *config,
   VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime,
                        kCFBooleanTrue);
 
-  VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate,
-                       (__bridge CFTypeRef) @(1000000));
+  VTSessionSetProperty(session,
+                       kVTCompressionPropertyKey_AverageBitRate,
+                       (__bridge CFTypeRef) @(config->bit_rate));
 
   VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval,
                        (__bridge CFTypeRef) @(60));

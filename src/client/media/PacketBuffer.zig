@@ -27,10 +27,18 @@ inter_packet_delta: Io.Duration,
 /// we start assuming we have desynced and attempting to correct for it.
 allowance: Io.Duration,
 
+src_bitrate: u32,
+
 packets: [packet_buffer_len]Packet,
 submitted_buf: []u8,
 
+/// Whether we are currently in `restartFromKeyframe`. Only used to avoid printing some unhelpful
+/// logs in that case.
+restarting: bool,
+
 fn updateTarget(pb: *PacketBuffer, io: Io) void {
+    const est_max_keyframe_chunks = 150 *| pb.src_bitrate / 1_000_000;
+
     var inter_packet_deltas_buf: [packet_buffer_len * 2]Io.Duration = undefined;
     var inter_packet_deltas: std.ArrayList(Io.Duration) = .initBuffer(&inter_packet_deltas_buf);
 
@@ -63,7 +71,7 @@ fn updateTarget(pb: *PacketBuffer, io: Io) void {
         const received_chunks = cur.num_chunks - cur.num_pending_chunks;
         if (cur.keyframe and received_chunks > 1) {
             const ns_for_current = @max(cur.timestamps.start.durationTo(cur.timestamps.chunk).toNanoseconds(), 0);
-            const ns_for_all = ns_for_current / received_chunks * cur.num_chunks;
+            const ns_for_all = ns_for_current / received_chunks * est_max_keyframe_chunks;
             intra_keyframe_deltas.appendAssumeCapacity(.fromNanoseconds(ns_for_all));
         }
 
@@ -93,7 +101,7 @@ fn updateTarget(pb: *PacketBuffer, io: Io) void {
         const received_chunks = cur.num_chunks - cur.num_pending_chunks;
         if (cur.keyframe and received_chunks > 1) {
             const ns_for_current = @max(cur.timestamps.start.durationTo(cur.timestamps.chunk).toNanoseconds(), 0);
-            const ns_for_all = ns_for_current / received_chunks * cur.num_chunks;
+            const ns_for_all = ns_for_current / received_chunks * est_max_keyframe_chunks;
             intra_keyframe_deltas.appendAssumeCapacity(.fromNanoseconds(ns_for_all));
         }
 
@@ -161,7 +169,7 @@ fn updateTarget(pb: *PacketBuffer, io: Io) void {
     log.debug("target buffer duration: {f} +/- {f}", .{ pb.target_buffered_duration, pb.allowance });
 }
 
-pub fn init(max_chunk_len: usize, max_buffered_duration: Io.Duration) PacketBuffer {
+pub fn init(max_chunk_len: usize, max_buffered_duration: Io.Duration, src_bitrate: u32) PacketBuffer {
     return .{
         .max_chunk_len = max_chunk_len,
         .max_buffered_duration = max_buffered_duration,
@@ -177,6 +185,8 @@ pub fn init(max_chunk_len: usize, max_buffered_duration: Io.Duration) PacketBuff
         .inter_packet_delta = .zero,
         .allowance = .zero,
 
+        .src_bitrate = src_bitrate,
+
         .packets = @splat(.{
             .seq = 0,
             .keyframe = undefined,
@@ -188,6 +198,7 @@ pub fn init(max_chunk_len: usize, max_buffered_duration: Io.Duration) PacketBuff
             .timestamps = undefined,
         }),
         .submitted_buf = &.{},
+        .restarting = false,
     };
 }
 
@@ -212,6 +223,9 @@ pub const SubmittedPacket = struct {
 pub fn restartFromKeyframe(pb: *PacketBuffer, io: Io) Io.Cancelable!SubmittedPacket {
     try pb.mutex.lock(io);
     defer pb.mutex.unlock(io);
+
+    pb.restarting = true;
+    defer pb.restarting = false;
 
     while (true) {
         if (pb.packets[pb.head].seq == 0 or
@@ -321,6 +335,11 @@ fn nextPacketInner(pb: *PacketBuffer, io: Io) SubmittedPacket {
     });
     if (correction.toNanoseconds() != 0) {
         log.warn("out of sync; suggesting correction {f}", .{correction});
+    }
+    if (p.num_pending_chunks > 0) {
+        log.warn("submitting partial packet seq={d} (missing {d}/{d} chunks)", .{
+            p.seq, p.num_pending_chunks, p.num_chunks,
+        });
     }
     return .{
         .seq = p.seq,
@@ -466,7 +485,7 @@ pub fn receiveChunk(pb: *PacketBuffer, io: Io, gpa: Allocator, opts: struct {
             .num_chunks = opts.chunks_len,
         });
     } else if (opts.seq < pb.head_seq) {
-        log.warn(
+        if (!pb.restarting or opts.keyframe) log.warn(
             "dropped late chunk {d}/{d} for seq {d} (head_seq={d})",
             .{ opts.chunk_index, opts.chunks_len, opts.seq, pb.head_seq },
         );
