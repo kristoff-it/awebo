@@ -560,7 +560,7 @@ pub fn receiveChunk(pb: *PacketBuffer, io: Io, gpa: Allocator, opts: struct {
     const need_target_update: bool = update: {
         const last_update = pb.last_target_update orelse break :update true;
         const since_last_update = last_update.durationTo(now);
-        break :update since_last_update.toMilliseconds() > 5000;
+        break :update since_last_update.toMilliseconds() > 1000;
     };
     if (need_target_update) {
         _ = pb.updateTarget(io);
