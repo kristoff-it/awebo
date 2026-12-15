@@ -254,9 +254,7 @@ fn decodeFrame(vs: *video.Stream, framed_data: []const u8, keyframe: bool) !u32 
     const extradata = framed_data[@sizeOf(u32) + @sizeOf(u16) ..][0..extradata_size];
     const data = framed_data[@sizeOf(u32) + @sizeOf(u16) + extradata_size ..];
 
-    if (keyframe) {
-        assert(extradata.len > 0);
-    } else {
+    if (!keyframe) {
         assert(extradata.len == 0);
     }
 
