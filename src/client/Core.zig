@@ -962,17 +962,13 @@ pub const ActiveCall = struct {
                 log.debug("share end user: {f}", .{cu.id});
                 if (ac.callers.getPtr(cu.id)) |caller| {
                     switch (kind) {
-                        .screen => {
-                            if (caller.screen) |s| {
-                                s.destroy(core.gpa);
-                                caller.screen = null;
-                            }
+                        .screen => if (caller.screen) |s| {
+                            s.destroy(core.gpa);
+                            caller.screen = null;
                         },
-                        .camera => {
-                            if (caller.camera) |c| {
-                                c.destroy(core.gpa);
-                                caller.camera = null;
-                            }
+                        .camera => if (caller.camera) |c| {
+                            c.destroy(core.gpa);
+                            caller.camera = null;
                         },
                     }
                 }

@@ -561,6 +561,13 @@ pub const Callers = struct {
                 caller.state.share.camera = null;
             },
         }
+
+        if (callers.getVoiceRoom(caller.voice)) |clients_in_call| {
+            for (clients_in_call) |other_client| {
+                const other_caller = callers.get(other_client) orelse continue;
+                _ = other_caller.state.watching.swapRemove(sid);
+            }
+        }
     }
 
     pub fn addViewer(
@@ -582,8 +589,7 @@ pub const Callers = struct {
     pub fn removeViewer(callers: *Callers, viewer: proto.client.Id, sid: proto.media.StreamId) void {
         switch (sid.kind) {
             .voice, .reserved => unreachable,
-            .camera => {},
-            .screen => {
+            .camera, .screen => {
                 const caller = callers.get(viewer) orelse {
                     log.debug("unable to find caller {f} to remove a viewer of {f}", .{ viewer, sid });
                     return;
