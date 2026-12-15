@@ -7,13 +7,13 @@ packet: *c.AVPacket,
 pub fn init(
     encoder: *Encoder,
     vc: *video.Capture,
-    config: awebo.protocol.media.Config,
+    config: proto.media.Config,
     color_repr: video.ColorRepr,
 ) error{
     OutOfMemory,
     NoSuitableCodec,
     EncoderInitFail,
-}!awebo.protocol.media.Format.Codec {
+}!proto.media.Format.Codec {
     // disable logging from ffmpeg
     c.av_log_set_level(c.AV_LOG_FATAL);
 
@@ -171,7 +171,7 @@ pub fn encode(
 
 const candidates: []const struct {
     name: [:0]const u8,
-    format: awebo.protocol.media.Format.Codec,
+    format: proto.media.Format.Codec,
     pix_fmt: c.AVPixelFormat,
 } = switch (builtin.os.tag) {
     else => @compileError("TODO: define codec candidates for OS"),
@@ -197,7 +197,7 @@ const candidates: []const struct {
 
 const Core = @import("../../../Core.zig");
 const video = @import("../../video.zig");
-const awebo = @import("../../../../awebo.zig");
+const proto = @import("../../../../proto.zig");
 const ffmpeg = @import("../ffmpeg.zig");
 
 const c = @import("c");

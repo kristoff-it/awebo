@@ -4,15 +4,15 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
-const awebo = @import("../../../awebo.zig");
-const media = awebo.protocol.media;
+const proto = @import("../../../proto.zig");
+const media = proto.media;
 const log = std.log.scoped(.@"ffmpeg-decoder");
 const video = @import("../video.zig");
 const ffmpeg = @import("ffmpeg.zig");
 
 const c = @import("c");
 
-config: awebo.protocol.media.Config,
+config: proto.media.Config,
 codec: *const c.AVCodec,
 ctx: ?*c.AVCodecContext,
 packet: *c.AVPacket,
@@ -52,7 +52,7 @@ pub const Codec = enum {
     hevc,
     av1,
     mjpeg,
-    pub fn fromProtoCodec(codec: awebo.protocol.media.Format.Codec) Codec {
+    pub fn fromProtoCodec(codec: proto.media.Format.Codec) Codec {
         return switch (codec) {
             .h264 => .h264,
             .hevc => .hevc,
@@ -62,7 +62,7 @@ pub const Codec = enum {
 };
 
 pub fn init(
-    config: awebo.protocol.media.Config,
+    config: proto.media.Config,
     codec: Codec,
 ) error{ OutOfMemory, NoSuitableCodec }!Decoder {
     var packet: *c.AVPacket = c.av_packet_alloc() orelse return error.OutOfMemory;

@@ -8,7 +8,7 @@ frame_indices: std.atomic.Value(FrameIndices),
 frames: [3]video.Image,
 
 active: ?struct {
-    config: awebo.protocol.media.Config,
+    config: proto.media.Config,
     encoder: Encoder,
     last_keyframe_ms: ?u64,
     sequence: u32,
@@ -22,7 +22,7 @@ const Encoder = switch (builtin.target.os.tag) {
 pub const Kind = enum {
     camera,
     screen,
-    fn streamKind(k: Kind) awebo.protocol.media.StreamKind {
+    fn streamKind(k: Kind) proto.media.StreamKind {
         return switch (k) {
             .camera => .camera,
             .screen => .screen,
@@ -45,11 +45,11 @@ pub fn deinit(vc: *VideoCapture, gpa: Allocator) void {
     vc.packets.deinit(gpa);
 }
 
-pub fn start(vc: *VideoCapture, config: awebo.protocol.media.Config) error{
+pub fn start(vc: *VideoCapture, config: proto.media.Config) error{
     OutOfMemory,
     NoSuitableCodec,
     EncoderInitFail,
-}!awebo.protocol.media.Format.Codec {
+}!proto.media.Format.Codec {
     assert(vc.active == null);
 
     vc.active = .{
@@ -168,7 +168,7 @@ pub fn processEncodedFrame(
     frame_extradata: []const u8,
     pts_ms: u64,
 ) void {
-    const media = awebo.protocol.media;
+    const media = proto.media;
 
     const core = vc.core;
     const gpa = core.gpa;
@@ -250,7 +250,7 @@ pub fn processEncodedFrame(
     core.outgoing_media_packet_ready.set(core.io);
 }
 
-const awebo = @import("../../../awebo.zig");
+const proto = @import("../../../proto.zig");
 const video = @import("../video.zig");
 const Core = @import("../../Core.zig");
 const PacketQueue = @import("../PacketQueue.zig");

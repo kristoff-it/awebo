@@ -5,28 +5,24 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Database = @import("Database.zig");
+const proto = @import("../proto.zig");
 
 pub const Chat = @import("Channel/Chat.zig");
 pub const Voice = @import("Channel/Voice.zig");
 
-id: Id,
+id: proto.channel.Id,
 name: []const u8,
-update_uid: u64,
-privacy: Privacy,
+update_uid: proto.Uid,
+privacy: proto.channel.Privacy,
 kind: Kind,
-
-pub const Id = u64;
 
 /// Number of messages clients will keep in cache per channel
 pub const window_size: u32 = std.math.maxInt(WindowSize) + 1;
 pub const WindowSize = u6;
 
-pub const Kind = union(Enum) {
+pub const Kind = union(proto.channel.Kind) {
     chat: Chat,
     voice: Voice,
-
-    pub const Enum = enum(u8) { chat, voice };
-    pub const protocol = struct {};
 
     pub fn sync(
         kind: *Kind,
@@ -39,15 +35,6 @@ pub const Kind = union(Enum) {
             inline else => |*k| k.sync(gpa, db, qs, ch),
         }
     }
-};
-
-pub const Privacy = enum(u8) {
-    // Only the owner, admins and users with the right permession can see this channel / section.
-    secret,
-    // All server users can see this channel / section.
-    private,
-    // The channel / section is publicly visible on the web.
-    public,
 };
 
 pub fn shallowDeinit(c: *Channel, gpa: Allocator) void {
@@ -84,9 +71,3 @@ pub fn format(c: Channel, w: *Io.Writer) !void {
         c.kind,
     });
 }
-
-pub const protocol = struct {
-    pub const sizes = struct {
-        pub const name = u16;
-    };
-};

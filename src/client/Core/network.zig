@@ -4,13 +4,12 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const awebo = @import("../../awebo.zig");
+const proto = @import("../../proto.zig");
 const opus = @import("../media/Audio/opus.zig");
 const persistence = @import("../Core/persistence.zig");
 const Core = @import("../Core.zig");
 const Media = @import("../Media.zig");
 const HostView = Core.HostView;
-const TcpMessage = awebo.protocol.TcpMessage;
-const ClientRequestReply = awebo.protocol.server.ClientRequestReply;
 const HostId = awebo.Host.ClientOnly.Id;
 const log = std.log.scoped(.net);
 
@@ -25,7 +24,7 @@ pub const HostConnectMode = union(enum) {
     join: *Core.ui.FirstConnectionStatus,
     connect: struct {
         host_id: HostId,
-        max_uid: u64,
+        max_uid: proto.Uid,
     },
 };
 
@@ -61,14 +60,10 @@ pub fn runHostManager(
     var retry_count: usize = 0;
     while (true) : (retry_count += 1) {
         if (retry_count > 0) {
-            if (mode == .connect) core.putEvent(.{
-                .network = .{
-                    .host_id = mode.connect.host_id,
-                    .cmd = .{
-                        .host_update = .{ .disconnected = core.now() + (2 * std.time.ns_per_s) },
-                    },
-                },
-            }) catch return;
+            if (mode == .connect) core.putEvent(.{ .host_update = .{
+                .host_id = mode.connect.host_id,
+                .new_status = .{ .disconnected = core.now() + (2 * std.time.ns_per_s) },
+            } }) catch return;
             log.debug("disconnected, sleeping", .{});
             io.sleep(.fromSeconds(2), .real) catch return;
         }
@@ -104,7 +99,8 @@ pub fn runHostManager(
             // error.Timeout,
             error.WriteFailed,
             error.ReadFailed,
-            error.EndOfStream,
+            error.InvalidPacket,
+            error.SliceTooBig,
             // error.ConnectionResetByPeer,
             // error.WouldBlock,
             // error.AccessDenied,
@@ -193,35 +189,38 @@ fn runHostManagerFallible(
     const w = &hc.tcp.writer_state.interface;
     const r = &hc.tcp.reader_state.interface;
 
-    const auth: awebo.protocol.client.Authenticate = .{
+    try proto.client.Packet.write(.{ .authenticate = .{
         .max_uid = switch (mode) {
-            .join => 0,
+            .join => .min,
             .connect => |c| c.max_uid,
         },
         .device_kind = .pc,
-        .method = .{
-            .login = .{
-                .username = username,
-                .password = password,
-            },
-        },
-    };
-
-    try auth.serialize(w);
+        .method = .{ .login = .{
+            .username = username,
+            .password = password,
+        } },
+    } }, w);
     try w.flush();
 
     log.debug("sent auth request", .{});
 
-    const marker = try r.takeByte();
-    log.debug("got marker '{c}'", .{marker});
-    if (marker != awebo.protocol.server.AuthenticateReply.marker) {
-        log.debug("expected ClientReply marker, got '{c}'", .{marker});
-        return error.AweboProtocol;
+    {
+        var response_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer response_arena.deinit();
+        const response: proto.server.Packet = try .read(response_arena.allocator(), r);
+        switch (response) {
+            .authenticate_reply => |auth_reply| switch (auth_reply.result) {
+                .authorized => {},
+                else => return error.AuthenticationFailed,
+            },
+            else => |_, response_tag| {
+                log.debug("expected 'authenticate_reply' packet, got '{t}'", .{response_tag});
+                return error.AweboProtocol;
+            },
+        }
+        log.debug("authenticated successfully", .{});
     }
-    const reply = try awebo.protocol.server.AuthenticateReply.deserializeAlloc(gpa, r);
-    if (reply.result != .authorized) return error.AuthenticationFailed;
 
-    log.debug("authenticated successfully", .{});
     switch (mode) {
         .join => |fcs| fcs.update(core, @src(), .authenticated),
         .connect => {},
@@ -255,7 +254,10 @@ fn runHostManagerFallible(
     // Must happen before starting the `runHostReceive` task, so that the host is marked as
     // connected before the core attempts to handle any of its network packets.
     log.debug("notifying core we connected successfully", .{});
-    try core.putEvent(.{ .network = .{ .host_id = host_id, .cmd = .{ .host_update = .{ .connected = hc } } } });
+    try core.putEvent(.{ .host_update = .{
+        .host_id = host_id,
+        .new_status = .{ .connected = hc },
+    } });
 
     try select.concurrent(.receive, runHostReceive, .{ core, hc, host_id });
     try select.concurrent(.send, runHostSend, .{ core, hc });
@@ -271,57 +273,34 @@ fn runHostReceive(
     hc: *HostConnection,
     id: awebo.Host.ClientOnly.Id,
 ) !void {
-    const gpa = core.gpa;
-
     log.debug("{s} started", .{@src().fn_name});
     defer log.debug("{s} exited", .{@src().fn_name});
 
     const reader = &hc.tcp.reader_state.interface;
     while (true) {
-        const marker = try reader.takeByte();
-        log.debug("seen marker '{c}'", .{marker});
-        const marker_enum: awebo.protocol.server.Enum = @fromBackingInt(@intCast(marker));
-        switch (marker_enum) {
-            .AuthenticateReply, .InviteInfoReply => unreachable, // handled while establishing a connection
-            .HostSync => {
-                const hs: awebo.protocol.server.HostSync = try .deserializeAlloc(gpa, reader);
-                try core.putEvent(.{ .network = .{ .host_id = id, .cmd = .{ .host_sync = hs } } });
+        // This block ensures that the `defer` saves the new packet arena state *before* we submit
+        // the `.net_packet` event to `core`. Otherwise, `core` could make the arena available for
+        // reuse before we've actually updated it.
+        const packet: proto.server.Packet = packet: {
+            const arena_state_ptr = try core.nextPacketBuffer();
+
+            var packet_arena = arena_state_ptr.promote(core.gpa);
+            defer arena_state_ptr.* = packet_arena.state;
+
+            _ = packet_arena.reset(.{ .retain_with_limit = 1_000_000 });
+
+            break :packet try .read(packet_arena.allocator(), reader);
+        };
+        log.debug("saw '{t}' packet", .{packet});
+        switch (packet) {
+            .authenticate_reply, .invite_info_reply => {
+                // These should not occur after authentication.
+                return error.InvalidPacket;
             },
-            .ChatTyping => {
-                const ct: awebo.protocol.server.ChatTyping = try .deserialize(reader);
-                try core.putEvent(.{ .network = .{ .host_id = id, .cmd = .{ .chat_typing = ct } } });
-            },
-            .ChatMessageNew => {
-                const cmn: awebo.protocol.server.ChatMessageNew = try .deserializeAlloc(gpa, reader);
-                try core.putEvent(.{ .network = .{ .host_id = id, .cmd = .{ .chat_message_new = cmn } } });
-            },
-            .ChatHistory => {
-                const ch: awebo.protocol.server.ChatHistory = try .deserializeAlloc(gpa, reader);
-                try core.putEvent(.{ .network = .{ .host_id = id, .cmd = .{ .chat_history = ch } } });
-            },
-            .MediaConnectionDetails => {
-                const mcd: awebo.protocol.server.MediaConnectionDetails = try .deserialize(reader);
-                try core.putEvent(.{ .network = .{ .host_id = id, .cmd = .{ .media_connection_details = mcd } } });
-            },
-            .CallersUpdate => {
-                const cu: awebo.protocol.server.CallersUpdate = try .deserializeAlloc(gpa, reader);
-                try core.putEvent(.{ .network = .{ .host_id = id, .cmd = .{ .callers_update = cu } } });
-            },
-            .SearchMessagesReply => {
-                const smr: awebo.protocol.server.SearchMessagesReply = try .deserializeAlloc(gpa, reader);
-                errdefer smr.deinit(gpa);
-                try core.putEvent(.{ .network = .{ .host_id = id, .cmd = .{ .search_messages_reply = smr } } });
-            },
-            .ClientRequestReply => {
-                const crr: awebo.protocol.server.ClientRequestReply = try .deserializeAlloc(gpa, reader);
-                errdefer crr.deinit(gpa);
-                try core.putEvent(.{ .network = .{ .host_id = id, .cmd = .{ .client_request_reply = crr } } });
-            },
-            .ChannelsUpdate => {
-                const cu: awebo.protocol.server.ChannelsUpdate = try .deserializeAlloc(gpa, reader);
-                errdefer cu.deinit(gpa);
-                try core.putEvent(.{ .network = .{ .host_id = id, .cmd = .{ .channels_update = cu } } });
-            },
+            else => try core.putEvent(.{ .net_packet = .{
+                .host_id = id,
+                .packet = packet,
+            } }),
         }
     }
 }
@@ -347,14 +326,13 @@ fn runHostSend(
     }
 }
 
-const udp_video_framing = @sizeOf(awebo.protocol.media.Header) + @sizeOf(awebo.protocol.media.Video);
+const udp_video_framing = @sizeOf(proto.media.Header) + @sizeOf(proto.media.Video);
 
 // There should be only one of these tasks active at a time
 pub fn runHostMediaManager(
     core: *Core,
-    host_id: HostId,
     hc: *HostConnection,
-    client_id: awebo.protocol.client.Id,
+    client_id: proto.client.Id,
     nonce: u64,
 ) void {
     const io = core.io;
@@ -387,10 +365,10 @@ pub fn runHostMediaManager(
     // When deleting make sure to remove the OS check a few lines above.
     defer if (builtin.target.os.tag == .windows) sock.close(io);
 
-    select.concurrent(.receive, runHostMediaReceiver, .{ core, sock, &server, host_id }) catch return;
-    select.concurrent(.send, runHostMediaSender, .{ core, sock, &server, host_id }) catch return;
+    select.concurrent(.receive, runHostMediaReceiver, .{ core, sock, &server }) catch return;
+    select.concurrent(.send, runHostMediaSender, .{ core, sock, &server }) catch return;
 
-    const bytes = awebo.protocol.media.OpenPath.serialize(client_id, nonce);
+    const bytes = proto.media.OpenPath.serialize(client_id, nonce);
     sock.send(io, &server, &bytes) catch return;
     _ = select.await() catch return;
 }
@@ -399,7 +377,6 @@ fn runHostMediaReceiver(
     core: *Core,
     sock: Io.net.Socket,
     server: *const Io.net.IpAddress,
-    host_id: HostId,
 ) !void {
     const gpa = core.gpa;
     const io = core.io;
@@ -414,7 +391,7 @@ fn runHostMediaReceiver(
         const m = try sock.receive(io, dbuf);
         if (!m.from.eql(server)) continue;
 
-        const header, const body = awebo.protocol.media.Header.parse(m.data) orelse continue;
+        const header, const body = proto.media.Header.parse(m.data) orelse continue;
         const cid = header.stream_id.client_id;
         {
             var locked = try Core.lockStateCancelable(core);
@@ -445,21 +422,14 @@ fn runHostMediaReceiver(
             }
             switch (header.stream_id.kind) {
                 .voice => {
-                    const voice, const data = awebo.protocol.media.Voice.parse(body) orelse continue;
+                    const voice, const data = proto.media.Voice.parse(body) orelse continue;
                     caller.audio.packets.writePacket(io, voice.restart, header.sequence, data);
 
                     if (opus.packetHasLbrr(data) catch false) {
-                        try core.putEvent(.{
-                            .network = .{
-                                .host_id = host_id,
-                                .cmd = .{
-                                    .caller_speaking = .{
-                                        .time_ns = core.now(),
-                                        .caller = cid,
-                                    },
-                                },
-                            },
-                        });
+                        try core.putEvent(.{ .caller_speaking = .{
+                            .time_ns = core.now(),
+                            .caller = cid,
+                        } });
                     }
                 },
                 .screen => {
@@ -488,7 +458,6 @@ fn runHostMediaSender(
     core: *Core,
     sock: Io.net.Socket,
     server: *const Io.net.IpAddress,
-    host_id: HostId,
 ) !void {
     const io = core.io;
 
@@ -522,14 +491,11 @@ fn runHostMediaSender(
 
         while (batch_len < batch_buf.len) {
             if (core.audio.capture_packets.beginReadMainChunk()) |p| {
-                _, const data = awebo.protocol.media.Voice.parse(p[@sizeOf(awebo.protocol.media.Header)..]).?;
+                _, const data = proto.media.Voice.parse(p[@sizeOf(proto.media.Header)..]).?;
                 if (opus.packetHasLbrr(data) catch false) {
-                    try core.putEvent(.{ .network = .{
-                        .host_id = host_id,
-                        .cmd = .{ .caller_speaking = .{
-                            .time_ns = core.now(),
-                            .caller = null,
-                        } },
+                    try core.putEvent(.{ .caller_speaking = .{
+                        .time_ns = core.now(),
+                        .caller = null,
                     } });
                 }
                 batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };

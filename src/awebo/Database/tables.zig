@@ -68,7 +68,7 @@ pub const users: Table = .{
     // invitee that we want to keep around, and make sure to
     // also update `update_uid`.
     \\  invited_by     REFERENCES users ON DELETE CASCADE NULL,
-    //  awebo.User.Power
+    //  proto.user.Power
     \\  power          ENUM NOT NULL,
     \\  handle         TEXT UNIQUE NOT NULL,
     \\  display_name   TEXT NOT NULL,
@@ -169,7 +169,7 @@ pub const sections: Table = .{
     \\  update_uid   INTEGER UNIQUE NOT NULL,
     \\  sort         INTEGER UNIQUE NOT NULL,
     \\  name         TEXT UNIQUE,
-    //  awebo.channels.Privacy
+    //  proto.channel.Privacy
     \\  privacy      ENUM NOT NULL
     \\);
     ,
@@ -196,9 +196,9 @@ pub const channels: Table = .{
     \\  section      REFERENCES sections ON DELETE CASCADE NULL,
     \\  sort         INTEGER NOT NULL,
     \\  name         TEXT NOT NULL,
-    //  awebo.Channel.Kind.Enum
+    //  proto.channel.Kind
     \\  kind         ENUM,
-    //  awebo.Channel.Privacy
+    //  proto.channel.Privacy
     \\  privacy      ENUM NOT NULL,
     \\
     \\  UNIQUE (section, sort),

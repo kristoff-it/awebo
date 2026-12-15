@@ -7,10 +7,10 @@ const Allocator = std.mem.Allocator;
 const Settings = @import("../../Settings.zig");
 const RateLimiter = @import("../../RateLimiter.zig");
 const awebo = @import("../../../awebo.zig");
+const proto = @import("../../../proto.zig");
 const Database = awebo.Database;
 const Query = Database.Query;
 const Host = awebo.Host;
-const media = awebo.protocol.media;
 const cli = @import("../../../cli.zig");
 
 const server_log = std.log.scoped(.server);
@@ -212,7 +212,7 @@ fn runClientManager(io: Io, gpa: Allocator, stream: Io.net.Stream) Io.Cancelable
 
     var rbuf: [4096]u8 = undefined;
     var wbuf: [4096]u8 = undefined;
-    var qbuf: [64]*TcpMessage = undefined;
+    var qbuf: [64][]const u8 = undefined;
     var client: Client = .{
         .tcp = .{
             .connected_at = tcpId(io),
@@ -235,15 +235,32 @@ fn runClientManager(io: Io, gpa: Allocator, stream: Io.net.Stream) Io.Cancelable
     // Authentication, client won't be able to send any other kind of command
     // until successfully authenticated.
     {
+        var auth_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer auth_arena.deinit();
         // TODO: timeout
-        const marker = reader.takeByte() catch return;
-        if (marker != awebo.protocol.client.Authenticate.marker) {
-            // TODO: failing auth should consume rate limiter tokens
-            log.debug("unauthenticated client sent us wrong marker: '{c}'", .{marker});
-            return;
-        }
-
-        client.authenticateRequest(io, gpa, reader) catch |err| {
+        const packet = proto.client.Packet.read(auth_arena.allocator(), reader) catch |err| switch (err) {
+            error.ReadFailed => switch (client.tcp.reader_state.err.?) {
+                error.Canceled => |e| return e,
+                else => |e| {
+                    log.err("tcp connection failed: {t}", .{e});
+                    return;
+                },
+            },
+            error.InvalidPacket => {
+                log.err("unauthenticated client sent invalid packet", .{});
+                return;
+            },
+            error.OutOfMemory => oom(),
+        };
+        const authenticate: *const proto.client.Authenticate = switch (packet) {
+            .authenticate => |*authenticate| authenticate,
+            else => |_, packet_tag| {
+                // TODO: failing auth should consume rate limiter tokens
+                log.debug("unauthenticated client sent '{t}' packet", .{packet_tag});
+                return;
+            },
+        };
+        client.authenticateRequest(io, gpa, authenticate) catch |err| {
             // TODO: failing auth should consume rate limiter tokens
             log.err("error processing Authenticate: {t}", .{err});
             return;
@@ -275,6 +292,9 @@ fn runClientManager(io: Io, gpa: Allocator, stream: Io.net.Stream) Io.Cancelable
 fn runClientTcpRead(io: Io, gpa: Allocator, client: *Client) !void {
     const log = client.scopedLog();
 
+    var packet_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer packet_arena.deinit();
+
     log.debug("{s} started", .{@src().fn_name});
     defer log.debug("{s} exiting", .{@src().fn_name});
 
@@ -284,85 +304,56 @@ fn runClientTcpRead(io: Io, gpa: Allocator, client: *Client) !void {
 
     const reader = &client.tcp.reader_state.interface;
     while (true) {
-        const marker = try reader.takeByte();
-        log.debug("client request: '{f}'", .{std.zig.fmtChar(marker)});
+        _ = packet_arena.reset(.{ .retain_with_limit = 1_000_000 });
 
-        rl.takeToken(io, .tcp_message) catch |err| {
-            // TODO: getting booted because of too many messages should
-            //       consume runTcpAccept rate limiter tokens
-            log.debug("connection exceeded rate limit, closing", .{});
-            return err;
+        // Wait for a packet to start
+        _ = reader.peekByte() catch |err| switch (err) {
+            error.ReadFailed => return client.tcp.reader_state.err.?,
+            error.EndOfStream => return,
+        };
+        log.debug("begin client request", .{});
+
+        rl.takeToken(io, .tcp_message) catch |err| switch (err) {
+            error.RateLimit => {
+                // TODO: getting booted because of too many messages should
+                //       consume runTcpAccept rate limiter tokens
+                log.debug("connection exceeded rate limit, closing", .{});
+                return error.RateLimit;
+            },
         };
 
-        const marker_enum = std.enums.fromInt(awebo.protocol.client.Enum, marker) orelse {
-            log.debug("unknown request marker, closing", .{});
-            return error.BadRequest;
+        const packet = proto.client.Packet.read(packet_arena.allocator(), reader) catch |err| switch (err) {
+            error.ReadFailed => return client.tcp.reader_state.err.?,
+            error.InvalidPacket => {
+                log.err("client send invalid packet, closing connection", .{});
+                return error.BadRequest;
+            },
+            else => |e| return e,
         };
 
-        switch (marker_enum) {
-            .Authenticate => {
+        const packet_result = switch (packet) {
+            .authenticate => {
                 // TODO: this should consume runTcpAccept tokens
                 log.debug("authenticated client attempted to authenticate again", .{});
                 return error.AweboProtocolError;
             },
-            .CallJoin => {
-                client.callJoinRequest(io, gpa, reader) catch |err| {
-                    log.err("error processing CallJoin: {t}", .{err});
-                };
-            },
-            .CallUpdate => {
-                client.callUpdateRequest(io, gpa, reader) catch |err| {
-                    log.err("error processing CallUpdate: {t}", .{err});
-                };
-            },
-            .CallShareBegin => {
-                client.callShareBeginRequest(io, gpa, reader) catch |err| {
-                    log.err("error processing CallShareBegin: {t}", .{err});
-                };
-            },
-            .CallShareWatch => {
-                client.callShareWatchRequest(io, gpa, reader) catch |err| {
-                    log.err("error processing CallShareWatch: {t}", .{err});
-                };
-            },
-            .CallShareEnd => {
-                client.callShareEndRequest(io, gpa, reader) catch |err| {
-                    log.err("error processing CallShareEnd: {t}", .{err});
-                };
-            },
-            .CallLeave => {
-                client.callLeaveRequest(io, gpa, reader) catch |err| {
-                    log.err("error processing CallLeave: {t}", .{err});
-                };
-            },
-            .ChatTypingNotify => {
-                client.chatTypingNotifyRequest(io, gpa, reader) catch |err| {
-                    log.err("error processing ChatMessageTyping: {t}", .{err});
-                };
-            },
-            .ChatMessageSend => {
-                client.chatMessageSendRequest(io, gpa, reader) catch |err| {
-                    log.err("error processing ChatMessageSend: {t}", .{err});
-                };
-            },
-            .ChatHistoryGet => {
-                client.chatHistoryGet(io, gpa, reader) catch |err| {
-                    log.err("error processing ChatMessageSend: {t}", .{err});
-                };
-            },
-            .ChannelCreate => {
-                client.channelCreate(io, gpa, reader) catch |err| {
-                    log.err("error processing ChannelCreate: {t}", .{err});
-                };
-            },
-            .SearchMessages => {
-                client.searchMessages(io, gpa, reader) catch |err| {
-                    log.err("error processing SearchMessages: {t}", .{err});
-                };
-            },
-            .SignUp => @panic("TODO"),
-            .InviteInfo => @panic("TODO"),
-        }
+            .call_join => |*cj| client.callJoinRequest(io, gpa, cj),
+            .call_update => |*cu| client.callUpdateRequest(io, gpa, cu),
+            .call_share_begin => |*csb| client.callShareBeginRequest(io, gpa, csb),
+            .call_share_watch => |*csw| client.callShareWatchRequest(io, gpa, csw),
+            .call_share_end => |*cse| client.callShareEndRequest(io, gpa, cse),
+            .call_leave => client.callLeaveRequest(io, gpa),
+            .chat_typing_notify => |*ctn| client.chatTypingNotifyRequest(io, gpa, ctn),
+            .chat_message_send => |*cms| client.chatMessageSendRequest(io, gpa, cms),
+            .chat_history_get => |*chg| client.chatHistoryGet(io, gpa, chg),
+            .channel_create => |*cc| client.channelCreate(io, gpa, cc),
+            .search_messages => |*sm| client.searchMessages(io, gpa, sm),
+            .sign_up => @panic("TODO"),
+            .invite_info => @panic("TODO"),
+        };
+        packet_result catch |err| {
+            log.err("error processing {t} packet: {t}", .{ packet, err });
+        };
     }
 }
 
@@ -376,8 +367,11 @@ fn runClientTcpWrite(io: Io, gpa: Allocator, client: *Client) !void {
 
     const writer = &client.tcp.writer_state.interface;
     while (true) {
-        var msgbuf: [64]*TcpMessage = undefined;
+        var msgbuf: [64][]const u8 = undefined;
         const messages = msgbuf[0..try client.tcp.queue.get(io, &msgbuf, 1)];
+        defer {
+            for (messages) |msg| gpa.free(msg);
+        }
         log.debug("tcp write got {} messages to send", .{messages.len});
         if (options.slow) {
             for (messages) |m| {
@@ -386,15 +380,9 @@ fn runClientTcpWrite(io: Io, gpa: Allocator, client: *Client) !void {
                 try writer.flush();
             }
         } else {
-            // TODO: remove this step if we ever get Io.MultiQueue
-            var outbuf: [64][]const u8 = undefined;
-            for (messages, outbuf[0..messages.len]) |m, *b| {
-                b.* = m.bytes;
-            }
-            try writer.writeVecAll(outbuf[0..messages.len]);
+            try writer.writeVecAll(messages);
             try writer.flush();
         }
-        for (messages) |msg| msg.destroy(gpa);
     }
 }
 
@@ -404,9 +392,9 @@ const PendingUdpPacket = struct {
     dest: Destination,
 
     const Destination = struct {
-        room: awebo.Channel.Id,
-        exclude: ?awebo.protocol.client.Id,
-        only_watching: ?awebo.protocol.media.StreamId,
+        room: proto.channel.Id,
+        exclude: ?proto.client.Id,
+        only_watching: ?proto.media.StreamId,
     };
 };
 
@@ -458,7 +446,7 @@ fn processUdpPacket(
         return null;
     }
 
-    var header, const body = media.Header.parse(packet.data) orelse {
+    var header, const body = proto.media.Header.parse(packet.data) orelse {
         server_log.debug("not enough bytes to parse Header, ignoring", .{});
         return null;
     };
@@ -474,7 +462,7 @@ fn processUdpPacket(
             return null;
         }
 
-        const os = media.OpenPath.parse(body) orelse {
+        const os = proto.media.OpenPath.parse(body) orelse {
             server_log.debug("bad OpenStream packet, ignoring", .{});
             return null;
         };
@@ -502,25 +490,18 @@ fn processUdpPacket(
 
         state.setUdp(gpa, client, packet.from);
 
-        {
-            server_log.debug("CU JOIN = {}", .{client.authenticated.?});
-            const cu: awebo.protocol.server.CallersUpdate = .{
-                .id = client.authenticated.?,
-                .action = .{
-                    .join = .{
-                        .voice = client.voice.?.id,
-                        .muted = false,
-                        .muted_server = false,
-                        .deafened = false,
-                    },
-                },
-            };
+        server_log.debug("CU JOIN = {}", .{client.authenticated.?});
 
-            const msg = cu.serializeAlloc(gpa) catch unreachable;
-            errdefer gpa.free(msg);
+        state.tcpBroadcast(io, gpa, &.{.{ .callers_update = .{
+            .id = client.authenticated.?,
+            .action = .{ .join = .{
+                .voice = client.voice.?.id,
+                .muted = false,
+                .muted_server = false,
+                .deafened = false,
+            } },
+        } }});
 
-            state.tcpBroadcast(io, gpa, msg);
-        }
         return null;
     }
 
@@ -536,9 +517,9 @@ fn processUdpPacket(
     };
 
     // Make sure the client doesn't spoof the sender id
-    // sender.udp.?.last_msg_ms = state.id.new();
+    // sender.udp.?.last_msg_ms = state.id.new(u64);
     header.stream_id.client_id = sender.authenticated.?;
-    media.write.packedStruct(media.Header, packet.data.ptr, header);
+    proto.media.write.packedStruct(proto.media.Header, packet.data.ptr, header);
 
     if ((header.sequence >> 31) > 0) {
         server_log.debug("client sent a sequence id > maxint/2, disconnecting", .{});
@@ -550,7 +531,7 @@ fn processUdpPacket(
     switch (header.stream_id.kind) {
         else => unreachable,
         .voice => {
-            const voice, _ = awebo.protocol.media.Voice.parse(body) orelse return null;
+            const voice, _ = proto.media.Voice.parse(body) orelse return null;
             server_log.debug("Voice({f} seq: {} restart: {})", .{
                 header.stream_id.client_id,
                 header.sequence,
@@ -567,7 +548,7 @@ fn processUdpPacket(
                 return null;
             }
 
-            const screen, _ = awebo.protocol.media.Video.parse(body) orelse return null;
+            const screen, _ = proto.media.Video.parse(body) orelse return null;
             server_log.debug("Screen({f} seq: {} chunk: [{}/{}]{s})", .{
                 header.stream_id.client_id,
                 header.sequence,
@@ -586,7 +567,7 @@ fn processUdpPacket(
                 return null;
             }
 
-            const camera, _ = awebo.protocol.media.Video.parse(body) orelse return null;
+            const camera, _ = proto.media.Video.parse(body) orelse return null;
             server_log.debug("Camera({f} seq: {} chunk: [{}/{}]{s})", .{
                 header.stream_id.client_id,
                 header.sequence,
@@ -688,7 +669,7 @@ fn broadcastUdpPacket(
         });
 
         if (packet_dest.only_watching) |stream_id| {
-            if (!caller_state.watching.map.contains(stream_id)) continue;
+            if (!caller_state.watching.contains(stream_id)) continue;
         }
 
         if (packet_dest.exclude) |exclude_client_id| {
@@ -742,29 +723,6 @@ fn broadcastUdpPacket(
     return next_send_timestamp;
 }
 
-const TcpMessage = struct {
-    refs: std.atomic.Value(usize),
-    bytes: []const u8,
-
-    pub fn create(gpa: Allocator, bytes: []const u8, initial: usize) *TcpMessage {
-        const t = gpa.create(TcpMessage) catch oom();
-        t.* = .{ .bytes = bytes, .refs = .init(initial) };
-        return t;
-    }
-
-    // pub fn increment(t: *TcpMessage) void {
-    //     assert(0 != t.refs.fetchAdd(1, .acq_rel));
-    // }
-
-    pub fn destroy(t: *TcpMessage, gpa: Allocator) void {
-        if (0 == t.refs.fetchSub(1, .acq_rel)) {
-            gpa.free(t.bytes);
-            t.* = undefined;
-            gpa.destroy(t);
-        }
-    }
-};
-
 const Client = struct {
     tcp: struct {
         connected_at: i96,
@@ -772,12 +730,12 @@ const Client = struct {
         reader_state: Io.net.Stream.Reader = undefined,
         writer_state: Io.net.Stream.Writer = undefined,
         /// Queue of messages to be sent to the client
-        queue: Io.Queue(*TcpMessage),
+        queue: Io.Queue([]const u8),
     },
 
-    authenticated: ?awebo.protocol.client.Id = null,
+    authenticated: ?proto.client.Id = null,
     voice: ?struct {
-        id: awebo.Channel.Id,
+        id: proto.channel.Id,
         nonce: u64,
     } = null,
 
@@ -790,6 +748,26 @@ const Client = struct {
     prev: ?*Client = null,
 
     pub const Id = u64;
+
+    fn queueTcpPackets(client: *Client, io: Io, gpa: Allocator, packets: []const proto.server.Packet) Io.Cancelable!void {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+
+        for (packets) |*packet| {
+            packet.write(&aw.writer) catch |err| switch (err) {
+                error.WriteFailed => oom(),
+                error.SliceTooBig => @panic("tried to serialize invalid packet"),
+            };
+        }
+
+        const tcp_bytes = aw.toOwnedSlice() catch |err| switch (err) {
+            error.OutOfMemory => oom(),
+        };
+        client.tcp.queue.putOne(io, tcp_bytes) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            error.Closed => unreachable, // we never close this queue
+        };
+    }
 
     /// Clean up all references to this client and deinit it
     fn deinit(client: *Client, io: Io, gpa: Allocator, state: *State) void {
@@ -819,26 +797,21 @@ const Client = struct {
         client.tcp.stream.close(io);
     }
 
-    fn authenticateRequest(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
+    fn authenticateRequest(client: *Client, io: Io, gpa: Allocator, cmd: *const proto.client.Authenticate) !void {
         const log = client.scopedLog();
 
         const locked = lockState(io);
         defer locked.unlock(io);
         const state = locked.state;
 
-        const cmd = try awebo.protocol.client.Authenticate.deserializeAlloc(gpa, reader);
-        defer cmd.deinit(gpa);
-
         const user = getUserByLogin(io, gpa, cmd.method.login.username, cmd.method.login.password) catch |err| switch (err) {
             error.NotFound, error.Password => {
                 log.debug("failed auth attempt for user '{s}': {t}", .{ cmd.method.login.username, err });
-                const reply: awebo.protocol.server.AuthenticateReply = .{
+                const w = &client.tcp.writer_state.interface;
+                try proto.server.Packet.write(.{ .authenticate_reply = .{
                     .protocol_version = 1,
                     .result = .{ .unauthorized = .{ .code = .invalid_credentials } },
-                };
-
-                const w = &client.tcp.writer_state.interface;
-                try reply.serialize(w);
+                } }, w);
                 try w.flush();
                 return error.Authentication;
             },
@@ -848,13 +821,11 @@ const Client = struct {
         const can_auth = serverPermission(&user, .authenticate);
         if (!can_auth) {
             log.debug("no auth permission for user '{s}'", .{cmd.method.login.username});
-            const reply: awebo.protocol.server.AuthenticateReply = .{
+            const w = &client.tcp.writer_state.interface;
+            try proto.server.Packet.write(.{ .authenticate_reply = .{
                 .protocol_version = 1,
                 .result = .{ .unauthorized = .{ .code = .banned_user } },
-            };
-
-            const w = &client.tcp.writer_state.interface;
-            try reply.serialize(w);
+            } }, w);
             try w.flush();
             return error.Authentication;
         }
@@ -862,7 +833,7 @@ const Client = struct {
         try state.host.users.set(gpa, user);
 
         log.debug("client authenticated successfully as '{s}'", .{user.handle});
-        const client_id: awebo.protocol.client.Id = .{
+        const client_id: proto.client.Id = .{
             .user_id = user.id,
             .slot = 0, // Temporary hack
         };
@@ -878,23 +849,24 @@ const Client = struct {
         state.clients.tcp_index.putNoClobber(gpa, client_id, client) catch @panic("oom");
         errdefer assert(state.clients.tcp_index.remove(client_id));
 
-        const reply: awebo.protocol.server.AuthenticateReply = .{
-            .protocol_version = 1,
-            .result = .authorized,
-        };
-        const auth_bytes = try reply.serializeAlloc(gpa);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
 
-        const hs = try state.host.computeDelta(gpa, &state.clients, client_id, cmd.max_uid, state.id.last);
-        const bytes = try hs.serializeAlloc(gpa);
-        errdefer gpa.free(bytes);
+        const hs = try state.host.computeDelta(
+            arena.allocator(),
+            &state.clients,
+            client_id,
+            cmd.max_uid,
+            state.id.last,
+        );
 
-        // This is very wasteful, we could avoid this allocating by sneaking
-        // refcounting into the message bytes themselves.
-        const auth_msg: *TcpMessage = .create(gpa, auth_bytes, 1);
-        const host_sync_msg: *TcpMessage = .create(gpa, bytes, 1);
-
-        // order matters, we first confirm the auth request and second send the host sync data
-        try client.tcp.queue.putAll(io, &.{ auth_msg, host_sync_msg });
+        try client.queueTcpPackets(io, gpa, &.{
+            .{ .authenticate_reply = .{
+                .protocol_version = 1,
+                .result = .authorized,
+            } },
+            .{ .host_sync = hs },
+        });
     }
 
     fn bufferIndex(deque: *const std.Deque(awebo.Message), index: usize) usize {
@@ -908,8 +880,7 @@ const Client = struct {
         }
     }
 
-    fn channelCreate(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
-        const cc = try awebo.protocol.client.ChannelCreate.deserializeAlloc(gpa, reader);
+    fn channelCreate(client: *Client, io: Io, gpa: Allocator, cc: *const proto.client.ChannelCreate) !void {
         assert(cc.kind == .chat);
 
         const locked = lockState(io);
@@ -917,15 +888,15 @@ const Client = struct {
         const state = locked.state;
 
         if (state.host.channels.name(cc.name) != null) {
-            const ccr = cc.reply(.name_taken);
-            const bytes = try ccr.serializeAlloc(gpa);
-            errdefer gpa.free(bytes);
-            const msg: *TcpMessage = .create(gpa, bytes, 1);
-            try client.tcp.queue.putOne(io, msg);
+            try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+                .request_tag = .channel_create,
+                .origin = cc.origin,
+                .result = .{ .err = .{ .code = @backingInt(proto.client.ChannelCreate.Error.name_taken) } },
+            } }});
             return;
         }
 
-        const uid = state.id.new();
+        const uid = state.id.new(proto.Uid);
         const channel_id = cqs.insert_channel.runReturning(@src(), db, .id, .{
             .update_uid = uid,
             .sort = 0,
@@ -939,43 +910,35 @@ const Client = struct {
             .update_uid = uid,
             .name = cc.name,
             .kind = switch (cc.kind) {
-                inline else => |tag| @unionInit(
-                    awebo.Channel.Kind,
-                    @tagName(tag),
-                    .{},
-                ),
+                .chat => .{ .chat = .{} },
+                .voice => .{ .voice = .{} },
             },
             .privacy = .private,
         };
 
         try state.host.channels.set(gpa, channel);
 
-        {
-            const ccr = cc.reply(.ok);
-            const bytes = try ccr.serializeAlloc(gpa);
-            errdefer gpa.free(bytes);
+        try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+            .request_tag = .channel_create,
+            .origin = cc.origin,
+            .result = .ok,
+        } }});
 
-            const msg: *TcpMessage = .create(gpa, bytes, 1);
-            try client.tcp.queue.putOne(io, msg);
-        }
-
-        {
-            const cu: awebo.protocol.server.ChannelsUpdate = .{
-                .op = .create,
-                .channels = &.{channel},
-            };
-
-            const bytes = try cu.serializeAlloc(gpa);
-            errdefer gpa.free(bytes);
-            const msg: *TcpMessage = .create(gpa, bytes, 1);
-            try client.tcp.queue.putOne(io, msg);
-        }
+        try client.queueTcpPackets(io, gpa, &.{.{ .channels_update = .{
+            .op = .create,
+            .channels = &.{.{
+                .id = channel.id,
+                .update_uid = channel.update_uid,
+                .name = channel.name,
+                .privacy = channel.privacy,
+                .kind = channel.kind,
+            }},
+        } }});
     }
 
-    fn callJoinRequest(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
+    fn callJoinRequest(client: *Client, io: Io, gpa: Allocator, cmd: *const proto.client.CallJoin) !void {
         const log = client.scopedLog();
 
-        const cmd = try awebo.protocol.client.CallJoin.deserialize(reader);
         // TODO: decide if we should noop when old_voice == new voice
         {
             const locked = lockState(io);
@@ -990,16 +953,12 @@ const Client = struct {
 
                 limiter.takeToken(io, .user_action) catch {
                     log.debug("user {} exceeded user action limit", .{client.authenticated.?});
-                    const fail: awebo.protocol.server.ClientRequestReply = .{
+                    try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+                        .request_tag = .call_join,
                         .origin = cmd.origin,
-                        .reply_marker = awebo.protocol.client.CallJoin.marker,
                         .result = .rate_limit,
-                    };
-
-                    const bytes = try fail.serializeAlloc(gpa);
-
-                    const msg: *TcpMessage = .create(gpa, bytes, 1);
-                    try client.tcp.queue.putOne(io, msg);
+                    } }});
+                    return;
                 };
             }
 
@@ -1027,26 +986,23 @@ const Client = struct {
 
             try gop.value_ptr.put(gpa, client, .{
                 .muted = cmd.muted,
+                .muted_server = false,
                 .deafened = cmd.deafened,
+                .watching = .empty,
+                .share = .{ .screen = null, .camera = null },
             });
         }
 
-        const mcd: awebo.protocol.server.MediaConnectionDetails = .{
-            .voice = cmd.voice,
-            .nonce = 12345, // number chosen by me, guaranteed to be random!
-        };
-        const bytes = try mcd.serializeAlloc(gpa);
-        errdefer gpa.free(bytes);
-
-        const msg: *TcpMessage = .create(gpa, bytes, 1);
-
-        try client.tcp.queue.putOne(io, msg);
+        try client.queueTcpPackets(io, gpa, &.{.{
+            .media_connection_details = .{
+                .voice = cmd.voice,
+                .nonce = 12345, // number chosen by me, guaranteed to be random!
+            },
+        }});
     }
 
-    fn callUpdateRequest(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
+    fn callUpdateRequest(client: *Client, io: Io, gpa: Allocator, cmd: *const proto.client.CallUpdate) !void {
         const log = client.scopedLog();
-
-        const cmd = try awebo.protocol.client.CallUpdate.deserialize(reader);
 
         {
             const locked = lockState(io);
@@ -1061,16 +1017,12 @@ const Client = struct {
 
                 limiter.takeToken(io, .user_action) catch {
                     log.debug("user {} exceeded user action limit", .{client.authenticated.?});
-                    const fail: awebo.protocol.server.ClientRequestReply = .{
+                    try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+                        .request_tag = .call_update,
                         .origin = 0,
-                        .reply_marker = awebo.protocol.client.CallUpdate.marker,
                         .result = .rate_limit,
-                    };
-
-                    const bytes = try fail.serializeAlloc(gpa);
-
-                    const msg: *TcpMessage = .create(gpa, bytes, 1);
-                    try client.tcp.queue.putOne(io, msg);
+                    } }});
+                    return;
                 };
             }
 
@@ -1091,26 +1043,20 @@ const Client = struct {
             caller_state.muted = cmd.muted;
             caller_state.deafened = cmd.deafened;
 
-            const cu: awebo.protocol.server.CallersUpdate = .{
+            state.tcpBroadcast(io, gpa, &.{.{ .callers_update = .{
                 .id = client.authenticated.?,
-                .action = .{
-                    .audio = .{
-                        .muted = cmd.muted,
-                        .muted_server = caller_state.muted_server,
-                        .deafened = cmd.deafened,
-                    },
-                },
-            };
-
-            const bytes = cu.serializeAlloc(gpa) catch @panic("oom");
-            state.tcpBroadcast(io, gpa, bytes);
+                .action = .{ .audio = .{
+                    .muted = cmd.muted,
+                    .muted_server = caller_state.muted_server,
+                    .deafened = cmd.deafened,
+                } },
+            } }});
         }
     }
 
-    fn callShareBeginRequest(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
+    fn callShareBeginRequest(client: *Client, io: Io, gpa: Allocator, cmd: *const proto.client.CallShareBegin) !void {
         const log = client.scopedLog();
 
-        const cmd = try awebo.protocol.client.CallShareBegin.deserialize(reader);
         log.debug("share begin request: {}", .{cmd});
 
         {
@@ -1126,16 +1072,12 @@ const Client = struct {
 
                 limiter.takeToken(io, .user_action) catch {
                     log.debug("user {} exceeded user action limit", .{client.authenticated.?});
-                    const fail: awebo.protocol.server.ClientRequestReply = .{
+                    try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+                        .request_tag = .call_share_begin,
                         .origin = cmd.origin,
-                        .reply_marker = awebo.protocol.client.CallShareBegin.marker,
                         .result = .rate_limit,
-                    };
-
-                    const bytes = try fail.serializeAlloc(gpa);
-
-                    const msg: *TcpMessage = .create(gpa, bytes, 1);
-                    try client.tcp.queue.putOne(io, msg);
+                    } }});
+                    return;
                 };
             }
 
@@ -1166,7 +1108,7 @@ const Client = struct {
                         client.deinit(io, gpa, state);
                         return;
                     }
-                    caller_state.share.screen = .{ .format = cmd.format };
+                    caller_state.share.screen = cmd.format;
                 },
                 .camera => {
                     if (caller_state.share.camera != null) {
@@ -1178,29 +1120,22 @@ const Client = struct {
                 },
             }
 
-            const cu: awebo.protocol.server.CallersUpdate = .{
+            state.tcpBroadcast(io, gpa, &.{.{ .callers_update = .{
                 .id = client.authenticated.?,
-                .action = .{
-                    .share_begin = .{
-                        .kind = switch (cmd.kind) {
-                            .camera => .camera,
-                            .screen => .screen,
-                            else => unreachable,
-                        },
-                        .format = cmd.format,
+                .action = .{ .share_begin = .{
+                    .kind = switch (cmd.kind) {
+                        .camera => .camera,
+                        .screen => .screen,
+                        else => unreachable,
                     },
-                },
-            };
-
-            const bytes = cu.serializeAlloc(gpa) catch @panic("oom");
-            state.tcpBroadcast(io, gpa, bytes);
+                    .format = cmd.format,
+                } },
+            } }});
         }
     }
 
-    fn callShareWatchRequest(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
+    fn callShareWatchRequest(client: *Client, io: Io, gpa: Allocator, cmd: *const proto.client.CallShareWatch) !void {
         const log = client.scopedLog();
-
-        const cmd = try awebo.protocol.client.CallShareWatch.deserialize(reader);
 
         {
             const locked = lockState(io);
@@ -1215,16 +1150,12 @@ const Client = struct {
 
                 limiter.takeToken(io, .user_action) catch {
                     log.debug("user {} exceeded user action limit", .{client.authenticated.?});
-                    const fail: awebo.protocol.server.ClientRequestReply = .{
+                    try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+                        .request_tag = .call_share_watch,
                         .origin = cmd.origin,
-                        .reply_marker = awebo.protocol.client.CallShareWatch.marker,
                         .result = .rate_limit,
-                    };
-
-                    const bytes = try fail.serializeAlloc(gpa);
-
-                    const msg: *TcpMessage = .create(gpa, bytes, 1);
-                    try client.tcp.queue.putOne(io, msg);
+                    } }});
+                    return;
                 };
             }
 
@@ -1252,7 +1183,7 @@ const Client = struct {
                 .camera => {
                     switch (cmd.action) {
                         .join => {
-                            if (caller_state.watching.map.contains(cmd.stream)) {
+                            if (caller_state.watching.contains(cmd.stream)) {
                                 log.debug("client trying to join a stream that it's already watching'", .{});
                                 client.deinit(io, gpa, state);
                                 return;
@@ -1273,10 +1204,10 @@ const Client = struct {
                                 return;
                             }
 
-                            try caller_state.watching.map.put(gpa, cmd.stream, {});
+                            try caller_state.watching.put(gpa, cmd.stream, {});
                         },
                         .leave => {
-                            if (!caller_state.watching.map.contains(cmd.stream)) {
+                            if (!caller_state.watching.contains(cmd.stream)) {
                                 log.debug("client trying to leave a stream that it's not watching'", .{});
                                 client.deinit(io, gpa, state);
                                 return;
@@ -1297,61 +1228,29 @@ const Client = struct {
                                 return;
                             }
 
-                            assert(caller_state.watching.map.swapRemove(cmd.stream));
+                            assert(caller_state.watching.swapRemove(cmd.stream));
                         },
                     }
                 },
                 .screen => {
                     switch (cmd.action) {
                         .join => {
-                            if (caller_state.watching.map.contains(cmd.stream)) {
+                            if (caller_state.watching.contains(cmd.stream)) {
                                 log.debug("client trying to join a stream that it's already watching'", .{});
                                 client.deinit(io, gpa, state);
                                 return;
                             }
 
-                            const streamer_client = state.clients.tcp_index.get(cmd.stream.client_id) orelse {
-                                log.debug("client trying to join a stream of a disconnected user", .{});
-                                return;
-                            };
-
-                            const streamer_state = room.getPtr(streamer_client) orelse {
-                                log.debug("client tried to watch a stream for a user that is not in the call", .{});
-                                return;
-                            };
-
-                            const screen = &(streamer_state.share.screen orelse {
-                                log.debug("client tried to watch a stream that doesn't exist'", .{});
-                                return;
-                            });
-
-                            try screen.viewers.map.put(gpa, client.authenticated.?, {});
-                            try caller_state.watching.map.put(gpa, cmd.stream, {});
+                            try caller_state.watching.put(gpa, cmd.stream, {});
                         },
                         .leave => {
-                            if (!caller_state.watching.map.contains(cmd.stream)) {
+                            if (!caller_state.watching.contains(cmd.stream)) {
                                 log.debug("client trying to leave a stream that it's not watching'", .{});
                                 client.deinit(io, gpa, state);
                                 return;
                             }
 
-                            const streamer_client = state.clients.tcp_index.get(cmd.stream.client_id) orelse {
-                                log.debug("client trying to leave a stream of a disconnected user", .{});
-                                return;
-                            };
-
-                            const streamer_state = room.getPtr(streamer_client) orelse {
-                                log.debug("client tried to leave a stream for a user that is not in the call", .{});
-                                return;
-                            };
-
-                            const screen = &(streamer_state.share.screen orelse {
-                                log.debug("client tried to leave a stream that doesn't exist'", .{});
-                                return;
-                            });
-
-                            assert(screen.viewers.map.swapRemove(client.authenticated.?));
-                            assert(caller_state.watching.map.swapRemove(cmd.stream));
+                            assert(caller_state.watching.swapRemove(cmd.stream));
                         },
                     }
                 },
@@ -1359,31 +1258,22 @@ const Client = struct {
 
             if (cmd.stream.kind == .camera) return;
 
-            const cu: awebo.protocol.server.CallersUpdate = .{
+            state.tcpBroadcast(io, gpa, &.{.{ .callers_update = .{
                 .id = client.authenticated.?,
                 .action = switch (cmd.action) {
-                    .join => .{
-                        .share_watch_join = .{
-                            .stream = cmd.stream,
-                        },
-                    },
-                    .leave => .{
-                        .share_watch_leave = .{
-                            .stream = cmd.stream,
-                        },
-                    },
+                    .join => .{ .share_watch_join = .{
+                        .stream = cmd.stream,
+                    } },
+                    .leave => .{ .share_watch_leave = .{
+                        .stream = cmd.stream,
+                    } },
                 },
-            };
-
-            const bytes = cu.serializeAlloc(gpa) catch @panic("oom");
-            state.tcpBroadcast(io, gpa, bytes);
+            } }});
         }
     }
 
-    fn callShareEndRequest(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
+    fn callShareEndRequest(client: *Client, io: Io, gpa: Allocator, cmd: *const proto.client.CallShareEnd) !void {
         const log = client.scopedLog();
-
-        const cmd = try awebo.protocol.client.CallShareEnd.deserialize(reader);
 
         {
             const locked = lockState(io);
@@ -1398,16 +1288,12 @@ const Client = struct {
 
                 limiter.takeToken(io, .user_action) catch {
                     log.debug("user {} exceeded user action limit", .{client.authenticated.?});
-                    const fail: awebo.protocol.server.ClientRequestReply = .{
+                    try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+                        .request_tag = .call_share_end,
                         .origin = 0,
-                        .reply_marker = awebo.protocol.client.CallShareEnd.marker,
                         .result = .rate_limit,
-                    };
-
-                    const bytes = try fail.serializeAlloc(gpa);
-
-                    const msg: *TcpMessage = .create(gpa, bytes, 1);
-                    try client.tcp.queue.putOne(io, msg);
+                    } }});
+                    return;
                 };
             }
 
@@ -1428,22 +1314,20 @@ const Client = struct {
 
             switch (cmd.kind) {
                 .screen => {
-                    if (caller_state.share.screen) |*screen| {
-                        screen.deinit(gpa);
-                        caller_state.share.screen = null;
-                        for (room.values()) |*viewer_state| {
-                            _ = viewer_state.watching.map.swapRemove(.{
-                                .client_id = client.authenticated.?,
-                                .kind = .screen,
-                            });
-                        }
-                    } else return; // nooop
+                    if (caller_state.share.screen == null) return; // noop
+                    caller_state.share.screen = null;
+                    for (room.values()) |*viewer_state| {
+                        _ = viewer_state.watching.swapRemove(.{
+                            .client_id = client.authenticated.?,
+                            .kind = .screen,
+                        });
+                    }
                 },
                 .camera => {
-                    if (caller_state.share.camera == null) return; //noop
+                    if (caller_state.share.camera == null) return; // noop
                     caller_state.share.camera = null;
                     for (room.values()) |*viewer_state| {
-                        _ = viewer_state.watching.map.swapRemove(.{
+                        _ = viewer_state.watching.swapRemove(.{
                             .client_id = client.authenticated.?,
                             .kind = .camera,
                         });
@@ -1451,25 +1335,19 @@ const Client = struct {
                 },
             }
 
-            const cu: awebo.protocol.server.CallersUpdate = .{
+            state.tcpBroadcast(io, gpa, &.{.{ .callers_update = .{
                 .id = client.authenticated.?,
-                .action = .{
-                    .share_end = switch (cmd.kind) {
-                        .screen => .screen,
-                        .camera => .camera,
-                    },
-                },
-            };
-
-            const bytes = cu.serializeAlloc(gpa) catch @panic("oom");
-            state.tcpBroadcast(io, gpa, bytes);
+                .action = .{ .share_end = switch (cmd.kind) {
+                    .screen => .screen,
+                    .camera => .camera,
+                } },
+            } }});
         }
     }
 
-    fn callLeaveRequest(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
+    fn callLeaveRequest(client: *Client, io: Io, gpa: Allocator) !void {
         const log = client.scopedLog();
 
-        _ = try awebo.protocol.client.CallLeave.deserialize(reader);
         {
             const locked = lockState(io);
             defer locked.unlock(io);
@@ -1487,24 +1365,19 @@ const Client = struct {
 
                 limiter.takeToken(io, .user_action) catch {
                     log.debug("user {} exceeded user action limit", .{client.authenticated.?});
-                    const fail: awebo.protocol.server.ClientRequestReply = .{
+                    try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+                        .request_tag = .call_join,
                         .origin = 0,
-                        .reply_marker = awebo.protocol.client.CallJoin.marker,
                         .result = .rate_limit,
-                    };
-
-                    const bytes = try fail.serializeAlloc(gpa);
-
-                    const msg: *TcpMessage = .create(gpa, bytes, 1);
-                    try client.tcp.queue.putOne(io, msg);
+                    } }});
+                    return;
                 };
             }
         }
     }
 
-    fn chatTypingNotifyRequest(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
+    fn chatTypingNotifyRequest(client: *Client, io: Io, gpa: Allocator, ctn: *const proto.client.ChatTypingNotify) !void {
         const log = client.scopedLog();
-        const ctn = try awebo.protocol.client.ChatTypingNotify.deserialize(reader);
 
         const locked = lockState(io);
         defer locked.unlock(io);
@@ -1525,20 +1398,14 @@ const Client = struct {
             return;
         };
 
-        const ct: awebo.protocol.server.ChatTyping = .{
+        state.tcpBroadcast(io, gpa, &.{.{ .chat_typing = .{
             .uid = client.authenticated.?.user_id,
             .channel = channel.id,
-        };
-
-        const bytes = try ct.serializeAlloc(gpa);
-        errdefer gpa.free(bytes);
-
-        state.tcpBroadcast(io, gpa, bytes);
+        } }});
     }
 
-    fn chatMessageSendRequest(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
+    fn chatMessageSendRequest(client: *Client, io: Io, gpa: Allocator, cms: *const proto.client.ChatMessageSend) !void {
         const log = client.scopedLog();
-        const cms = try awebo.protocol.client.ChatMessageSend.deserializeAlloc(gpa, reader);
 
         const locked = lockState(io);
         defer locked.unlock(io);
@@ -1551,31 +1418,26 @@ const Client = struct {
 
         limiter.takeToken(io, .user_action) catch {
             log.debug("exceeded user action limit", .{});
-            const fail: awebo.protocol.server.ClientRequestReply = .{
+            try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+                .request_tag = .chat_message_send,
                 .origin = cms.origin,
-                .reply_marker = awebo.protocol.client.ChatMessageSend.marker,
                 .result = .rate_limit,
-            };
-
-            const bytes = try fail.serializeAlloc(gpa);
-            const msg: *TcpMessage = .create(gpa, bytes, 1);
-            try client.tcp.queue.putOne(io, msg);
+            } }});
             return;
         };
 
         const channel = state.host.channels.get(cms.channel) orelse {
             log.debug("unknown channel", .{});
-            const reply = cms.replyErr(.unknown_channel);
-            const bytes = try reply.serializeAlloc(gpa);
-            errdefer gpa.free(bytes);
-
-            const msg: *TcpMessage = .create(gpa, bytes, 1);
-            try client.tcp.queue.putOne(io, msg);
+            try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+                .request_tag = .chat_message_send,
+                .origin = cms.origin,
+                .result = .{ .err = .{ .code = @backingInt(proto.client.ChatMessageSend.Error.unknown_channel) } },
+            } }});
             return;
         };
 
         const new: awebo.Message = .{
-            .id = state.id.new(),
+            .id = state.id.new(proto.message.Id),
             .origin = cms.origin,
             .created = .now(io, state.host.epoch),
             .update_uid = null,
@@ -1597,23 +1459,23 @@ const Client = struct {
             .body = new.text,
         });
 
-        {
-            const cmn: awebo.protocol.server.ChatMessageNew = .{
-                .origin = cms.origin,
-                .channel = cms.channel,
-                .msg = new,
-            };
-
-            const bytes = try cmn.serializeAlloc(gpa);
-            errdefer gpa.free(bytes);
-
-            state.tcpBroadcast(io, gpa, bytes);
-        }
+        state.tcpBroadcast(io, gpa, &.{.{ .chat_message_new = .{
+            .origin = cms.origin,
+            .channel = cms.channel,
+            .msg = .{
+                .id = new.id,
+                .origin = new.origin,
+                .created = new.created,
+                .update_uid = new.update_uid,
+                .kind = new.kind.toProto().?,
+                .author = new.author,
+                .text = new.text,
+            },
+        } }});
     }
 
-    fn chatHistoryGet(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
+    fn chatHistoryGet(client: *Client, io: Io, gpa: Allocator, chg: *const proto.client.ChatHistoryGet) !void {
         const log = client.scopedLog();
-        const chg = try awebo.protocol.client.ChatHistoryGet.deserialize(reader);
 
         const locked = lockState(io);
         defer locked.unlock(io);
@@ -1626,25 +1488,21 @@ const Client = struct {
 
         limiter.takeToken(io, .user_action) catch {
             log.debug("exceeded user action limit", .{});
-            const fail: awebo.protocol.server.ClientRequestReply = .{
+            try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+                .request_tag = .chat_history_get,
                 .origin = chg.origin,
-                .reply_marker = awebo.protocol.client.ChatHistoryGet.marker,
                 .result = .rate_limit,
-            };
-
-            const bytes = try fail.serializeAlloc(gpa);
-            const msg: *TcpMessage = .create(gpa, bytes, 1);
-            try client.tcp.queue.putOne(io, msg);
+            } }});
             return;
         };
 
         const channel = state.host.channels.get(chg.chat_channel) orelse {
             log.debug("unknown channel", .{});
-            const reply = chg.replyErr(.unknown_channel);
-            const bytes = try reply.serializeAlloc(gpa);
-            errdefer gpa.free(bytes);
-            const msg: *TcpMessage = .create(gpa, bytes, 1);
-            try client.tcp.queue.putOne(io, msg);
+            try client.queueTcpPackets(io, gpa, &.{.{ .client_request_reply = .{
+                .request_tag = .chat_history_get,
+                .origin = chg.origin,
+                .result = .{ .err = .{ .code = @backingInt(proto.client.ChatHistoryGet.Error.unknown_channel) } },
+            } }});
             return;
         };
         _ = channel;
@@ -1652,12 +1510,12 @@ const Client = struct {
         switch (chg.direction) {
             .older => try chatHistoryGetInner(io, gpa, chg, client, qs.select_chat_history.run(@src(), db, .{
                 .channel = chg.chat_channel,
-                .below_uid = chg.from_uid,
+                .below_uid = @fromBackingInt(@backingInt(chg.from_uid) +| 1),
                 .limit = awebo.Channel.window_size,
             })),
             .newer => try chatHistoryGetInner(io, gpa, chg, client, qs.select_chat_present.run(@src(), db, .{
                 .channel = chg.chat_channel,
-                .above_uid = chg.from_uid,
+                .above_uid = @fromBackingInt(@backingInt(chg.from_uid) -| 1),
                 .limit = awebo.Channel.window_size,
             })),
         }
@@ -1666,12 +1524,12 @@ const Client = struct {
     fn chatHistoryGetInner(
         io: Io,
         gpa: Allocator,
-        chg: awebo.protocol.client.ChatHistoryGet,
+        chg: *const proto.client.ChatHistoryGet,
         client: *Client,
         outer_rs: anytype,
     ) !void {
         var rs = outer_rs;
-        var messages: std.ArrayList(awebo.Message) = .empty;
+        var messages: std.ArrayList(proto.message.Update) = .empty;
         defer {
             for (messages.items) |m| gpa.free(m.text);
             messages.deinit(gpa);
@@ -1683,34 +1541,25 @@ const Client = struct {
                 .origin = r.get(.origin),
                 .created = r.get(.created),
                 .update_uid = r.get(.update_uid),
-                .kind = r.get(.kind),
+                .kind = r.get(.kind).toProto().?,
                 .author = r.get(.author),
                 // TODO: we need protocol metaprogramming to skip this copy
                 .text = try r.text(gpa, .body),
             });
         }
 
-        const ch: awebo.protocol.server.ChatHistory = .{
+        try client.queueTcpPackets(io, gpa, &.{.{ .chat_history = .{
             .channel = chg.chat_channel,
             .origin = chg.origin,
             .history = messages.items,
-        };
-
-        const bytes = try ch.serializeAlloc(gpa);
-        errdefer gpa.free(bytes);
-
-        const msg: *TcpMessage = .create(gpa, bytes, 1);
-        try client.tcp.queue.putOne(io, msg);
+        } }});
     }
 
-    fn searchMessages(client: *Client, io: Io, gpa: Allocator, reader: *Io.Reader) !void {
-        const sm: awebo.protocol.client.SearchMessages = try .deserializeAlloc(gpa, reader);
-        defer sm.deinit(gpa);
-
+    fn searchMessages(client: *Client, io: Io, gpa: Allocator, sm: *const proto.client.SearchMessages) !void {
         const locked = lockState(io);
         defer locked.unlock(io);
 
-        var results: std.ArrayList(awebo.protocol.server.SearchMessagesReply.Result) = .empty;
+        var results: std.ArrayList(proto.server.SearchMessagesReply.Result) = .empty;
         defer results.deinit(gpa);
 
         var rows = qs.search_messages.run(@src(), db, .{
@@ -1732,12 +1581,10 @@ const Client = struct {
             };
         }
 
-        const reply = sm.reply(results.items);
-        const reply_bytes = try reply.serializeAlloc(gpa);
-        errdefer gpa.free(reply_bytes);
-
-        const msg: *TcpMessage = .create(gpa, reply_bytes, 1);
-        try client.tcp.queue.putOne(io, msg);
+        try client.queueTcpPackets(io, gpa, &.{.{ .search_messages_reply = .{
+            .origin = sm.origin,
+            .results = results.items,
+        } }});
     }
 
     /// Logger for user-specific operations.
@@ -1787,11 +1634,11 @@ var ___state: struct {
     settings: Settings = undefined,
     host: Host = .{},
     /// Per-user rate limiters, use User.Id to index into the array
-    client_limits: std.AutoHashMapUnmanaged(awebo.protocol.client.Id, RateLimiter) = .empty,
+    client_limits: std.AutoHashMapUnmanaged(proto.client.Id, RateLimiter) = .empty,
     clients: struct {
         head: ?*Client = null,
 
-        tcp_index: std.AutoHashMapUnmanaged(awebo.protocol.client.Id, *Client) = .{},
+        tcp_index: std.AutoHashMapUnmanaged(proto.client.Id, *Client) = .{},
 
         /// Clients gain a udp address when they connect to a call.
         udp_index: std.AutoHashMapUnmanaged(Io.net.IpAddress, *Client) = .{},
@@ -1799,7 +1646,7 @@ var ___state: struct {
         /// Clients that express an intent to be in a voice call.
         /// Not all clients listed here have a UDP address yet.
         voice_index: std.AutoHashMapUnmanaged(
-            awebo.Channel.Id,
+            proto.channel.Id,
             std.AutoArrayHashMapUnmanaged(*Client, awebo.Caller.State),
         ) = .{},
 
@@ -1874,11 +1721,8 @@ var ___state: struct {
                         .update_uid = r.get(.update_uid),
                         .privacy = r.get(.privacy),
                         .kind = switch (kind) {
-                            inline else => |tag| @unionInit(
-                                awebo.Channel.Kind,
-                                @tagName(tag),
-                                .{},
-                            ),
+                            .chat => .{ .chat = .{} },
+                            .voice => .{ .voice = .{} },
                         },
                     };
 
@@ -1940,7 +1784,7 @@ var ___state: struct {
 
         client.udp = .{
             .addr = addr,
-            .last_msg_ms = state.id.new(),
+            .last_msg_ms = state.id.new(u64),
         };
 
         server_log.debug("setting {f}", .{addr});
@@ -1958,18 +1802,11 @@ var ___state: struct {
         {
             var kv = room.fetchSwapRemove(client).?;
             kv.value.watching.deinit(gpa);
-            if (kv.value.share.screen) |*screen| {
-                screen.deinit(gpa);
-            }
             for (room.values()) |*cs| {
-                _ = cs.watching.map.swapRemove(.{
+                _ = cs.watching.swapRemove(.{
                     .client_id = client.authenticated.?,
                     .kind = .screen,
                 });
-
-                if (cs.share.screen) |*screen| {
-                    _ = screen.viewers.map.swapRemove(client.authenticated.?);
-                }
             }
         }
         if (room.count() == 0) {
@@ -1982,13 +1819,11 @@ var ___state: struct {
 
     fn removeUdp(state: *State, io: Io, gpa: Allocator, client: *Client) bool {
         server_log.debug("CU LEAVE = {}", .{client.authenticated.?});
-        const cu: awebo.protocol.server.CallersUpdate = .{
+
+        state.tcpBroadcast(io, gpa, &.{.{ .callers_update = .{
             .id = client.authenticated.?,
             .action = .leave,
-        };
-
-        const bytes = cu.serializeAlloc(gpa) catch @panic("oom");
-        state.tcpBroadcast(io, gpa, bytes);
+        } }});
 
         if (client.udp) |udp| {
             _ = state.clients.udp_index.remove(udp.addr);
@@ -1998,23 +1833,32 @@ var ___state: struct {
         return true;
     }
 
-    fn tcpBroadcast(state: *State, io: Io, gpa: Allocator, bytes: []const u8) void {
+    fn tcpBroadcast(state: *State, io: Io, gpa: Allocator, packets: []const proto.server.Packet) void {
         const count = state.clients.tcp_index.count();
-        if (count == 0) {
-            gpa.free(bytes);
-            return;
-        }
+        if (count == 0) return;
 
-        const msg: *TcpMessage = .create(gpa, bytes, count);
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+
+        for (packets) |*packet| {
+            packet.write(&aw.writer) catch |err| switch (err) {
+                error.WriteFailed => oom(),
+                error.SliceTooBig => @panic("tried to serialize invalid packet"),
+            };
+        }
 
         var i: usize = 0;
         var maybe_cur: ?*Client = state.clients.head;
-        while (maybe_cur) |cur| : (maybe_cur = cur.next) {
-            // TODO: this needs to be a tryPut + client disconnection if the queue is full
-            cur.tcp.queue.putOne(io, msg) catch @panic("TODO");
+        while (maybe_cur) |cur| : ({
+            maybe_cur = cur.next;
             i += 1;
+        }) {
+            const duped = gpa.dupe(u8, aw.written()) catch |err| switch (err) {
+                error.OutOfMemory => oom(),
+            };
+            // TODO: this needs to be a tryPut + client disconnection if the queue is full
+            cur.tcp.queue.putOne(io, duped) catch @panic("TODO");
         }
-
         assert(i == count);
     }
 } = .{};
@@ -2195,12 +2039,12 @@ pub const Queries = struct {
     , .{
         .kind = .row,
         .cols = struct {
-            id: awebo.User.Id,
-            created: awebo.Date,
+            id: proto.user.Id,
+            created: proto.Date,
             display_name: []const u8,
-            update_uid: u64,
-            power: awebo.User.Power,
-            invited_by: ?awebo.User.Id,
+            update_uid: proto.Uid,
+            power: proto.user.Power,
+            invited_by: ?proto.user.Id,
             avatar: []const u8,
         },
         .args = struct { handle: []const u8 },
@@ -2216,7 +2060,7 @@ pub const Queries = struct {
     //     .kind = .row,
     //     .cols = struct { value: bool },
     //     .args = struct {
-    //         user: awebo.User.Id,
+    //         user: proto.user.Id,
     //         kind: awebo.permissions.Kind,
     //         key: awebo.permissions.Server.Enum,
     //     },
@@ -2230,7 +2074,7 @@ pub const Queries = struct {
     //     .kind = .row,
     //     .cols = struct { value: bool },
     //     .args = struct {
-    //         user: awebo.User.Id,
+    //         user: proto.user.Id,
     //         kind: awebo.permissions.Kind,
     //         key: awebo.permissions.Server.Enum,
     //     },
@@ -2250,7 +2094,7 @@ pub const Queries = struct {
         .kind = .row,
         .cols = struct { value: bool },
         .args = struct {
-            user: awebo.User.Id,
+            user: proto.user.Id,
             kind: awebo.permissions.Kind,
             key: awebo.permissions.Server.Enum,
         },
@@ -2276,12 +2120,12 @@ pub const Queries = struct {
             query: []const u8,
         },
         .cols = struct {
-            channel: awebo.Channel.Id,
-            message_id: awebo.Message.Id,
+            channel: proto.channel.Id,
+            message_id: proto.message.Id,
             message_origin: u64,
-            message_created: awebo.Date,
-            message_update_uid: ?u64,
-            message_author: awebo.User.Id,
+            message_created: proto.Date,
+            message_update_uid: ?proto.Uid,
+            message_author: proto.user.Id,
             message_hl_text: []const u8,
         },
     }),

@@ -24,13 +24,9 @@ pub fn load(core: *Core) error{Failed}!void {
 
 pub fn loadImpl(core: *Core) error{OutOfMemory}!void {
     const io = core.io;
-    const gpa = core.gpa;
+    const arena = core.arena;
 
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-
-    const arena = arena_state.allocator();
-    const cfg_path = if (options.local_cache) ".awebo-config" else try std.fs.path.join(gpa, &.{
+    const cfg_path = if (options.local_cache) ".awebo-config" else try std.fs.path.join(arena, &.{
         folders.getPath(io, arena, core.environ, .local_configuration) catch @panic("oom") orelse blk: {
             log.err("known-folders failed to find the local config dir, defaulting to '.config/'", .{});
             break :blk ".config/";
@@ -67,20 +63,20 @@ pub fn loadImpl(core: *Core) error{OutOfMemory}!void {
             else => continue,
             .file => {
                 if (!std.mem.endsWith(u8, entry.name, ".awebo")) continue;
-                const value = dir.readFileAlloc(io, entry.name, gpa, .limited(1024 * 1024)) catch |err| {
+                const value = dir.readFileAlloc(io, entry.name, arena, .limited(1024 * 1024)) catch |err| {
                     log.debug("error accessing cfg file '{s}', ignoring: {s}", .{
                         entry.name, @errorName(err),
                     });
                     continue;
                 };
 
-                const key = try gpa.dupe(u8, entry.name[0 .. entry.name.len - ".awebo".len]);
-                try core.cfg.putNoClobber(gpa, key, value);
+                const key = try arena.dupe(u8, entry.name[0 .. entry.name.len - ".awebo".len]);
+                try core.cfg.putNoClobber(core.gpa, key, value);
             },
         }
     }
 
-    const cache_path = if (options.local_cache) ".awebo-cache" else try std.fs.path.join(gpa, &.{
+    const cache_path = if (options.local_cache) ".awebo-cache" else try std.fs.path.join(arena, &.{
         folders.getPath(io, arena, core.environ, .cache) catch @panic("oom") orelse blk: {
             log.err("known-folders failed to find the local cache dir, defaulting to '.cache/'", .{});
             break :blk ".cache/";
@@ -112,10 +108,6 @@ pub fn loadImpl(core: *Core) error{OutOfMemory}!void {
     };
     cache_dir = cache;
 
-    // `get` the "hosts" key instead of `fetchRemove`ing it, because although we don't need it
-    // anywhere else, we want the memory to stick around until `Core.deinit`. TODO: this is a bit
-    // janky, the correct solution would be for this (and a lot of other things!) to be thrown into
-    // a big arena which exists for the full lifetime of the `Core`.
     const hosts_val = core.cfg.get("hosts") orelse return;
     var it = std.mem.tokenizeScalar(u8, hosts_val, '\n');
     var idx: u32 = 1;
@@ -146,7 +138,7 @@ pub fn loadImpl(core: *Core) error{OutOfMemory}!void {
     }
 
     for (core.hosts.items.values()) |*h| {
-        try initHostDb(gpa, cache_path, h);
+        try initHostDb(core.gpa, cache_path, h);
     }
 }
 

@@ -1,15 +1,13 @@
-const context = @import("options").context;
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const awebo = @import("../../awebo.zig");
+const proto = @import("../proto.zig");
 
 pub const StreamId = packed struct(u32) {
-    client_id: awebo.protocol.client.Id,
+    client_id: proto.client.Id,
     kind: StreamKind,
 
-    pub const protocol = struct {};
     pub fn format(sid: StreamId, w: *Io.Writer) !void {
         try w.print("Stream({f}, {t})", .{ sid.client_id, sid.kind });
     }
@@ -30,19 +28,13 @@ pub const Format = struct {
         h264 = 0,
         hevc = 1,
         av1 = 2,
-
-        pub const protocol = struct {};
     };
-
-    pub const protocol = struct {};
 };
 
 pub const Config = struct {
     width: u16,
     height: u16,
     fps: u8,
-
-    pub const protocol = struct {};
 };
 
 /// Header attached to all UDP messages.
@@ -69,7 +61,7 @@ pub const Header = packed struct {
     sequence: u32,
 
     comptime {
-        std.debug.assert(@bitSizeOf(Header) == 64);
+        assert(@bitSizeOf(Header) == 64);
     }
 
     /// If there are not enough bytes to parse a Header,
@@ -123,7 +115,7 @@ pub const OpenPath = packed struct {
     }
 
     pub inline fn serialize(
-        client_id: awebo.protocol.client.Id,
+        client_id: proto.client.Id,
         nonce: u64,
     ) [@sizeOf(Header) + @sizeOf(OpenPath)]u8 {
         const header: Header = .{

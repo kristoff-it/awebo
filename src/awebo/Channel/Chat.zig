@@ -8,9 +8,7 @@ const options = @import("options");
 const Database = @import("../Database.zig");
 const Channel = @import("../Channel.zig");
 const Message = @import("../Message.zig");
-const User = @import("../User.zig");
-const proto = @import("../protocol.zig");
-const tpcSize = proto.tcpSize;
+const proto = @import("../../proto.zig");
 const Chat = @This();
 
 const log = std.log.scoped(.chat);
@@ -33,8 +31,6 @@ server: switch (context) {
     .server => .{},
 },
 
-pub const protocol = struct {};
-
 pub fn deinit(c: *Chat, gpa: std.mem.Allocator) void {
     switch (context) {
         .client => c.client.deinit(gpa),
@@ -44,10 +40,6 @@ pub fn deinit(c: *Chat, gpa: std.mem.Allocator) void {
 
 pub const ServerOnly = struct {
     messages: MessageWindow = .{},
-
-    pub const protocol = struct {
-        pub const skip = true;
-    };
 
     pub fn deinit(s: *ServerOnly, gpa: std.mem.Allocator) void {
         s.messages.deinit(gpa);
@@ -63,7 +55,7 @@ pub const ClientOnly = struct {
     /// channel. Used to restore scroll state when switching back.
     /// Defaults to maxint to guarantee that the query loads newest messages
     /// when showing the channel for the first time.
-    last_newest: Message.Id = std.math.maxInt(i64),
+    last_newest: proto.Uid = .max,
 
     state: enum {
         /// Not waiting for any message chunk to load
@@ -84,18 +76,11 @@ pub const ClientOnly = struct {
     /// Messages that we are in the process of sending (or that have failed)
     pending_messages: std.AutoArrayHashMapUnmanaged(
         proto.client.OriginId,
-        struct {
-            cms: proto.client.ChatMessageSend,
-            push_future: Io.Future(error{ Closed, Canceled }!void),
-        },
+        proto.client.ChatMessageSend,
     ) = .{},
 
     /// A FIFO hash set of users typing in this chat mapped to the time they started typing.
-    typing: std.AutoArrayHashMapUnmanaged(User.Id, u64) = .empty,
-
-    pub const protocol = struct {
-        pub const skip = true;
-    };
+    typing: std.AutoArrayHashMapUnmanaged(proto.user.Id, u64) = .empty,
 
     pub fn deinit(self: *ClientOnly, gpa: std.mem.Allocator) void {
         self.typing.deinit(gpa);
@@ -125,7 +110,7 @@ pub const MessageWindow = struct {
     len: @TypeOf(Channel.window_size) = 0,
 
     indexes: struct {
-        id: std.AutoHashMapUnmanaged(Message.Id, usize) = .empty,
+        id: std.AutoHashMapUnmanaged(proto.message.Id, usize) = .empty,
     } = .{},
 
     pub fn reset(mw: *MessageWindow, gpa: std.mem.Allocator) void {
@@ -139,7 +124,7 @@ pub const MessageWindow = struct {
     }
 
     pub fn pushOld(mw: *MessageWindow, gpa: Allocator, msg: Message) !void {
-        if (mw.latest()) |l| assert(l.id > msg.id);
+        if (mw.latest()) |l| assert(l.id.uid().compare(.gt, msg.id.uid()));
         const gop = try mw.indexes.id.getOrPut(gpa, msg.id);
         if (!gop.found_existing) {
             mw.tail -%= 1;
@@ -155,7 +140,7 @@ pub const MessageWindow = struct {
     }
 
     pub fn pushNew(mw: *MessageWindow, gpa: std.mem.Allocator, msg: Message) !void {
-        if (mw.latest()) |l| assert(l.id < msg.id);
+        if (mw.latest()) |l| assert(l.id.uid().compare(.lt, msg.id.uid()));
         const gop = try mw.indexes.id.getOrPut(gpa, msg.id);
         log.debug("buffer {} == {}", .{ msg.id, gop.found_existing });
         if (!gop.found_existing) {
@@ -173,21 +158,6 @@ pub const MessageWindow = struct {
         mw.buffer[idx] = msg;
         mw.len += 1;
         mw.tail = idx;
-
-        const gop = try mw.indexes.id.getOrPut(gpa, msg.id);
-        assert(!gop.found_existing);
-        gop.value_ptr.* = idx;
-    }
-
-    /// Asserts that mw.tail == 0 and mw.len < Channel.window_size.
-    /// Used by `protocol.deserialize` when we receive messages oldest-to-newest
-    /// from the server.
-    pub fn frontfill(mw: *MessageWindow, gpa: Allocator, msg: Message) !void {
-        assert(mw.tail == 0);
-        assert(mw.len < Channel.window_size);
-        const idx = mw.len;
-        mw.buffer[idx] = msg;
-        mw.len += 1;
 
         const gop = try mw.indexes.id.getOrPut(gpa, msg.id);
         assert(!gop.found_existing);

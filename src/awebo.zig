@@ -2,9 +2,9 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 
+const proto = @import("proto.zig");
+
 pub const permissions = @import("awebo/permissions.zig");
-pub const protocol = @import("awebo/protocol.zig");
-// pub const Clock = @import("awebo/Clock.zig");
 pub const Database = @import("awebo/Database.zig");
 pub const Channel = @import("awebo/Channel.zig");
 pub const Host = @import("awebo/Host.zig");
@@ -14,15 +14,16 @@ pub const Caller = @import("awebo/Caller.zig");
 pub const Invite = @import("awebo/Invite.zig");
 
 pub const IdGenerator = struct {
-    last: u64,
+    last: proto.Uid,
 
-    pub fn init(last: u64) IdGenerator {
+    pub fn init(last: proto.Uid) IdGenerator {
         return .{ .last = last };
     }
 
-    pub fn new(g: *IdGenerator) u64 {
-        g.last += 1;
-        return g.last;
+    pub fn new(g: *IdGenerator, comptime Id: type) Id {
+        const id = g.last.next();
+        g.last = id;
+        return @bitCast(id);
     }
 };
 

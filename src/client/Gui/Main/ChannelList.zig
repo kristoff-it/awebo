@@ -251,9 +251,9 @@ pub fn channelList(cl: *ChannelList, core: *Core, h: *awebo.Host) !void {
                         const old_chat = h.channels.get(old_chat_id).?;
                         if (old_chat.kind == .chat) {
                             old_chat.kind.chat.client.last_newest = if (core.message_window.latest()) |l|
-                                l.id + 1
+                                .next(l.id.uid())
                             else
-                                std.math.maxInt(i64);
+                                .max;
                         }
                     }
 
@@ -498,7 +498,7 @@ fn joinedVoice(cl: *ChannelList, core: *Core) !void {
         };
 
         if (dvui.button(@src(), mute_label, .{}, .{ .expand = .vertical })) {
-            core.callSetMute(call.muted.not());
+            try core.callSetMute(call.muted.not());
         }
 
         if (dvui.button(@src(), "Leave", .{}, .{ .expand = .vertical })) {

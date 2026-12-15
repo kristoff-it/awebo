@@ -3,7 +3,7 @@ const ScreenCapture = @This();
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
-const awebo = @import("../../awebo.zig");
+const proto = @import("../../proto.zig");
 const Core = @import("../Core.zig");
 const video = @import("video.zig");
 
@@ -52,9 +52,9 @@ pub fn deinit(sc: *ScreenCapture, core: *Core) void {
 pub fn startCapture(
     sc: *ScreenCapture,
     core: *Core,
-    config: awebo.protocol.media.Config,
+    config: proto.media.Config,
     display_index: ?u32,
-) !awebo.protocol.media.Format {
+) !proto.media.Format {
     const codec = try sc.vc.start(config);
     if (supports_os_picker) {
         assert(display_index == null);

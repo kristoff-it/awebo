@@ -3,8 +3,7 @@ const VoicePanel = @This();
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const dvui = @import("dvui");
-const awebo = @import("../../../awebo.zig");
-const Channel = awebo.Channel;
+const proto = @import("../../../proto.zig");
 const Core = @import("../../Core.zig");
 const VideoPreviewBox = @import("ScreenshareBox.zig");
 
@@ -104,13 +103,13 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
 
         for (
             [2]?*Core.video.Stream{ caller.screen, caller.camera },
-            [2]awebo.protocol.media.StreamKind{ .screen, .camera },
+            [2]proto.media.StreamKind{ .screen, .camera },
         ) |maybe_stream, kind| {
             const stream = maybe_stream orelse {
                 // render caller with sessions that we are not watching
                 const stream_format = switch (kind) {
                     else => unreachable,
-                    .screen => if (caller_meta.state.share.screen) |s| s.format else continue,
+                    .screen => caller_meta.state.share.screen orelse continue,
                     .camera => caller_meta.state.share.camera orelse continue,
                 };
 
@@ -252,7 +251,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
 
         for (
             [2]?*Core.video.Stream{ caller.screen, caller.camera },
-            [2]awebo.protocol.media.StreamKind{ .screen, .camera },
+            [2]proto.media.StreamKind{ .screen, .camera },
         ) |maybe_stream, kind| {
             const stream = maybe_stream orelse continue;
 
@@ -273,7 +272,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                     const caller_meta = h.client.callers.get(id).?;
                     switch (kind) {
                         .screen => if (caller_meta.state.share.screen) |screen| {
-                            break :video_size .{ screen.format.config.width, screen.format.config.height };
+                            break :video_size .{ screen.config.width, screen.config.height };
                         },
                         .camera => if (caller_meta.state.share.camera) |camera| {
                             break :video_size .{ camera.config.width, camera.config.height };

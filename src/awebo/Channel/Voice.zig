@@ -4,10 +4,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Database = @import("../Database.zig");
 const Channel = @import("../Channel.zig");
-const User = @import("../User.zig");
+const proto = @import("../../proto.zig");
 const Voice = @This();
-
-pub const protocol = struct {};
 
 pub fn deinit(v: Voice, gpa: std.mem.Allocator) void {
     _ = v;
@@ -25,7 +23,7 @@ pub fn sync(
     _ = gpa;
     _ = db;
     _ = qs;
-    assert(new.kind == Channel.Kind.Enum.voice);
+    assert(new.kind == proto.channel.Kind.voice);
 }
 
 pub fn format(v: Voice, w: *Io.Writer) !void {

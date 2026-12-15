@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const proto = @import("../../../proto.zig");
 const awebo = @import("../../../awebo.zig");
 const Database = awebo.Database;
 const Query = Database.Query;
@@ -21,7 +22,7 @@ const Queries = struct {
     , .{
         .kind = .exec,
         .args = struct {
-            id: awebo.User.Id,
+            id: proto.user.Id,
             hash: []const u8,
             ip: ?[]const u8,
         },
@@ -36,8 +37,8 @@ const Queries = struct {
     , .{@FieldType(Database.CommonQueries, "select_max_uid").sql}), .{
         .kind = .exec,
         .args = struct {
-            id: awebo.User.Id,
-            // update_uid: u64,
+            id: proto.user.Id,
+            // update_uid: proto.Uid,
             handle: ?[]const u8,
             display_name: ?[]const u8,
         },
@@ -82,7 +83,7 @@ pub fn run(io: Io, gpa: Allocator, it: *std.process.Args.Iterator) void {
 }
 
 const Command = struct {
-    user_id: awebo.User.Id,
+    user_id: proto.user.Id,
     db_path: [:0]const u8,
 
     /// Editing arguments, at least one must be specified

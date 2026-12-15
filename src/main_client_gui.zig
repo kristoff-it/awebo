@@ -28,6 +28,7 @@ pub const dvui_app: dvui.App = .{
             .window_init_options = .{
                 .theme = dvui.Theme.builtin.adwaita_dark,
             },
+            .gpa = MLUGG_HACK_safe_allocator.allocator(),
         },
     },
     .frameFn = frame,
@@ -54,20 +55,23 @@ fn deinit(window: *dvui.Window) void {
     global_app_singleton.deinit();
 }
 
+var MLUGG_HACK_safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 16 });
+
 /// Contains references to Core, Gui and other resources needed to
 /// start the application. Adding more state to this struct is most
 /// likely a mistake. Gui state belongs to Gui or one of its views.
 pub const App = struct {
     gui: Gui = .{},
     core: Core,
-    core_future: Io.Future(void),
+    core_future: Io.Future(Io.Cancelable!void),
     command_queue_buffer: [1024]Core.Event = undefined,
     environ: *std.process.Environ.Map,
     window: *dvui.Window,
 
     fn init(app: *App, window: *dvui.Window) void {
         const io = dvui.io;
-        const gpa = window.gpa;
+        //const gpa = window.gpa;
+        const gpa = MLUGG_HACK_safe_allocator.allocator();
         const environ = dvui.App.main_init.?.environ_map;
 
         app.* = .{
@@ -123,7 +127,7 @@ fn checkClosing(app: *App) bool {
                 log.debug("FIXME: delete windows shutdown workaround when zig fixes cancelation", .{});
                 std.process.exit(0);
             }
-            app.core_future.cancel(io);
+            app.core_future.cancel(io) catch {};
             return true;
         }
     }

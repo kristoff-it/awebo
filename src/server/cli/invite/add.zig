@@ -3,8 +3,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const awebo = @import("../../../awebo.zig");
-const Database = awebo.Database;
+const proto = @import("../../../proto.zig");
+const Database = @import("../../../awebo.zig").Database;
 const Query = Database.Query;
 const cli = @import("../../../cli.zig");
 
@@ -23,7 +23,7 @@ const Queries = struct {
         \\RETURNING creator;
     , .{
         .kind = .row,
-        .cols = struct { creator: awebo.User.Id },
+        .cols = struct { creator: proto.user.Id },
         .args = struct {
             slug: []const u8,
             expiry: i64,
@@ -163,7 +163,7 @@ fn exitHelp(status: u8) noreturn {
 }
 
 test "invite add queries" {
-    const _db: awebo.Database = .init(":memory:", .create);
+    const _db: Database = .init(":memory:", .create);
     defer _db.close();
     _ = _db.initQueries(Queries);
 }

@@ -4,7 +4,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
-const awebo = @import("../../awebo.zig");
+const proto = @import("../../proto.zig");
 const Core = @import("../Core.zig");
 const PacketQueue = @import("PacketQueue.zig");
 const MacOsInterface = @import("Webcam/MacOs.zig");
@@ -69,9 +69,9 @@ pub fn discoverDevicesAndListen(wc: *WebcamCapture, core: *Core) void {
     };
 }
 
-pub fn startCapture(wc: *WebcamCapture, core: *Core) !awebo.protocol.media.Format {
+pub fn startCapture(wc: *WebcamCapture, core: *Core) !proto.media.Format {
     const device = if (wc.selected) |s| wc.devices.getPtr(s) else null;
-    const config: awebo.protocol.media.Config = .{ .fps = 30, .width = 1280, .height = 720 };
+    const config: proto.media.Config = .{ .fps = 30, .width = 1280, .height = 720 };
     const codec = try wc.vc.start(config);
     try wc.os.startCapture(core, device, &wc.vc);
     return .{ .config = config, .codec = codec };

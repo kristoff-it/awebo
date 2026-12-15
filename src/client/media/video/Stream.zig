@@ -5,7 +5,7 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const awebo = @import("../../../awebo.zig");
-const media = awebo.protocol.media;
+const proto = @import("../../../proto.zig");
 const Core = @import("../../Core.zig");
 const log = std.log.scoped(.@"video-stream");
 const PacketBuffer = @import("../PacketBuffer.zig");
@@ -24,7 +24,7 @@ pub const UiData = struct {
 };
 
 core: *Core,
-format: awebo.protocol.media.Format,
+format: proto.media.Format,
 packet_buffer: PacketBuffer,
 video_thread: Io.Future(void),
 
@@ -54,7 +54,7 @@ frame_indices: std.atomic.Value(packed struct(u8) {
 
 const FrameIndex = enum(u2) { none = 3, _ };
 
-pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.protocol.media.Format) !*video.Stream {
+pub fn create(core: *Core, profile: enum { screen, camera }, format: proto.media.Format) !*video.Stream {
     const vs = try core.gpa.create(video.Stream);
     errdefer core.gpa.destroy(vs);
 
@@ -69,7 +69,7 @@ pub fn create(core: *Core, profile: enum { screen, camera }, format: awebo.proto
         .frame_indices = .init(.{ .front = .none, .latest = .none }),
     };
 
-    vs.packet_buffer = .init(awebo.protocol.media.Video.data_per_chunk, switch (profile) {
+    vs.packet_buffer = .init(proto.media.Video.data_per_chunk, switch (profile) {
         .screen => .fromMilliseconds(1500),
         .camera => .fromMilliseconds(100),
     }, switch (profile) {
@@ -107,8 +107,8 @@ pub fn destroy(vs: *video.Stream, gpa: Allocator) void {
 }
 
 pub fn pushChunk(vs: *video.Stream, seq: u32, body: []u8) void {
-    // const video_header: *align(1) awebo.protocol.media.Video = @ptrCast(body.ptr);
-    const video_header, const video_data = media.Video.parse(body) orelse {
+    // const video_header: *align(1) proto.media.Video = @ptrCast(body.ptr);
+    const video_header, const video_data = proto.media.Video.parse(body) orelse {
         log.debug("discarding malformed packet", .{});
         return;
     };
@@ -249,8 +249,8 @@ fn videoThreadFallible(vs: *video.Stream) !void {
     }
 }
 fn decodeFrame(vs: *video.Stream, framed_data: []const u8, keyframe: bool) !u32 {
-    const delta: u32 = media.read.int(u32, framed_data[0..@sizeOf(u32)]);
-    const extradata_size = media.read.int(u16, framed_data[@sizeOf(u32)..][0..@sizeOf(u16)]);
+    const delta: u32 = proto.media.read.int(u32, framed_data[0..@sizeOf(u32)]);
+    const extradata_size = proto.media.read.int(u16, framed_data[@sizeOf(u32)..][0..@sizeOf(u16)]);
     const extradata = framed_data[@sizeOf(u32) + @sizeOf(u16) ..][0..extradata_size];
     const data = framed_data[@sizeOf(u32) + @sizeOf(u16) + extradata_size ..];
 

@@ -49,7 +49,7 @@ pub fn run(io: Io, gpa: Allocator, it: *std.process.Args.Iterator) void {
 
     _ = qs.insert_user.runReturning(@src(), db, .id, .{
         .created = 0,
-        .update_uid = max_uid + 1,
+        .update_uid = max_uid.next(),
         .invited_by = null,
         .power = .user,
         .handle = cmd.handle,

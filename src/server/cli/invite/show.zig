@@ -2,6 +2,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const proto = @import("../../../proto.zig");
 const awebo = @import("../../../awebo.zig");
 const Invite = awebo.Invite;
 const Database = awebo.Database;
@@ -22,7 +23,7 @@ pub const Queries = struct {
         .cols = struct {
             slug: []const u8,
             expiry: u64,
-            creator: awebo.User.Id,
+            creator: proto.user.Id,
             handle: []const u8,
             enabled: bool,
             remaining: ?u64,
@@ -139,7 +140,7 @@ fn exitHelp(status: u8) noreturn {
 }
 
 test "invite show queries" {
-    const _db: awebo.Database = .init(":memory:", .create);
+    const _db: Database = .init(":memory:", .create);
     defer _db.close();
     _ = _db.initQueries(Queries);
 }

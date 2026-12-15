@@ -13,7 +13,7 @@ const RingBuffer = @import("../RingBuffer.zig").RingBuffer;
 const PacketQueue = @import("PacketQueue.zig");
 const MiniaudioInterface = @import("Audio/Miniaudio.zig");
 const log = std.log.scoped(.audio);
-const awebo = @import("../../awebo.zig");
+const proto = @import("../../proto.zig");
 
 /// Space for buffered packets. Must be a power of 2.
 const buffer_len: usize = 32;
@@ -300,7 +300,7 @@ pub fn init(audio: *Audio, gpa: Allocator, capture_buf: []f32, playback_bufs: [2
     audio.os.discoverDevicesAndListen(audio);
     audio.capture_packets.prepareBuffers(
         gpa,
-        awebo.protocol.media.Voice.serializedLen(300),
+        proto.media.Voice.serializedLen(300),
     ) catch |err| switch (err) {
         error.OutOfMemory => oom(),
     };
@@ -466,7 +466,7 @@ pub fn capturePush(audio: *Audio, frames: [*]const f32, frame_count: u32) callco
         }
 
         {
-            const packet_len = awebo.protocol.media.Voice.serializedLen(encoded_len);
+            const packet_len = proto.media.Voice.serializedLen(encoded_len);
             const packet_buf = audio.capture_packets.beginWriteAssumeCapacity(.{
                 .num_chunks = 1,
                 .last_chunk_len = @intCast(packet_len),
@@ -476,7 +476,7 @@ pub fn capturePush(audio: *Audio, frames: [*]const f32, frame_count: u32) callco
             };
             defer audio.capture_packets.commitWrite();
             audio.capture_sequence += 1;
-            awebo.protocol.media.Voice.serialize(
+            proto.media.Voice.serialize(
                 packet_buf,
                 .voice,
                 audio.capture_sequence,
