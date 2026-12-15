@@ -17,20 +17,9 @@ pub const Queries = struct {
     insert_user: @FieldType(Database.CommonQueries, "insert_user"),
     insert_password: @FieldType(user_add.Queries, "insert_password"),
     insert_message: @FieldType(Database.CommonQueries, "insert_message"),
-    insert_roles: @FieldType(Database.CommonQueries, "insert_roles"),
+    insert_role: @FieldType(Database.CommonQueries, "insert_role"),
     insert_host_kv: @FieldType(Database.CommonQueries, "insert_host_kv"),
-    insert_channels: Query(std.fmt.comptimePrint(
-        \\INSERT INTO channels
-        \\  (update_uid, section, sort, name, kind, privacy)
-        \\ VALUES
-        \\  (?1, NULL, 0, 'Default Chat Channel', 0, {0}),
-        \\  (?2, NULL, 0, 'Second Chat Channel', 0, {0}),
-        \\  (?3, NULL, 0, 'Default Voice Channel', 1, {0})
-        \\;
-    , .{@backingInt(proto.channel.Privacy.private)}), .{
-        .kind = .exec,
-        .args = struct { u64, u64, u64 },
-    }),
+    insert_channel: @FieldType(Database.CommonQueries, "insert_channel"),
 };
 
 pub fn run(io: Io, gpa: Allocator, it: *std.process.Args.Iterator) void {
@@ -90,11 +79,30 @@ fn seed(
         .hash = pass_str,
     });
 
-    qs.insert_channels.run(@src(), db, .{
-        id.new(u64),
-        id.new(u64),
-        id.new(u64),
+    const default_chat = qs.insert_channel.runReturning(@src(), db, .id, .{
+        .update_uid = id.new(proto.Uid),
+        .sort = 0,
+        .name = "Default Chat Channel",
+        .kind = .chat,
+        .privacy = .secret,
     });
+    const second_chat = qs.insert_channel.runReturning(@src(), db, .id, .{
+        .update_uid = id.new(proto.Uid),
+        .sort = 0,
+        .name = "Second Chat Channel",
+        .kind = .chat,
+        .privacy = .secret,
+    });
+    const default_voice = qs.insert_channel.runReturning(@src(), db, .id, .{
+        .update_uid = id.new(proto.Uid),
+        .sort = 0,
+        .name = "Default Voice Channel",
+        .kind = .voice,
+        .privacy = .secret,
+    });
+
+    _ = second_chat;
+    _ = default_voice;
 
     const epoch = Io.Clock.real.now(io);
 
@@ -109,12 +117,12 @@ fn seed(
             .update_uid = null,
             .kind = .chat,
             .author = if (i % 2 == 0) admin else user,
-            .channel = @fromBackingInt(1), // MLUGG TODO wtf
+            .channel = default_chat,
             .body = std.fmt.bufPrint(&buf, "message #{}", .{i}) catch unreachable,
         });
     }
 
-    qs.insert_roles.run(@src(), db, .{id.new(u64)}); // MLUGG TODO this whole function sucks icl
+    qs.insert_role.run(@src(), db, .{id.new(proto.Uid)});
 
     const settings: Settings = .{
         .name = cmd.server.name,

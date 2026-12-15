@@ -220,13 +220,13 @@ insert_channel: Query(
     },
 }),
 
-insert_roles: Query(
+insert_role: Query(
     \\INSERT INTO roles (update_uid, name, sort, prominent) VALUES
     \\  (?, 'Moderator', 2, true)
     \\;
 , .{
     .kind = .exec,
-    .args = struct { u64 },
+    .args = struct { proto.Uid },
 }),
 
 insert_host_kv: Query(
