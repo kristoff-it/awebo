@@ -22,7 +22,9 @@ pub fn init(opts: struct {
     const ctx: *c.SwsContext = c.sws_alloc_context() orelse return error.OutOfMemory;
     errdefer c.sws_freeContext(ctx);
 
-    ctx.scaler = c.SWS_SCALE_BILINEAR;
+    // We're currently using the system ffmpeg libraries by default, so `ctx.scaler` may not be
+    // available (it was only introduced in FFmpeg 9), so use the deprecated flag instead.
+    ctx.flags = c.SWS_BILINEAR;
     //ctx.flags = c.SWS_STRICT;
 
     var src_frame: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
