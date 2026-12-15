@@ -8,13 +8,9 @@ typedef struct {
   UInt8 color_repr;
 } Config;
 
-void aweboProcessEncodedFrame(
-  void *userdata,
-  const char *data,
-  UInt32 data_len,
-  const char *extradata,
-  UInt32 extradata_len,
-  UInt64 pts_ms);
+void aweboProcessEncodedFrame(void *userdata, const char *data, UInt32 data_len,
+                              const char *extradata, UInt32 extradata_len,
+                              UInt64 pts_ms);
 
 @interface EncoderManager : NSObject
 @property void *userdata;
@@ -23,10 +19,11 @@ void aweboProcessEncodedFrame(
 @end
 
 @implementation EncoderManager
-void *encoderManagerInit(void *userdata, const Config *config, CMVideoCodecType *codecOut) {
+void *encoderManagerInit(void *userdata, const Config *config,
+                         CMVideoCodecType *codecOut) {
   CMVideoCodecType selectedCodec = kCMVideoCodecType_H264;
-  // TODO: use HEVC if supported; temporarily disabled to have all clients use h264
-  // if (@available(macOS 10.13, *)) {
+  // TODO: use HEVC if supported; temporarily disabled to have all clients use
+  // h264 if (@available(macOS 10.13, *)) {
   //   if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
   //     selectedCodec = kCMVideoCodecType_HEVC;
   //   }
@@ -38,10 +35,7 @@ void *encoderManagerInit(void *userdata, const Config *config, CMVideoCodecType 
 
   VTCompressionSessionRef session;
   OSStatus status = VTCompressionSessionCreate(
-      kCFAllocatorDefault,
-      config->width,
-      config->height,
-      selectedCodec,
+      kCFAllocatorDefault, config->width, config->height, selectedCodec,
       NULL,                     // encoderSpecification (nil = let VT choose)
       NULL,                     // sourceImageBufferAttributes
       NULL,                     // compressedDataAllocator
@@ -54,62 +48,46 @@ void *encoderManagerInit(void *userdata, const Config *config, CMVideoCodecType 
     return NULL;
   }
 
-  VTSessionSetProperty(session,
-                       kVTCompressionPropertyKey_ExpectedFrameRate,
+  VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate,
                        (__bridge CFTypeRef) @(config->fps));
 
-  // Real-time encoding priority
   VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime,
                        kCFBooleanTrue);
 
-  // Constant bitrate ~3 Mbps
-  VTSessionSetProperty(session,
-                       kVTCompressionPropertyKey_AverageBitRate,
-                       (__bridge CFTypeRef) @(3000000));
+  VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate,
+                       (__bridge CFTypeRef) @(1000000));
 
-  // Keyframe interval (2 seconds at 30fps)
-  VTSessionSetProperty(session,
-                       kVTCompressionPropertyKey_MaxKeyFrameInterval,
+  VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval,
                        (__bridge CFTypeRef) @(60));
 
-  // Prefer hardware
   VTSessionSetProperty(
-      session,
-      kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+      session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
       kCFBooleanTrue);
 
   // TODO: h264-specific
   // No B-frames
-  VTSessionSetProperty(session,
-                       kVTCompressionPropertyKey_AllowFrameReordering,
+  VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering,
                        kCFBooleanFalse);
 
   // TODO: h264-specific
   // fast encoding
   VTSessionSetProperty(
-      session,
-      kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+      session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
       kCFBooleanTrue);
 
   if (config->color_repr == 0) { // BT.601
-    VTSessionSetProperty(session,
-                         kVTCompressionPropertyKey_YCbCrMatrix,
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix,
                          kCVImageBufferYCbCrMatrix_ITU_R_601_4);
-    VTSessionSetProperty(session,
-                         kVTCompressionPropertyKey_ColorPrimaries,
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries,
                          kCVImageBufferColorPrimaries_SMPTE_C);
-    VTSessionSetProperty(session,
-                         kVTCompressionPropertyKey_TransferFunction,
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction,
                          kCVImageBufferTransferFunction_ITU_R_709_2);
   } else if (config->color_repr == 1) { // BT.709
-    VTSessionSetProperty(session,
-                         kVTCompressionPropertyKey_YCbCrMatrix,
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix,
                          kCVImageBufferYCbCrMatrix_ITU_R_709_2);
-    VTSessionSetProperty(session,
-                         kVTCompressionPropertyKey_ColorPrimaries,
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries,
                          kCVImageBufferColorPrimaries_ITU_R_709_2);
-    VTSessionSetProperty(session,
-                         kVTCompressionPropertyKey_TransferFunction,
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction,
                          kCVImageBufferTransferFunction_ITU_R_709_2);
   } else {
     NSLog(@"Zig requested unknown color_repr: %d", (int)config->color_repr);
@@ -134,14 +112,13 @@ void encoderManagerDeinit(void *ptr) {
   CFRelease(manager.session);
   manager.session = NULL;
 }
-void encoderManagerFrame(void *ptr, CVPixelBufferRef pixelBuffer, UInt64 pts_ms) {
+void encoderManagerFrame(void *ptr, CVPixelBufferRef pixelBuffer,
+                         UInt64 pts_ms) {
   EncoderManager *manager = (__bridge EncoderManager *)ptr;
 
   VTEncodeInfoFlags flags;
   OSStatus status = VTCompressionSessionEncodeFrame(
-      manager.session,
-      pixelBuffer,
-      CMTimeMake(pts_ms, 1000),
+      manager.session, pixelBuffer, CMTimeMake(pts_ms, 1000),
       CMTimeMake(1, manager.config.fps),
       NULL, // frameProperties (nil = defaults)
       NULL, // sourceFrameRefCon
@@ -162,14 +139,16 @@ static void EncodedFrameCallback(void *outputCallbackRefCon,
     NSLog(@"Encode error: %d", (int)status);
     return;
   }
-  
+
   BOOL isKeyFrame = NO;
   NSData *extradata = NULL;
 
-  CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+  CFArrayRef attachments =
+      CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
   if (attachments && CFArrayGetCount(attachments) > 0) {
     CFDictionaryRef attachment = CFArrayGetValueAtIndex(attachments, 0);
-    CFBooleanRef notSync = CFDictionaryGetValue(attachment, kCMSampleAttachmentKey_NotSync);
+    CFBooleanRef notSync =
+        CFDictionaryGetValue(attachment, kCMSampleAttachmentKey_NotSync);
     isKeyFrame = (notSync == NULL || !CFBooleanGetValue(notSync));
     extradata = GetExtraData(sampleBuffer);
   }
@@ -179,16 +158,17 @@ static void EncodedFrameCallback(void *outputCallbackRefCon,
   char *dataPointer = NULL;
   CMBlockBufferGetDataPointer(block, 0, NULL, &totalLength, &dataPointer);
 
-  // NSLog(@"%@ frame encoded, size: %zu bytes", isKeyFrame ? @" Key" : @" Delta", totalLength);
-  
+  // NSLog(@"%@ frame encoded, size: %zu bytes", isKeyFrame ? @" Key" : @"
+  // Delta", totalLength);
+
   CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
   UInt64 pts_ms = pts.value * 1000 / pts.timescale;
   if (isKeyFrame) {
     aweboProcessEncodedFrame(manager.userdata, dataPointer, totalLength,
-        extradata.bytes, extradata.length, pts_ms);
+                             extradata.bytes, extradata.length, pts_ms);
   } else {
-    aweboProcessEncodedFrame(manager.userdata, dataPointer, totalLength,
-        NULL, 0, pts_ms);
+    aweboProcessEncodedFrame(manager.userdata, dataPointer, totalLength, NULL,
+                             0, pts_ms);
   }
 }
 

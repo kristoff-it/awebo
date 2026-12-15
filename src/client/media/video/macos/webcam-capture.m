@@ -35,7 +35,6 @@ void *webcamCaptureManagerInit(void *zig_interface) {
 
 #import <VideoToolbox/VideoToolbox.h>
 
-
 void webcamCaptureManagerDeinit(void *ptr) {
   WebcamCaptureManager *manager = (__bridge_transfer WebcamCaptureManager *)ptr;
   [[NSNotificationCenter defaultCenter] removeObserver:manager];
@@ -43,7 +42,8 @@ void webcamCaptureManagerDeinit(void *ptr) {
 }
 
 // MARK: - Device Enumeration
-void webcamCaptureManagerDiscoverDevicesAndListen(void *ptr, void *webcam_capture) {
+void webcamCaptureManagerDiscoverDevicesAndListen(void *ptr,
+                                                  void *webcam_capture) {
   WebcamCaptureManager *manager = (__bridge WebcamCaptureManager *)ptr;
   manager.webcam_capture = webcam_capture;
 
@@ -106,7 +106,7 @@ void webcamCaptureManagerDiscoverDevicesAndListen(void *ptr, void *webcam_captur
 // MARK: - Capture Session
 
 bool webcamCaptureManagerStart(void *manager, const char *deviceID, int width,
-                        int height, int fps) {
+                               int height, int fps) {
   WebcamCaptureManager *self = (__bridge WebcamCaptureManager *)manager;
   return [self startCaptureWithDeviceID:deviceID
                                   width:width
@@ -262,8 +262,10 @@ void webcamCaptureManagerStop(void *manager) {
   CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
   CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
   CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-  CFRetain(pixelBuffer); // freed by Zig code calling `frameRelease` (defined in `frame.m`)
-  aweboWebcamPushFrame(self.webcam_capture, pixelBuffer, pts.value * 1000 / pts.timescale);
+  CFRetain(pixelBuffer); // freed by Zig code calling `frameRelease` (defined in
+                         // `frame.m`)
+  aweboWebcamPushFrame(self.webcam_capture, pixelBuffer,
+                       pts.value * 1000 / pts.timescale);
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output

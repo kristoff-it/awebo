@@ -47,7 +47,8 @@ void screenCaptureManagerDeinit(void *ptr) {
   DDAssertLastRef(scm);
 }
 
-void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height, UInt8 fps) {
+void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height,
+                                    UInt8 fps) {
   ScreenCaptureManager *self = (__bridge ScreenCaptureManager *)manager;
   self.width = width;
   self.height = height;
@@ -103,7 +104,8 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height, 
   config.height = self.height;
   config.minimumFrameInterval = CMTimeMake(1, self.fps);
 
-  // TODO: currently these values are hardcoded to match a hardcoded `.{ .yuv = .bt709f }` in Awebo
+  // TODO: currently these values are hardcoded to match a hardcoded `.{ .yuv =
+  // .bt709f }` in Awebo
   config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
   config.colorSpaceName = kCGColorSpaceITUR_709;
   config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
@@ -188,8 +190,10 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height, 
   CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
   CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
   CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-  CFRetain(pixelBuffer); // freed by Zig code calling `frameRelease` (defined in `frame.m`)
-  aweboScreenCapturePushFrame(self.userdata, pixelBuffer, pts.value * 1000 / pts.timescale);
+  CFRetain(pixelBuffer); // freed by Zig code calling `frameRelease` (defined in
+                         // `frame.m`)
+  aweboScreenCapturePushFrame(self.userdata, pixelBuffer,
+                              pts.value * 1000 / pts.timescale);
 }
 
 - (void)processAudioBuffer:(CMSampleBufferRef)audioBuffer {
