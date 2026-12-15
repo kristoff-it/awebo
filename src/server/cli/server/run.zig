@@ -623,7 +623,7 @@ fn runUdpSend(
     // the server is assumed to be able to send packets faster than this.
     const client_message_interval: Io.Duration = .fromNanoseconds(interval_ns: {
         const max_bytes_per_message: u32 = 1280;
-        const target_bitrate: u32 = 20_000_000; // 20 Mbps
+        const target_bitrate: u32 = 50_000_000; // 50 Mbps
         const messages_per_second = target_bitrate / (8 * max_bytes_per_message);
         break :interval_ns 1_000_000_000 / messages_per_second;
     });
@@ -633,7 +633,7 @@ fn runUdpSend(
     // server targets a much higher bandwidth.
     const server_message_interval: Io.Duration = .fromNanoseconds(interval_ns: {
         const max_bytes_per_message: u32 = 1280;
-        const target_bitrate: u32 = 200_000_000; // 200 Mbps
+        const target_bitrate: u32 = 700_000_000; // 700 Mbps
         const messages_per_second = target_bitrate / (8 * max_bytes_per_message);
         break :interval_ns 1_000_000_000 / messages_per_second;
     });
