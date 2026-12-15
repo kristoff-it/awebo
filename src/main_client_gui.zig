@@ -28,7 +28,6 @@ pub const dvui_app: dvui.App = .{
             .window_init_options = .{
                 .theme = dvui.Theme.builtin.adwaita_dark,
             },
-            .gpa = MLUGG_HACK_safe_allocator.allocator(),
         },
     },
     .frameFn = frame,
@@ -55,8 +54,6 @@ fn deinit(window: *dvui.Window) void {
     global_app_singleton.deinit();
 }
 
-var MLUGG_HACK_safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 16 });
-
 /// Contains references to Core, Gui and other resources needed to
 /// start the application. Adding more state to this struct is most
 /// likely a mistake. Gui state belongs to Gui or one of its views.
@@ -70,8 +67,7 @@ pub const App = struct {
 
     fn init(app: *App, window: *dvui.Window) void {
         const io = dvui.io;
-        //const gpa = window.gpa;
-        const gpa = MLUGG_HACK_safe_allocator.allocator();
+        const gpa = window.gpa;
         const environ = dvui.App.main_init.?.environ_map;
 
         app.* = .{
