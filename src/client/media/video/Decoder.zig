@@ -115,8 +115,25 @@ fn start(d: *Decoder, extradata: []const u8) error{ OutOfMemory, NoSuitableCodec
     ctx.height = d.config.height;
     ctx.framerate = .{ .num = d.config.fps, .den = 1 };
 
-    ctx.flags = c.AV_CODEC_FLAG_LOW_DELAY;
+    // `AV_CODEC_FLAG_OUTPUT_CORRUPT` tells the codec to deliver frames even when it knows them to
+    // be broken. We want this because we will inevitably send the decoder corrupt packets in some
+    // cases, and we just want to do the best we can with them!
+    ctx.flags = c.AV_CODEC_FLAG_LOW_DELAY | c.AV_CODEC_FLAG_OUTPUT_CORRUPT;
+
+    // `AV_CODEC_FLAG2_FAST` allows non-spec-compliant tricks to speed up decoding.
     ctx.flags2 = c.AV_CODEC_FLAG2_FAST;
+
+    // These flags enable different methods of concealing errors in the input. The `ffmpeg` CLI
+    // defaults to `FF_EC_GUESS_MVS | FF_EC_DEBLOCK` for this field (whereas libavcodec leaves it
+    // zeroed so it's up to us to set it).
+    //
+    // `FF_EC_GUESS_MVS` is documented as being slow, so we do not use it (we have a deadline!).
+    //
+    // `FF_EC_DEBLOCK` attempts to filter out macroblock artifacts, which sounds useful.
+    //
+    // `FF_EC_FAVOR_INTER` I don't yet understand so don't know if we should be using it. TODO: investigate!
+    ctx.error_concealment = c.FF_EC_DEBLOCK;
+
     ctx.thread_type = c.FF_THREAD_SLICE;
     ctx.thread_count = 8;
 
