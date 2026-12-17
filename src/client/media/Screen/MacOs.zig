@@ -3,7 +3,8 @@ const MacOs = @This();
 const std = @import("std");
 const assert = std.debug.assert;
 const awebo = @import("../../../awebo.zig");
-const media = awebo.protocol.media;
+const proto = @import("../../../proto.zig");
+const media = proto.media;
 const Core = @import("../../Core.zig");
 const video = @import("../video.zig");
 
@@ -79,7 +80,7 @@ const Manager = opaque {
 
     fn showOsPicker(
         manager: *Manager,
-        config: awebo.protocol.media.Config,
+        config: proto.media.Config,
     ) void {
         screenCaptureManagerShowPicker(
             manager,

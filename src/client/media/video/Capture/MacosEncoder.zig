@@ -6,9 +6,9 @@ manager: *Manager,
 pub fn init(
     encoder: *Encoder,
     vc: *video.Capture,
-    config: awebo.protocol.media.Config,
+    config: proto.media.Config,
     color_repr: video.ColorRepr,
-) error{EncoderInitFail}!awebo.protocol.media.Format.Codec {
+) error{EncoderInitFail}!proto.media.Format.Codec {
     var codec: c.CMVideoCodecType = undefined;
     const manager = Manager.init(encoder, &.{
         .width = config.width,
@@ -96,6 +96,7 @@ export fn aweboProcessEncodedFrame(
 const Core = @import("../../../Core.zig");
 const video = @import("../../video.zig");
 const awebo = @import("../../../../awebo.zig");
+const proto = @import("../../../../proto.zig");
 
 const c = @import("c");
 
