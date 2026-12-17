@@ -793,8 +793,6 @@ const Client = struct {
         //     // TODO: queue should exprose its front and back slices
         //     gpa.free(client.tcp.queue.getOneUncancelable(io));
         // }
-
-        client.tcp.stream.close(io);
     }
 
     fn authenticateRequest(client: *Client, io: Io, gpa: Allocator, cmd: *const proto.client.Authenticate) !void {
@@ -835,7 +833,7 @@ const Client = struct {
         log.debug("client authenticated successfully as '{s}'", .{user.handle});
         const client_id: proto.client.Id = .{
             .user_id = user.id,
-            .slot = 0, // Temporary hack
+            .slot = @fromBackingInt(0), // Temporary hack
         };
 
         client.authenticated = client_id;
@@ -863,7 +861,7 @@ const Client = struct {
         try client.queueTcpPackets(io, gpa, &.{
             .{ .authenticate_reply = .{
                 .protocol_version = 1,
-                .result = .authorized,
+                .result = .{ .authorized = client_id },
             } },
             .{ .host_sync = hs },
         });
@@ -924,15 +922,12 @@ const Client = struct {
             .result = .ok,
         } }});
 
-        try client.queueTcpPackets(io, gpa, &.{.{ .channels_update = .{
-            .op = .create,
-            .channels = &.{.{
-                .id = channel.id,
-                .update_uid = channel.update_uid,
-                .name = channel.name,
-                .privacy = channel.privacy,
-                .kind = channel.kind,
-            }},
+        try client.queueTcpPackets(io, gpa, &.{.{ .channel_update = .{
+            .id = channel.id,
+            .update_uid = channel.update_uid,
+            .name = channel.name,
+            .privacy = channel.privacy,
+            .kind = channel.kind,
         } }});
     }
 
@@ -1255,18 +1250,11 @@ const Client = struct {
                     }
                 },
             }
-
-            if (cmd.stream.kind == .camera) return;
-
             state.tcpBroadcast(io, gpa, &.{.{ .callers_update = .{
                 .id = client.authenticated.?,
                 .action = switch (cmd.action) {
-                    .join => .{ .share_watch_join = .{
-                        .stream = cmd.stream,
-                    } },
-                    .leave => .{ .share_watch_leave = .{
-                        .stream = cmd.stream,
-                    } },
+                    .join => .{ .share_start_watching = cmd.stream },
+                    .leave => .{ .share_stop_watching = cmd.stream },
                 },
             } }});
         }
@@ -1647,7 +1635,16 @@ var ___state: struct {
         /// Not all clients listed here have a UDP address yet.
         voice_index: std.AutoHashMapUnmanaged(
             proto.channel.Id,
-            std.AutoArrayHashMapUnmanaged(*Client, awebo.Caller.State),
+            std.AutoArrayHashMapUnmanaged(*Client, struct {
+                muted: bool,
+                muted_server: bool,
+                deafened: bool,
+                watching: std.array_hash_map.Auto(proto.media.StreamId, void),
+                share: struct {
+                    screen: ?proto.media.Format,
+                    camera: ?proto.media.Format,
+                },
+            }),
         ) = .{},
 
         fn deinit(self: *@This(), gpa: Allocator) void {
@@ -1670,7 +1667,7 @@ var ___state: struct {
         const settings = blk: {
             var settings: Settings = undefined;
 
-            var rows = cqs.select_host_info.run(@src(), db, .{});
+            var rows = cqs.select_host_kvs.run(@src(), db, .{});
 
             outer: while (rows.next()) |r| {
                 const key = r.textNoDupe(.key);

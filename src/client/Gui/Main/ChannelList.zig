@@ -5,8 +5,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const dvui = @import("dvui");
-const awebo = @import("../../../awebo.zig");
-const Channel = awebo.Channel;
+const proto = @import("../../../proto.zig");
+const Host = @import("../../Host.zig");
 const Gui = @import("../../Gui.zig");
 const Core = @import("../../Core.zig");
 const ScreenshareBox = @import("ScreenshareBox.zig");
@@ -26,7 +26,7 @@ const Debug = if (builtin.mode != .debug) void else struct {
 };
 
 pub fn draw(cl: *ChannelList, core: *Core, active_scene: *Gui.ActiveScene) !void {
-    const h = core.hosts.get(core.active_host).?;
+    const h = core.getHost(core.active_host.?).?;
     var box = dvui.box(@src(), .{ .dir = .vertical }, .{
         .expand = .vertical,
     });
@@ -37,14 +37,14 @@ pub fn draw(cl: *ChannelList, core: *Core, active_scene: *Gui.ActiveScene) !void
     }
 
     cl.hostName(core, h);
-    try cl.channelList(core, h);
+    try cl.channelList(core, core.active_host.?, h);
     try cl.joinedVoice(core);
     try cl.userbox(active_scene, h);
     if (cl.show_deny_popup) cl.denyPopup();
     if (cl.show_requesting_popup) cl.requestingPopup();
 }
 
-pub fn hostName(cl: *ChannelList, core: *Core, h: *awebo.Host) void {
+pub fn hostName(cl: *ChannelList, core: *Core, h: *Host) void {
     {
         var hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .expand = .horizontal,
@@ -97,7 +97,7 @@ pub fn hostName(cl: *ChannelList, core: *Core, h: *awebo.Host) void {
     _ = dvui.separator(@src(), .{ .expand = .horizontal });
 }
 
-pub fn newChatFloatingWindow(cl: *ChannelList, core: *Core, h: *awebo.Host) !void {
+pub fn newChatFloatingWindow(cl: *ChannelList, core: *Core, h: *Host) !void {
     const gpa = core.gpa;
     const fw = dvui.floatingWindow(@src(), .{ .modal = true }, .{
         .padding = dvui.Rect.all(10),
@@ -212,7 +212,7 @@ pub fn newChatFloatingWindow(cl: *ChannelList, core: *Core, h: *awebo.Host) !voi
     }
 }
 
-pub fn channelList(cl: *ChannelList, core: *Core, h: *awebo.Host) !void {
+fn channelList(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host) !void {
     var list_scroll = dvui.scrollArea(
         @src(),
         .{},
@@ -235,8 +235,8 @@ pub fn channelList(cl: *ChannelList, core: *Core, h: *awebo.Host) !void {
         },
     );
     defer menu.deinit();
-    for (h.channels.items.values(), 0..) |*channel, idx| {
-        switch (channel.kind) {
+    for (h.channels.items, 0..) |*channel, idx| {
+        switch (channel.per_kind) {
             .chat => |*chat| {
                 const item = dvui.menuItem(@src(), .{}, .{
                     .gravity_x = 0,
@@ -247,10 +247,10 @@ pub fn channelList(cl: *ChannelList, core: *Core, h: *awebo.Host) !void {
 
                 if (item.activated) {
                     // Save newest loaded message
-                    if (h.client.active_channel) |old_chat_id| {
-                        const old_chat = h.channels.get(old_chat_id).?;
-                        if (old_chat.kind == .chat) {
-                            old_chat.kind.chat.client.last_newest = if (core.message_window.latest()) |l|
+                    if (h.active_channel) |old_chat_id| {
+                        const old_chat = h.getChannel(old_chat_id).?;
+                        if (old_chat.per_kind == .chat) {
+                            old_chat.per_kind.chat.last_newest = if (core.message_window.latest()) |l|
                                 .next(l.id.uid())
                             else
                                 .max;
@@ -258,16 +258,16 @@ pub fn channelList(cl: *ChannelList, core: *Core, h: *awebo.Host) !void {
                     }
 
                     // Reset message window and set new channel
-                    h.client.active_channel = channel.id;
+                    h.active_channel = channel.id;
                     core.message_window.reset(core.gpa);
 
                     // Replace messages in the message window
-                    var rs = h.client.qs.select_chat_history.run(@src(), h.client.db, .{
-                        .below_uid = chat.client.last_newest,
+                    var rs = h.qs.select_chat_history.run(@src(), h.db, .{
+                        .below_uid = chat.last_newest,
                         .channel = channel.id,
                         .limit = 64,
                     });
-                    std.log.debug("loadig from last newest {}", .{chat.client.last_newest});
+                    std.log.debug("loadig from last newest {}", .{chat.last_newest});
 
                     while (rs.next()) |r| {
                         std.log.debug("loading message {}", .{r.get(.uid)});
@@ -289,7 +289,7 @@ pub fn channelList(cl: *ChannelList, core: *Core, h: *awebo.Host) !void {
                     }
                 }
 
-                const active = if (h.client.active_channel) |ac|
+                const active = if (h.active_channel) |ac|
                     ac == channel.id
                 else
                     false;
@@ -305,12 +305,12 @@ pub fn channelList(cl: *ChannelList, core: *Core, h: *awebo.Host) !void {
                     .id_extra = idx,
                 });
             },
-            .voice => try cl.renderVoiceChannel(core, h, channel, idx),
+            .voice => try cl.renderVoiceChannel(core, host_id, h, channel, idx),
         }
     }
 }
 
-fn renderVoiceChannel(cl: *ChannelList, core: *Core, h: *awebo.Host, v: *const Channel, idx: usize) !void {
+fn renderVoiceChannel(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host, v: *const Host.Channel, idx: usize) !void {
     {
         var box = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .id_extra = idx,
@@ -320,7 +320,11 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, h: *awebo.Host, v: *const C
 
         const maybe_call = core.active_call;
         if (maybe_call == null or maybe_call.?.voice_id != v.id) {
-            const enabled: widgets.Enabled = if (h.client.status == .synced) .on else .{
+            const synced: bool = switch (h.connection) {
+                .active => |c| c.synced,
+                else => false,
+            };
+            const enabled: widgets.Enabled = if (synced) .on else .{
                 .off = "disconnected from the host",
             };
 
@@ -330,7 +334,7 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, h: *awebo.Host, v: *const C
                 .gravity_x = 1,
                 .margin = dvui.Rect.all(4),
             })) {
-                switch (try core.callJoin(h.client.host_id, v.id)) {
+                switch (try core.callJoin(host_id, v.id)) {
                     .granted, .unknown => {},
                     .denied => cl.show_deny_popup = true,
                     .requesting => cl.show_requesting_popup = true,
@@ -347,7 +351,7 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, h: *awebo.Host, v: *const C
             defer item.deinit();
 
             if (item.activated) {
-                h.client.active_channel = v.id;
+                h.active_channel = v.id;
             }
 
             if (core.active_call) |call| {
@@ -370,18 +374,21 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, h: *awebo.Host, v: *const C
     });
     defer members_menu.deinit();
 
-    const callers = h.client.callers.getVoiceRoom(v.id) orelse &.{};
-    for (callers) |cid| {
-        const caller = h.client.callers.get(cid).?;
-
-        if (caller.id == h.client.id and
+    var it = h.iterateCallers(v.id);
+    while (it.next(h)) |caller| {
+        const self_client_id: ?proto.client.Id = switch (h.connection) {
+            .active => |a| .{ .user_id = h.self_user_id, .slot = a.client_slot },
+            else => null,
+        };
+        if (self_client_id != null and
+            caller.client_id == self_client_id.? and
             core.active_call == null) continue;
 
-        const m = h.users.get(caller.id.user_id).?;
+        const m = h.getUserDisplay(caller.client_id.user_id).?;
         const item = dvui.menuItem(@src(), .{}, .{
             .margin = .{ .x = 8, .w = 8 },
             .gravity_x = 0,
-            .id_extra = caller.id.toInt(),
+            .id_extra = caller.client_id.toInt(),
             .expand = .horizontal,
         });
         defer item.deinit();
@@ -434,11 +441,19 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, h: *awebo.Host, v: *const C
             else => false,
         } else false;
 
-        const text_color: dvui.Color = if (caller.id == h.client.id and pending) .gray else .white;
+        const text_color: dvui.Color = text_color: {
+            if (self_client_id != null and
+                caller.client_id == self_client_id.? and
+                pending)
+            {
+                break :text_color .gray;
+            }
+            break :text_color .white;
+        };
 
         var speaking = false;
         if (core.active_call) |*ac| {
-            if (ac.callers.get(caller.id)) |c| {
+            if (ac.callers.get(caller.client_id)) |c| {
                 speaking = c.audio.speaking_last_ns + (250 * std.time.ns_per_ms) >= core.now();
             }
         }
@@ -452,11 +467,11 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, h: *awebo.Host, v: *const C
         }
 
         dvui.label(@src(), "{s}{s}", .{
-            m.display_name,
-            if (caller.state.muted) " [M]" else "",
+            m.name,
+            if (caller.muted) " [M]" else "",
         }, .{
             .font = .theme(.title),
-            .id_extra = caller.id.toInt(),
+            .id_extra = caller.client_id.toInt(),
             .color_text = .{ .color = text_color },
             .background = true,
             .color_border = if (speaking) .{ .color = .yellow } else null,
@@ -484,8 +499,8 @@ fn joinedVoice(cl: *ChannelList, core: *Core) !void {
                 .font = dvui.Font.theme(.heading).larger(-2),
             });
 
-            const h = core.hosts.get(call.host_id).?;
-            const v = h.channels.get(call.voice_id).?;
+            const h = core.getHost(call.host_id).?;
+            const v = h.getChannel(call.voice_id).?;
 
             dvui.label(@src(), "{s} / {s}", .{ v.name, h.name }, .{
                 .font = dvui.Font.theme(.body).larger(-2),
@@ -507,7 +522,7 @@ fn joinedVoice(cl: *ChannelList, core: *Core) !void {
     }
 }
 
-fn userbox(cl: *ChannelList, active_scene: *Gui.ActiveScene, h: *awebo.Host) !void {
+fn userbox(cl: *ChannelList, active_scene: *Gui.ActiveScene, h: *Host) !void {
     _ = cl;
 
     var user_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
@@ -520,7 +535,7 @@ fn userbox(cl: *ChannelList, active_scene: *Gui.ActiveScene, h: *awebo.Host) !vo
     });
     defer user_box.deinit();
 
-    const user = h.users.get(h.client.id.user_id) orelse return;
+    const user_display = h.getUserDisplay(h.self_user_id) orelse return;
     // try dvui.image(@src(), "avatar", user.avatar, .{
     //     .gravity_y = 0,
     //     .gravity_x = 0.5,
@@ -538,7 +553,7 @@ fn userbox(cl: *ChannelList, active_scene: *Gui.ActiveScene, h: *awebo.Host) !vo
         });
         defer text_box.deinit();
 
-        dvui.labelNoFmt(@src(), user.display_name, .{}, .{
+        dvui.labelNoFmt(@src(), user_display.name, .{}, .{
             .font = dvui.Font.theme(.heading).larger(-2),
             // x left, y top, w right, h bottom
             .padding = dvui.Rect.all(0),

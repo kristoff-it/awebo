@@ -2,9 +2,7 @@ const MacOs = @This();
 
 const std = @import("std");
 const assert = std.debug.assert;
-const awebo = @import("../../../awebo.zig");
 const proto = @import("../../../proto.zig");
-const media = proto.media;
 const Core = @import("../../Core.zig");
 const video = @import("../video.zig");
 

@@ -28,7 +28,7 @@ pub fn draw(gui: *Gui, core: *Core) !void {
     );
     defer main_box.deinit();
 
-    if (core.hosts.last_id == 0) {
+    if (core.hosts.items.len == 0) {
         try gui.scenes.empty.draw(core);
         return;
     }

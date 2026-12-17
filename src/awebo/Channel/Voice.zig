@@ -1,29 +1,11 @@
 const std = @import("std");
-const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Database = @import("../Database.zig");
-const Channel = @import("../Channel.zig");
-const proto = @import("../../proto.zig");
 const Voice = @This();
 
-pub fn deinit(v: Voice, gpa: std.mem.Allocator) void {
+pub fn deinit(v: Voice, gpa: Allocator) void {
     _ = v;
     _ = gpa;
-}
-
-pub fn sync(
-    v: *Voice,
-    gpa: Allocator,
-    db: Database,
-    qs: *Database.CommonQueries,
-    new: *const Channel,
-) void {
-    _ = v;
-    _ = gpa;
-    _ = db;
-    _ = qs;
-    assert(new.kind == proto.channel.Kind.voice);
 }
 
 pub fn format(v: Voice, w: *Io.Writer) !void {

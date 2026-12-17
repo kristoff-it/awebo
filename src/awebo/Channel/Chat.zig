@@ -1,11 +1,6 @@
-const context = @import("options").context;
-const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const Io = std.Io;
-const options = @import("options");
-const Database = @import("../Database.zig");
 const Channel = @import("../Channel.zig");
 const Message = @import("../Message.zig");
 const proto = @import("../../proto.zig");
@@ -13,29 +8,11 @@ const Chat = @This();
 
 const log = std.log.scoped(.chat);
 
-/// Holds scroll state
-client: switch (context) {
-    .client => ClientOnly,
-    .server => void,
-} = switch (context) {
-    .client => .{},
-    .server => {},
-},
-
 /// Holds latest messages
-server: switch (context) {
-    .client => void,
-    .server => ServerOnly,
-} = switch (context) {
-    .client => {},
-    .server => .{},
-},
+server: ServerOnly = .{},
 
 pub fn deinit(c: *Chat, gpa: std.mem.Allocator) void {
-    switch (context) {
-        .client => c.client.deinit(gpa),
-        .server => c.server.deinit(gpa),
-    }
+    c.server.deinit(gpa);
 }
 
 pub const ServerOnly = struct {
@@ -45,64 +22,6 @@ pub const ServerOnly = struct {
         s.messages.deinit(gpa);
     }
 };
-
-pub const ClientOnly = struct {
-    /// Core has pushed new messages in chat.messages,
-    /// UI should set this to false when those messages
-    /// have been rendered.
-    new_messages: bool = false,
-    /// Newest message in the message buffer before we switched to another
-    /// channel. Used to restore scroll state when switching back.
-    /// Defaults to maxint to guarantee that the query loads newest messages
-    /// when showing the channel for the first time.
-    last_newest: proto.Uid = .max,
-
-    state: enum {
-        /// Not waiting for any message chunk to load
-        ready,
-        waiting_present,
-        waiting_past,
-    } = .ready,
-
-    fetched_all_old_messages: bool = false,
-    loaded_all_old_messages: bool = false,
-    fetched_all_new_messages: bool = false,
-    loaded_all_new_messages: bool = false,
-
-    /// UI-managed resource that keeps track of any other scrolling state,
-    /// for example the precise pixel offset that we're scrolled at.
-    scroll_info: ?*anyopaque = null,
-
-    /// Messages that we are in the process of sending (or that have failed)
-    pending_messages: std.AutoArrayHashMapUnmanaged(
-        proto.client.OriginId,
-        proto.client.ChatMessageSend,
-    ) = .{},
-
-    /// A FIFO hash set of users typing in this chat mapped to the time they started typing.
-    typing: std.AutoArrayHashMapUnmanaged(proto.user.Id, u64) = .empty,
-
-    pub fn deinit(self: *ClientOnly, gpa: std.mem.Allocator) void {
-        self.typing.deinit(gpa);
-        self.* = undefined;
-    }
-};
-
-/// Synchronizes messages in bulk.
-pub fn sync(
-    chat: *Chat,
-    gpa: Allocator,
-    db: Database,
-    qs: *Database.CommonQueries,
-    new_channel: *const Channel,
-) void {
-    if (context != .client) @compileError("client only");
-    _ = chat;
-    _ = gpa;
-    _ = db;
-    _ = qs;
-    _ = new_channel;
-}
 
 pub const MessageWindow = struct {
     buffer: [Channel.window_size]Message = undefined,
@@ -216,6 +135,4 @@ pub const MessageWindow = struct {
         const idx: Channel.WindowSize = mw.tail +% slot_t;
         return &mw.buffer[idx];
     }
-
-    // pub fn load(mw: *MessageWindow, chat_id: Channel.Id, db: Database) !void {}
 };

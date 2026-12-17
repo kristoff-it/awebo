@@ -48,7 +48,7 @@ pub fn run(io: Io, gpa: Allocator, it: *std.process.Args.Iterator) void {
     const max_uid = qs.select_max_uid.run(@src(), db, .{}).?.get(.max_uid);
 
     _ = qs.insert_user.runReturning(@src(), db, .id, .{
-        .created = 0,
+        .created = @fromBackingInt(0), // TODO
         .update_uid = max_uid.next(),
         .invited_by = null,
         .power = .user,

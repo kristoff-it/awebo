@@ -13,12 +13,15 @@ pub const Packet = union(enum(u8)) {
 
     // "Event" packets (as opposed to replies)
     host_sync: HostSync = 'S',
-    callers_update: CallersUpdate = 'C',
+    callers_update: CallersUpdate = 'V',
     media_connection_details: MediaConnectionDetails = 'm',
     chat_typing: ChatTyping = 'T',
     chat_message_new: ChatMessageNew = 'M',
     chat_history: ChatHistory = 'h',
-    channels_update: ChannelsUpdate = 'H',
+    /// A channel was created or modified.
+    channel_update: proto.channel.Update = 'C',
+    /// A channel was deleted.
+    channel_delete: proto.channel.Id = 'c',
 
     pub fn write(packet: Packet, w: *Io.Writer) (Io.Writer.Error || error{SliceTooBig})!void {
         return wire.write(Packet, packet, w);
@@ -34,7 +37,7 @@ pub const AuthenticateReply = struct {
     result: Result,
 
     pub const Result = union(Tag) {
-        authorized,
+        authorized: proto.client.Id,
         unauthorized: struct {
             code: ErrorCode,
             msg: []const u8 = "",
@@ -90,28 +93,13 @@ pub const ClientRequestReply = struct {
 };
 
 pub const HostSync = struct {
-    client_id: proto.client.Id,
     server_max_uid: proto.Uid,
     name: []const u8,
     epoch: i64,
     callers: []const Caller,
-    users: struct {
-        full: []proto.user.Id,
-        delta: []proto.user.Update,
-        pub const proto_slice_lens = .{
-            .full = u64,
-            .delta = u64,
-        };
-    },
-    channels: struct {
-        full: []proto.channel.Id,
-        delta: []ChannelDelta,
-
-        pub const proto_slice_lens = .{
-            .full = u64,
-            .delta = u64,
-        };
-    },
+    stream_viewers: []const StreamViewer,
+    users: []const proto.user.Update,
+    channels: []const ChannelDelta,
 
     pub const Caller = struct {
         id: proto.client.Id,
@@ -123,11 +111,11 @@ pub const HostSync = struct {
 
         sharing_screen: ?proto.media.Format,
         sharing_camera: ?proto.media.Format,
-        watching: []proto.media.StreamId,
+    };
 
-        pub const proto_slice_lens = .{
-            .watching = u32,
-        };
+    pub const StreamViewer = struct {
+        viewer_client_id: proto.client.Id,
+        stream_id: proto.media.StreamId,
     };
 
     pub const ChannelDelta = struct {
@@ -141,26 +129,21 @@ pub const HostSync = struct {
     };
 
     pub fn format(hs: *const HostSync, w: *Io.Writer) !void {
-        try w.print("HostSync(client_id: {f} name: '{s}' users: ({} {s}) [", .{
-            hs.client_id,
+        try w.print("HostSync(name: '{s}' users: {} [", .{
             hs.name,
-            hs.users.delta.len,
-            if (hs.users.full.len > 0)
-                "full"
-            else
-                "",
+            hs.users.len,
         });
 
-        for (hs.users.delta, 0..) |u, i| {
+        for (hs.users, 0..) |u, i| {
             try w.print("(id: {} i: {?} uid: {})", .{ u.id, u.invited_by, u.update_uid });
-            if (i < hs.users.delta.len - 1) {
+            if (i < hs.users.len - 1) {
                 try w.writeAll(", ");
             }
         }
 
-        try w.print("] channels: ({}) [", .{hs.channels.delta.len});
+        try w.print("] channels: ({}) [", .{hs.channels.len});
 
-        for (hs.channels.delta, 0..) |ch, i| {
+        for (hs.channels, 0..) |ch, i| {
             try w.print("(id: {} uid: {?} msgs: {?})", .{
                 ch.id,
                 if (ch.meta) |m| m.update_uid else null,
@@ -169,7 +152,7 @@ pub const HostSync = struct {
                     .chat => ch.messages.len,
                 } else null,
             });
-            if (i < hs.channels.delta.len - 1) {
+            if (i < hs.channels.len - 1) {
                 try w.writeAll(", ");
             }
         }
@@ -180,6 +163,9 @@ pub const HostSync = struct {
     pub const proto_slice_lens = .{
         .name = u64,
         .callers = u64,
+        .stream_viewers = u64,
+        .users = u64,
+        .channels = u64,
     };
 };
 
@@ -206,16 +192,12 @@ pub const CallersUpdate = struct {
             kind: SessionKind,
             format: proto.media.Format,
         },
-        share_watch_join: struct {
-            stream: proto.media.StreamId,
-        },
-        share_watch_leave: struct {
-            stream: proto.media.StreamId,
-        },
         share_end: SessionKind,
+        share_start_watching: proto.media.StreamId,
+        share_stop_watching: proto.media.StreamId,
     },
 
-    const SessionKind = enum(u8) { screen, camera };
+    pub const SessionKind = enum(u8) { screen, camera };
 };
 
 pub const MediaConnectionDetails = struct {
@@ -243,15 +225,6 @@ pub const ChatHistory = struct {
 
     pub const proto_slice_lens = .{
         .history = u64,
-    };
-};
-
-pub const ChannelsUpdate = struct {
-    op: enum(u8) { create, delete },
-    channels: []const proto.channel.Update,
-
-    pub const proto_slice_lens = .{
-        .channels = u32,
     };
 };
 

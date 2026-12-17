@@ -3,7 +3,6 @@ const User = @This();
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const context = @import("options").context;
 const proto = @import("../proto.zig");
 
 id: proto.user.Id,
@@ -14,10 +13,7 @@ power: proto.user.Power,
 handle: []const u8,
 display_name: []const u8,
 avatar: []const u8,
-server: switch (context) {
-    .server => ServerOnly,
-    .client => struct {},
-} = .{},
+server: ServerOnly = .{},
 
 pub const ServerOnly = struct {
     pswd_hash: []const u8 = undefined,
@@ -31,11 +27,7 @@ pub fn deinit(u: User, gpa: Allocator) void {
     gpa.free(u.handle);
     gpa.free(u.display_name);
     // gpa.free(u.avatar);
-
-    switch (context) {
-        .client => {},
-        .server => u.server.deinit(gpa),
-    }
+    u.server.deinit(gpa);
 }
 
 pub fn format(user: *const User, w: *Io.Writer) !void {

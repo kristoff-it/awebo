@@ -10,11 +10,7 @@ const zeit = @import("zeit");
 const cli = @import("../cli.zig");
 const awebo = @import("../awebo.zig");
 const proto = @import("../proto.zig");
-const Host = awebo.Host;
-const HostId = awebo.Host.ClientOnly.Id;
-const Channel = awebo.Channel;
-const Chat = Channel.Chat;
-const Voice = Channel.Voice;
+const Host = @import("Host.zig");
 const network = @import("Core/network.zig");
 const persistence = @import("Core/persistence.zig");
 pub const ScreenCapture = @import("media/Screen.zig");
@@ -40,8 +36,12 @@ mutex: Io.Mutex = .init,
 /// Set to an error message when the core logic encounters an unrecoverable error.
 /// The application should show an error dialog and shutdown when this happens.
 failure: UnrecoverableFailure = .none,
-hosts: Hosts = .{},
-active_host: awebo.Host.ClientOnly.Id = 0,
+hosts: std.ArrayList(Host),
+/// Accessed with `Host.AddressAdapter`.
+hosts_by_address: std.array_hash_map.Auto(void, void),
+hosts_by_id: std.array_hash_map.Auto(Host.Id, void),
+next_host_id: Host.Id,
+active_host: ?Host.Id,
 message_window: awebo.Channel.Chat.MessageWindow = .{},
 
 /// Keys and values are owned by `arena` (but the hash map itself is allocated in `gpa`).
@@ -103,48 +103,34 @@ pub const UnrecoverableFailure = union(enum) {
     db_load: anyerror,
 };
 
-pub const Hosts = struct {
-    last_id: u32 = 0,
-    items: std.AutoArrayHashMapUnmanaged(Host.ClientOnly.Id, Host) = .{},
-    identities: std.StringHashMapUnmanaged(Host.ClientOnly.Id) = .{},
+pub fn getHost(core: *Core, id: Host.Id) ?*Host {
+    const index = core.hosts_by_id.getIndex(id) orelse return null;
+    return &core.hosts.items[index];
+}
+pub fn addHost(core: *Core, opts: Host.InitOptions) (Allocator.Error || error{DuplicateHost})!Host.Id {
+    const gpa = core.gpa;
 
-    pub fn get(hosts: @This(), id: Host.ClientOnly.Id) ?*Host {
-        return hosts.items.getPtr(id);
-    }
+    try core.hosts_by_id.ensureUnusedCapacity(gpa, 1);
+    try core.hosts.ensureUnusedCapacity(gpa, 1);
+    const adapter: Host.AddressAdapter = .{ .hosts = core.hosts.items };
+    const gop = try core.hosts_by_address.getOrPutAdapted(gpa, opts.address, adapter);
+    if (gop.found_existing) return error.DuplicateHost;
+    errdefer _ = core.hosts_by_address.pop().?;
 
-    pub fn add(
-        hosts: *@This(),
-        core: *Core,
-        identity: []const u8,
-        username: []const u8,
-        password: []const u8,
-        save: bool,
-    ) error{ DuplicateHost, OutOfMemory }!*Host {
-        const gpa = core.gpa;
-        const io = core.io;
-        const index_gop = try hosts.identities.getOrPut(gpa, identity);
-        if (index_gop.found_existing) return error.DuplicateHost;
-        errdefer _ = hosts.identities.remove(identity);
+    const host: Host = try .init(gpa, opts);
+    errdefer comptime unreachable;
 
-        hosts.last_id += 1;
-        index_gop.value_ptr.* = hosts.last_id;
+    const host_id = core.next_host_id;
+    core.next_host_id = @fromBackingInt(@backingInt(host_id) + 1);
 
-        const gop = try hosts.items.getOrPutValue(gpa, hosts.last_id, .{
-            .client = .{
-                .identity = identity,
-                .host_id = hosts.last_id,
-                .username = username,
-                .password = password,
-            },
-        });
+    assert(gop.index == core.hosts.items.len);
+    core.hosts.appendAssumeCapacity(host);
 
-        // We gained a new server, let's update our persisted data.
-        if (save) persistence.updateHosts(io, hosts.items.values()) catch |err| {
-            log.err("error while saving config: {t}", .{err});
-        };
-        return gop.value_ptr;
-    }
-};
+    assert(gop.index == core.hosts_by_id.count());
+    core.hosts_by_id.putAssumeCapacityNoClobber(host_id, {});
+
+    return host_id;
+}
 
 // This init function should be kept lightweight, we run it in the main thread
 // and it blocks showing the initial spinner animation. Core.run will perform
@@ -162,6 +148,11 @@ pub fn init(
         .io = io,
         .environ = environ,
         .start_time = .now(io, .awake),
+        .hosts = .empty,
+        .hosts_by_address = .empty,
+        .hosts_by_id = .empty,
+        .next_host_id = @fromBackingInt(0),
+        .active_host = null,
         .refresh = refreshFn,
         .command_queue = .init(command_queue_buffer),
         .tz = zeit.local(gpa, io, .{}) catch |err| {
@@ -193,11 +184,13 @@ pub fn deinit(core: *Core) void {
     for (&core.net_packet_buffers.buffers) |packet_arena| {
         packet_arena.promote(gpa).deinit();
     }
-    for (core.hosts.items.values()) |*host| {
+    for (core.hosts.items) |*host| {
         host.deinit(gpa);
     }
-    core.hosts.identities.deinit(gpa);
-    core.hosts.items.deinit(gpa);
+    core.hosts.deinit(gpa);
+    core.hosts_by_address.deinit(gpa);
+    core.hosts_by_id.deinit(gpa);
+    core.message_window.deinit(gpa);
     core.cfg.deinit(gpa);
     core.tz.deinit();
 }
@@ -236,19 +229,18 @@ pub fn run(core: *Core) Io.Cancelable!void {
     defer first_connect_group.cancel(io);
     {
         persistence.load(core) catch return;
-        const hosts = core.hosts.items.values();
-        for (hosts) |h| first_connect_group.async(io, network.runHostManager, .{
-            core,
-            .{
-                .connect = .{
-                    .host_id = h.client.host_id,
-                    .max_uid = h.client.max_uid,
-                },
-            },
-            h.client.identity,
-            h.client.username,
-            h.client.password,
-        });
+        for (core.hosts_by_id.keys(), core.hosts.items) |host_id, *host| {
+            first_connect_group.async(io, network.runHostManager, .{
+                core,
+                .{ .connect = .{
+                    .host_id = host_id,
+                    .max_uid = host.max_uid,
+                } },
+                host.address,
+                host.username,
+                host.password,
+            });
+        }
     }
 
     // Done loading, we can now show the main application screen.
@@ -275,8 +267,8 @@ pub fn run(core: *Core) Io.Cancelable!void {
             .host_update => |hu| {
                 var locked = lockState(core);
                 defer locked.unlock();
-                const host = core.hosts.get(hu.host_id).?;
-                host.client.status = hu.new_status;
+                const host = core.getHost(hu.host_id) orelse continue;
+                host.connection = hu.new_status;
             },
             .net_packet => |np| {
                 defer core.net_packet_buffers.available.post(io);
@@ -325,8 +317,9 @@ pub fn run(core: *Core) Io.Cancelable!void {
                         }
                         core.search_messages.results = results;
                     },
-                    .client_request_reply => |crr| core.handleRequestReply(crr),
-                    .channels_update => |cu| core.channelsUpdate(cu),
+                    .client_request_reply => |crr| core.handleRequestReply(np.host_id, crr),
+                    .channel_update => |*update| core.channelUpdate(np.host_id, update),
+                    .channel_delete => |channel_id| core.channelDelete(np.host_id, channel_id),
                 }
             },
             .capture_failed => |kind| {
@@ -357,15 +350,15 @@ pub fn run(core: *Core) Io.Cancelable!void {
 
 pub const Event = union(enum) {
     host_update: struct {
-        host_id: awebo.Host.ClientOnly.Id,
-        new_status: awebo.Host.ClientOnly.Status,
+        host_id: Host.Id,
+        new_status: Host.Connection,
     },
     caller_speaking: CallerSpeaking,
     net_packet: NetPacket,
     capture_failed: enum { screen, camera },
 
     pub const NetPacket = struct {
-        host_id: awebo.Host.ClientOnly.Id,
+        host_id: Host.Id,
         /// Never `.authenticate_reply` or `.invite_info_reply`.
         packet: proto.server.Packet,
     };
@@ -380,17 +373,19 @@ pub fn putEvent(core: *Core, event: Event) error{ Canceled, Closed }!void {
     return core.command_queue.putOne(core.io, event);
 }
 
-fn hostSync(core: *Core, id: HostId, hs: *const proto.server.HostSync) void {
+fn hostSync(core: *Core, id: Host.Id, hs: *const proto.server.HostSync) void {
     var locked = lockState(core);
     defer locked.unlock();
 
     log.debug("host sync data: {f}", .{hs});
 
-    if (core.hosts.get(id)) |host| {
-        const db = host.client.db;
-        db.conn.transaction() catch db.fatal(@src());
-        host.sync(core.gpa, hs);
-        db.conn.commit() catch db.fatal(@src());
+    if (core.getHost(id)) |host| {
+        host.db.conn.transaction() catch host.db.fatal(@src());
+        host.sync(core.gpa, hs) catch |err| switch (err) {
+            error.OutOfMemory => oom(),
+        };
+        host.db.conn.commit() catch host.db.fatal(@src());
+        host.connection.active.synced = true;
     } else {
         // Not considering this a programming error because it seems possible for
         // a message to be stuck in the queue while this host is being deleted by the user.
@@ -398,45 +393,21 @@ fn hostSync(core: *Core, id: HostId, hs: *const proto.server.HostSync) void {
     }
 }
 
-fn channelsUpdate(core: *Core, cu: proto.server.ChannelsUpdate) void {
-    const gpa = core.gpa;
-
+fn channelUpdate(core: *Core, host_id: Host.Id, update: *const proto.channel.Update) void {
     var locked = lockState(core);
     defer locked.unlock();
-
-    const h = core.hosts.get(1).?;
-    switch (cu.op) {
-        .create => {
-            for (cu.channels) |channel| {
-                h.client.qs.upsert_channel.run(@src(), h.client.db, .{
-                    .id = channel.id,
-                    .update_uid = channel.update_uid,
-                    .section = null,
-                    .sort = 0,
-                    .name = channel.name,
-                    .kind = channel.kind,
-                    .privacy = channel.privacy,
-                });
-                h.channels.set(gpa, .{
-                    .id = channel.id,
-                    .name = gpa.dupe(u8, channel.name) catch |err| switch (err) {
-                        error.OutOfMemory => oom(),
-                    },
-                    .update_uid = channel.update_uid,
-                    .privacy = channel.privacy,
-                    .kind = switch (channel.kind) {
-                        .chat => .{ .chat = .{} },
-                        .voice => .{ .voice = .{} },
-                    },
-                }) catch |err| switch (err) {
-                    error.OutOfMemory => oom(),
-                };
-            }
-        },
-        .delete => {},
-    }
+    const h = core.getHost(host_id) orelse return;
+    h.addOrUpdateChannel(core.gpa, update) catch |err| switch (err) {
+        error.OutOfMemory => oom(),
+    };
 }
-fn handleRequestReply(core: *Core, crr: proto.server.ClientRequestReply) void {
+fn channelDelete(core: *Core, host_id: Host.Id, channel_id: proto.channel.Id) void {
+    var locked = lockState(core);
+    defer locked.unlock();
+    const h = core.getHost(host_id) orelse return;
+    h.removeChannel(channel_id);
+}
+fn handleRequestReply(core: *Core, host_id: Host.Id, crr: proto.server.ClientRequestReply) void {
     var locked = lockState(core);
     defer locked.unlock();
 
@@ -448,17 +419,15 @@ fn handleRequestReply(core: *Core, crr: proto.server.ClientRequestReply) void {
 
     switch (crr.request_tag) {
         .channel_create => {
-            const h = core.hosts.get(1).?;
+            const h = core.getHost(host_id) orelse return;
 
-            if (h.client.pending_requests.get(crr.origin)) |status| {
-                const new: ui.ChannelCreate.Status.Enum = switch (crr.result) {
+            if (h.pending_channel_create.get(crr.origin)) |status| {
+                status.store(switch (crr.result) {
                     .ok => .ok,
                     .rate_limit => .rate_limit,
                     .no_permission => .no_permission,
                     .err => |err| @fromBackingInt(@intCast(err.code)),
-                };
-
-                @atomicStore(u8, status, @backingInt(new), .release);
+                }, .monotonic);
             }
         },
         else => log.warn(
@@ -468,70 +437,44 @@ fn handleRequestReply(core: *Core, crr: proto.server.ClientRequestReply) void {
     }
 }
 
-fn chatTyping(core: *Core, host_id: HostId, ct: proto.server.ChatTyping) void {
+fn chatTyping(core: *Core, host_id: Host.Id, ct: proto.server.ChatTyping) void {
     var locked = lockState(core);
     defer locked.unlock();
-
-    const h = core.hosts.get(host_id).?;
-    const u = h.users.get(ct.uid).?;
-    const c = &h.channels.get(ct.channel).?.kind.chat;
-
-    _ = c.client.typing.orderedRemove(u.id);
-    c.client.typing.putNoClobber(core.gpa, u.id, core.now()) catch oom();
+    const host = core.getHost(host_id) orelse return;
+    host.startTyping(ct.uid, ct.channel, core.now());
 }
 
-fn chatMessageNew(core: *Core, host_id: HostId, cmn: proto.server.ChatMessageNew) void {
+fn chatMessageNew(core: *Core, host_id: Host.Id, cmn: proto.server.ChatMessageNew) void {
     var locked = lockState(core);
     defer locked.unlock();
 
-    const h = core.hosts.get(host_id).?;
-    const channel = h.channels.get(cmn.channel).?;
-    const chat = &channel.kind.chat;
-    const u = h.users.get(cmn.msg.author).?;
+    const host = core.getHost(host_id) orelse return;
+    host.newMessage(&cmn);
 
-    const db = h.client.db;
-    const new = cmn.msg;
-    h.client.qs.insert_message.run(@src(), db, .{
-        .uid = new.id,
-        .origin = new.origin,
-        .created = new.created,
-        .update_uid = new.update_uid,
-        .channel = cmn.channel,
-        .kind = .fromProto(new.kind),
-        .author = new.author,
-        .body = new.text,
-    });
-    _ = chat.client.typing.orderedRemove(u.id);
-
-    if (cmn.origin != 0) {
-        if (chat.client.pending_messages.orderedRemove(cmn.origin)) {
-            core.refresh(core, @src(), 0);
-        }
-    }
-
-    if (host_id == core.active_host) {
-        if (h.client.active_channel) |ac| {
-            if (ac == channel.id) {
-                chat.client.new_messages = true;
-                if (chat.client.loaded_all_new_messages) {
-                    core.message_window.pushNew(core.gpa, .{
-                        .id = new.id,
-                        .origin = new.origin,
-                        .created = new.created,
-                        .update_uid = new.update_uid,
-                        .kind = .fromProto(new.kind),
-                        .author = new.author,
-                        .text = core.gpa.dupe(u8, new.text) catch @panic("oom"),
-                    }) catch @panic("oom");
-                }
-            }
+    if (core.active_host != null and
+        core.active_host.? == host_id and
+        host.active_channel != null and
+        host.active_channel.? == cmn.channel)
+    {
+        const chat = &host.getChannel(cmn.channel).?.per_kind.chat;
+        chat.new_messages = true;
+        if (chat.loaded_all_new_messages) {
+            core.message_window.pushNew(core.gpa, .{
+                .id = cmn.msg.id,
+                .origin = cmn.msg.origin,
+                .created = cmn.msg.created,
+                .update_uid = cmn.msg.update_uid,
+                .kind = .fromProto(cmn.msg.kind),
+                .author = cmn.msg.author,
+                .text = core.gpa.dupe(u8, cmn.msg.text) catch @panic("oom"),
+            }) catch @panic("oom");
         }
     }
 }
 
-fn chatHistory(core: *Core, host_id: HostId, ch: proto.server.ChatHistory) void {
-    const h = core.hosts.get(host_id).?;
-    const channel = h.channels.get(ch.channel) orelse {
+fn chatHistory(core: *Core, host_id: Host.Id, ch: proto.server.ChatHistory) void {
+    const h = core.getHost(host_id) orelse return;
+    const channel = h.getChannel(ch.channel) orelse {
         log.err("received a chat history message for a channel that doesn't exist", .{});
         return;
     };
@@ -540,7 +483,7 @@ fn chatHistory(core: *Core, host_id: HostId, ch: proto.server.ChatHistory) void 
         log.debug("chatHistory channel ({}): saving history message {}", .{ ch.channel, msg });
 
         if (idx != awebo.Channel.window_size - 1) {
-            h.client.qs.upsert_message.run(@src(), h.client.db, .{
+            h.qs.upsert_message.run(@src(), h.db, .{
                 .uid = msg.id,
                 .origin = msg.origin,
                 .created = msg.created,
@@ -562,7 +505,7 @@ fn chatHistory(core: *Core, host_id: HostId, ch: proto.server.ChatHistory) void 
                 .missing_messages_older
             else
                 .missing_messages_newer;
-            h.client.qs.insert_message_or_ignore.run(@src(), h.client.db, .{
+            h.qs.insert_message_or_ignore.run(@src(), h.db, .{
                 .uid = msg.id,
                 .origin = msg.origin,
                 .created = msg.created,
@@ -575,75 +518,64 @@ fn chatHistory(core: *Core, host_id: HostId, ch: proto.server.ChatHistory) void 
         }
     }
 
-    channel.kind.chat.client.state = .ready;
-    if (ch.history.len < awebo.Channel.window_size) {
-        channel.kind.chat.client.fetched_all_old_messages = true;
-    }
+    channel.per_kind.chat.waiting_for_history = false;
 }
-fn callersUpdate(core: *Core, host_id: HostId, cu: proto.server.CallersUpdate) void {
+fn callersUpdate(core: *Core, host_id: Host.Id, cu: proto.server.CallersUpdate) void {
     var locked = lockState(core);
     defer locked.unlock();
 
-    const h = core.hosts.get(host_id).?;
+    const h = core.getHost(host_id) orelse return;
 
-    if (core.active_call) |*ac| ac.callersUpdate(core, h, cu);
+    if (core.active_call) |*ac| {
+        if (ac.host_id == host_id) {
+            ac.callersUpdate(core, cu);
+        }
+    }
 
     switch (cu.action) {
-        .join => |join| {
-            h.client.callers.set(core.gpa, .{
-                .id = cu.id,
-                .voice = join.voice,
-                .state = .{
-                    .muted = join.muted,
-                    .muted_server = join.muted_server,
-                    .deafened = join.deafened,
-                    .watching = .empty,
-                    .share = .{ .screen = null, .camera = null },
-                },
-            }) catch oom();
-        },
-        .channel_move => unreachable, //TODO
-        .audio => |audio| {
-            const caller = h.client.callers.get(cu.id) orelse return;
-            caller.state.deafened = audio.deafened;
-            caller.state.muted = audio.muted;
-            caller.state.muted_server = audio.muted_server;
-        },
-        .share_begin => |share| h.client.callers.addStream(
-            .{
-                .client_id = cu.id,
-                .kind = switch (share.kind) {
-                    .screen => .screen,
-                    .camera => .camera,
-                },
-            },
-            share.format,
-        ),
-        .share_watch_join => |swj| h.client.callers.addViewer(
-            core.gpa,
-            cu.id,
-            swj.stream,
-        ) catch oom(),
-        .share_watch_leave => |swl| h.client.callers.removeViewer(
-            cu.id,
-            swl.stream,
-        ),
-        .share_end => |kind| h.client.callers.removeStream(.{
-            .client_id = cu.id,
-            .kind = switch (kind) {
-                .screen => .screen,
-                .camera => .camera,
-            },
+        .join => |join| h.addToCall(.{
+            .client = cu.id,
+            .channel = join.voice,
+            .muted = join.muted,
+            .muted_server = join.muted_server,
+            .deafened = join.deafened,
+            .sharing_screen = null,
+            .sharing_camera = null,
         }),
-        .leave => {
-            h.client.callers.remove(cu.id) catch oom();
+        .channel_move => @panic("TODO"),
+        .audio => |audio| h.updateCallerAudio(.{
+            .client = cu.id,
+            .deafened = audio.deafened,
+            .muted = audio.muted,
+            .muted_server = audio.muted_server,
+        }),
+        .share_begin => |share| h.updateCallerVideo(.{
+            .client = cu.id,
+            .kind = share.kind,
+            .format = share.format,
+        }),
+        .share_end => |kind| h.updateCallerVideo(.{
+            .client = cu.id,
+            .kind = kind,
+            .format = null,
+        }),
+        .share_start_watching => |stream| h.startWatchingStream(core.gpa, .{
+            .viewer = cu.id,
+            .stream = stream,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => oom(),
         },
+        .share_stop_watching => |stream| h.stopWatchingStream(.{
+            .viewer = cu.id,
+            .stream = stream,
+        }),
+        .leave => h.removeFromCall(cu.id),
     }
 }
 
 fn mediaConnectionDetails(
     core: *Core,
-    host_id: HostId,
+    host_id: Host.Id,
     mcd: proto.server.MediaConnectionDetails,
 ) void {
     const io = core.io;
@@ -683,16 +615,15 @@ fn mediaConnectionDetails(
     // - The right server has given us MCD for the right channel.
     // - The active_call has successfully transitioned state to 'connecting'.
 
-    const host = core.hosts.get(host_id).?;
-    if (host.client.callers.getVoiceRoom(ac.voice_id)) |callers| {
-        for (callers) |c| {
-            const gop = ac.callers.getOrPut(core.gpa, c) catch oom();
-            if (!gop.found_existing) {
-                gop.value_ptr.* = .{
-                    .audio = Audio.Caller.create(core.gpa, core) catch oom(),
-                    .screen = null,
-                };
-            }
+    const host = core.getHost(host_id) orelse return;
+    var it = host.iterateCallers(ac.voice_id);
+    while (it.next(host)) |caller| {
+        const gop = ac.callers.getOrPut(core.gpa, caller.client_id) catch oom();
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .audio = Audio.Caller.create(core.gpa, core) catch oom(),
+                .screen = null,
+            };
         }
     }
 
@@ -703,10 +634,14 @@ fn mediaConnectionDetails(
     // Activate audio streams, which we know will not fail for missing
     // microphone permissions because callJoin esures it.
     core.audio.callBegin();
+    const self_client_id: proto.client.Id = .{
+        .user_id = host.self_user_id,
+        .slot = host.connection.active.client_slot,
+    };
     ac.manager_future = io.concurrent(network.runHostMediaManager, .{
         core,
-        host.client.status.synced,
-        host.client.id,
+        host.connection.active.conn,
+        self_client_id,
         mcd.nonce,
     }) catch @panic("no concurrency");
 }
@@ -747,7 +682,7 @@ pub const UpdateDevicesEvent = union(enum) {
 };
 
 pub const ActiveCall = struct {
-    host_id: Host.ClientOnly.Id,
+    host_id: Host.Id,
     voice_id: proto.channel.Id,
     caller_id: ?proto.client.Id,
     status: Status,
@@ -787,8 +722,8 @@ pub const ActiveCall = struct {
         .disconnected,
     }, &.{.quit});
 
-    pub fn getVoice(ac: *const ActiveCall, core: *Core) *Voice {
-        return core.hosts.get(ac.host_id).?.shared.voices.get(ac.voice_id).?;
+    pub fn getVoice(ac: *const ActiveCall, core: *Core) *Host.Channel.Voice {
+        return core.getHost(ac.host_id).?.shared.voices.get(ac.voice_id).?;
     }
 
     pub fn screenshareBegin(
@@ -800,7 +735,7 @@ pub const ActiveCall = struct {
         assert(ac.screen == .off);
         const format = try core.screen_capture.startCapture(core, config, display_index);
 
-        const host = core.hosts.get(ac.host_id).?;
+        const host = core.getHost(ac.host_id).?;
 
         try core.sendToHost(host, .{ .call_share_begin = .{
             .origin = now(core),
@@ -831,7 +766,7 @@ pub const ActiveCall = struct {
         core.screen_capture.stopCapture(core);
         ac.screen = .off;
 
-        const host = core.hosts.get(ac.host_id).?;
+        const host = core.getHost(ac.host_id).?;
         try core.sendToHost(host, .{ .call_share_end = .{
             .kind = .screen,
         } });
@@ -841,7 +776,7 @@ pub const ActiveCall = struct {
         assert(ac.camera == .off);
         const format = try core.webcam_capture.startCapture(core);
 
-        const host = core.hosts.get(ac.host_id).?;
+        const host = core.getHost(ac.host_id).?;
         try core.sendToHost(host, .{ .call_share_begin = .{
             .origin = now(core),
             .format = format,
@@ -870,7 +805,7 @@ pub const ActiveCall = struct {
         core.webcam_capture.stopCapture(core);
         ac.camera = .off;
 
-        const host = core.hosts.get(ac.host_id).?;
+        const host = core.getHost(ac.host_id).?;
         try core.sendToHost(host, .{ .call_share_end = .{
             .kind = .camera,
         } });
@@ -897,7 +832,7 @@ pub const ActiveCall = struct {
             },
         }
 
-        const host = core.hosts.get(ac.host_id).?;
+        const host = core.getHost(ac.host_id).?;
         try core.sendToHost(host, .{ .call_share_watch = .{
             .origin = now(core),
             .stream = .{ .client_id = id, .kind = kind },
@@ -908,10 +843,10 @@ pub const ActiveCall = struct {
     pub fn shareSessionLeave(
         ac: *ActiveCall,
         core: *Core,
-        caller: *Caller,
         id: proto.client.Id,
         kind: proto.media.StreamKind,
     ) !void {
+        const caller = ac.callers.getPtr(id).?;
         switch (kind) {
             else => unreachable,
             .screen => {
@@ -923,7 +858,7 @@ pub const ActiveCall = struct {
                 caller.camera = null;
             },
         }
-        const host = core.hosts.get(ac.host_id).?;
+        const host = core.getHost(ac.host_id).?;
         try core.sendToHost(host, .{ .call_share_watch = .{
             .origin = now(core),
             .stream = .{ .client_id = id, .kind = kind },
@@ -934,16 +869,17 @@ pub const ActiveCall = struct {
     pub fn callersUpdate(
         ac: *ActiveCall,
         core: *Core,
-        h: *Host,
         cu: proto.server.CallersUpdate,
     ) void {
-        // We don't deinit CU because we transfer ownership of the only allocated field
-        // defer cu.deinit();
-
+        const host = core.getHost(ac.host_id).?;
         switch (cu.action) {
             .join => {
                 // if we see ourselves join, we know we're in
-                if (cu.id == h.client.id) {
+                const self_client_id: proto.client.Id = .{
+                    .user_id = host.self_user_id,
+                    .slot = host.connection.active.client_slot,
+                };
+                if (cu.id == self_client_id) {
                     ac.caller_id = cu.id;
                     _ = ac.status.updateCompare(core, @src(), .connecting, .connected);
                 }
@@ -954,10 +890,8 @@ pub const ActiveCall = struct {
                     .audio = Audio.Caller.create(core.gpa, core) catch oom(),
                 };
             },
-            .channel_move => unreachable, // TODO
+            .channel_move => @panic("TODO"),
             .share_begin => {},
-            .share_watch_join => {},
-            .share_watch_leave => {},
             .share_end => |kind| {
                 log.debug("share end user: {f}", .{cu.id});
                 if (ac.callers.getPtr(cu.id)) |caller| {
@@ -981,6 +915,8 @@ pub const ActiveCall = struct {
                     if (entry.value.camera) |vs| vs.destroy(core.gpa);
                 }
             },
+            .share_start_watching => {},
+            .share_stop_watching => {},
         }
     }
 
@@ -1019,35 +955,45 @@ pub fn chatHistoryGet(
     } });
 }
 
-pub fn chatTypingNotify(core: *Core, h: *Host, c: *Channel) !void {
+pub fn chatTypingNotify(core: *Core, host_id: Host.Id, channel_id: proto.channel.Id) !void {
+    const host = core.getHost(host_id) orelse return;
     // Throttle to 2 seconds
     const throttle = 2 * std.time.ns_per_s;
     const timestamp = core.now();
-    if (timestamp -% h.client.last_sent_typing <= throttle) return;
-    h.client.last_sent_typing = timestamp;
-
-    switch (h.client.status) {
-        .synced => {},
-        else => return, // do nothing if we're not synced
+    if (host.last_sent_typing) |last_typing_timestamp| {
+        if (timestamp -% last_typing_timestamp <= throttle) return;
     }
+    host.last_sent_typing = timestamp;
 
-    try core.sendToHost(h, .{ .chat_typing_notify = .{
-        .channel = c.id,
+    try core.sendToHost(host, .{ .chat_typing_notify = .{
+        .channel = channel_id,
     } });
 }
 
 /// On error return, the message was not scheduled for sending and should be
 /// left untouched in the UI text input element, letting the user know that
 /// more resources must be freed in order to be able to complete the operation.
-pub fn messageSend(core: *Core, h: *Host, c: *Channel, text: []const u8) !void {
+pub fn messageSend(core: *Core, host_id: Host.Id, channel_id: proto.channel.Id, text: []const u8) !void {
     const gpa = core.gpa;
-    const cms: proto.client.ChatMessageSend = .{
-        .origin = core.now(),
-        .channel = c.id,
+    const host = core.getHost(host_id) orelse return;
+    const origin = core.now();
+    try core.sendToHost(host, .{ .chat_message_send = .{
+        .origin = origin,
+        .channel = channel_id,
         .text = text,
-    };
-    try core.sendToHost(h, .{ .chat_message_send = cms });
-    try c.kind.chat.client.pending_messages.putNoClobber(gpa, cms.origin, cms);
+    } });
+    try host.addPendingMessage(gpa, channel_id, origin, text);
+    host.last_sent_typing = null;
+
+    if (core.active_host != null and
+        core.active_host.? == host_id and
+        host.active_channel != null and
+        host.active_channel.? == channel_id)
+    {
+        // Ensure we automatically scroll down to the pending message preview if necessary.
+        const chat = &host.getChannel(channel_id).?.per_kind.chat;
+        chat.new_messages = true;
+    }
 }
 
 pub fn channelCreate(core: *Core, cmd: *ui.ChannelCreate) !void {
@@ -1057,23 +1003,21 @@ pub fn channelCreate(core: *Core, cmd: *ui.ChannelCreate) !void {
         .name = cmd.name,
         .origin = cmd.origin,
     } });
-    try cmd.host.client.pending_requests.put(gpa, cmd.origin, @ptrCast(&cmd.status.impl.raw));
+    try cmd.host.pending_channel_create.put(gpa, cmd.origin, &cmd.status.impl);
 }
 
-/// Returns a future representing the frist connection attempt.
+/// Returns a future representing the first connection attempt.
 pub fn hostJoin(
     core: *Core,
-    identity: []const u8,
+    address: []const u8,
     username: []const u8,
     password: []const u8,
     fcs: *ui.FirstConnectionStatus,
 ) !Io.Future(error{Canceled}!void) {
-    const io = core.io;
-    if (core.hosts.identities.contains(identity)) return error.Duplicate;
-    return io.concurrent(network.runHostManager, .{
+    return core.io.concurrent(network.runHostManager, .{
         core,
         .{ .join = fcs },
-        identity,
+        address,
         username,
         password,
     });
@@ -1081,7 +1025,7 @@ pub fn hostJoin(
 
 pub fn callJoin(
     core: *Core,
-    host_id: HostId,
+    host_id: Host.Id,
     voice_id: proto.channel.Id,
 ) !Core.Audio.CapturePermission {
     // We ensure now that we can use the microphone but the actual audio
@@ -1090,7 +1034,7 @@ pub fn callJoin(
     const permission = core.audio.ensureCapturePermission();
     if (permission != .granted) return permission;
 
-    const host = core.hosts.get(host_id).?;
+    const host = core.getHost(host_id) orelse return .granted;
 
     log.debug("call join: '{}'", .{voice_id});
 
@@ -1126,7 +1070,7 @@ pub fn callSetMute(core: *Core, new_state: Audio.DeviceMuteState) Io.Cancelable!
     };
     ac.muted = new_state;
     if (transition) {
-        const host = core.hosts.get(ac.host_id).?;
+        const host = core.getHost(ac.host_id) orelse return;
         try core.sendToHost(host, .{ .call_update = .{
             .muted = new_state == .muted,
             .deafened = false,
@@ -1141,7 +1085,7 @@ pub fn callLeave(core: *Core) !void {
     ac.disconnectAndDeinit(core);
     core.active_call = null;
 
-    const host = core.hosts.get(host_id).?;
+    const host = core.getHost(host_id) orelse return;
     try core.sendToHost(host, .call_leave);
 }
 
@@ -1172,7 +1116,7 @@ pub fn sendToHost(core: *Core, host: *Host, packet: proto.client.Packet) Io.Canc
     const slice = aw.toOwnedSlice() catch |err| switch (err) {
         error.OutOfMemory => oom(),
     };
-    host.client.status.synced.tcp.queue.putOne(core.io, slice) catch |err| switch (err) {
+    host.connection.active.conn.tcp.queue.putOne(core.io, slice) catch |err| switch (err) {
         error.Closed => unreachable, // we never close this queue
         else => |e| return e,
     };

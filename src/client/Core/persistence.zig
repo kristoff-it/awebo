@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const folders = @import("folders");
-const awebo = @import("../../awebo.zig");
+const Host = @import("../Host.zig");
 const Core = @import("../Core.zig");
 const options = @import("options");
 
@@ -111,7 +111,7 @@ pub fn loadImpl(core: *Core) error{OutOfMemory}!void {
     const hosts_val = core.cfg.get("hosts") orelse return;
     var it = std.mem.tokenizeScalar(u8, hosts_val, '\n');
     var idx: u32 = 1;
-    blk: while (it.next()) |ident| : (idx += 1) {
+    blk: while (it.next()) |address| : (idx += 1) {
         const username = it.next() orelse {
             log.debug("missing username field from host file, abandoning", .{});
             break :blk;
@@ -120,61 +120,34 @@ pub fn loadImpl(core: *Core) error{OutOfMemory}!void {
             log.debug("missing password field from host file, abandoning", .{});
             break :blk;
         };
-        const h = core.hosts.add(core, ident, username, password, false) catch |err| switch (err) {
+        const db_path = try std.fmt.allocPrintSentinel(core.gpa, "{f}.db", .{
+            std.fs.path.fmtJoin(&.{ cache_path, address }),
+        }, 0);
+        defer core.gpa.free(db_path);
+        std.mem.replaceScalar(u8, db_path, ':', '_');
+
+        _ = core.addHost(.{
+            .address = address,
+            .username = username,
+            .password = password,
+            .db = .{ .existing = .{
+                .path = db_path,
+            } },
+        }) catch |err| switch (err) {
             // We never write duplicate data into the file, but
             // in case a user did this to themselves by editing the file
             // manually, we can be graceful about it, I guess.
             error.DuplicateHost => continue,
             error.OutOfMemory => return error.OutOfMemory,
         };
-
-        h.* = .{
-            .client = .{
-                .identity = ident,
-                .host_id = idx,
-                .username = username,
-            },
-        };
     }
 
-    for (core.hosts.items.values()) |*h| {
-        try initHostDb(core.gpa, cache_path, h);
+    for (core.hosts.items) |*host| {
+        try host.loadFromDatabase(core.gpa);
     }
 }
 
-pub fn initHostDb(gpa: Allocator, cache_path: []const u8, h: *awebo.Host) !void {
-    const identity = h.client.identity;
-    const username = h.client.username;
-    const password = h.client.password;
-    const id = h.client.host_id;
-
-    const db_path = try std.fmt.allocPrintSentinel(
-        gpa,
-        "{f}.db",
-        .{
-            std.fs.path.fmtJoin(&.{ cache_path, h.client.identity }),
-        },
-        0,
-    );
-    std.mem.replaceScalar(u8, db_path, ':', '_');
-    defer gpa.free(db_path);
-
-    const db: awebo.Database = .init(db_path, .create);
-    const qs = db.initQueries(awebo.Database.CommonQueries);
-    try db.loadHost(gpa, &qs, h);
-
-    h.client.identity = identity;
-    h.client.host_id = id;
-    h.client.max_uid = qs.select_max_uid.run(@src(), db, .{}).?.get(.max_uid);
-    h.client.username = username;
-    h.client.password = password;
-    h.client.db = db;
-    h.client.qs = qs;
-
-    log.debug("loaded host {} max_uid {}", .{ id, h.client.max_uid });
-}
-
-pub fn updateHosts(io: Io, hosts: []const awebo.Host) !void {
+pub fn updateHosts(io: Io, hosts: []const Host) !void {
     log.debug("updating hosts...", .{});
     const dir = cfg_dir orelse {
         log.debug("no cfg path, giving up", .{});
@@ -194,7 +167,7 @@ pub fn updateHosts(io: Io, hosts: []const awebo.Host) !void {
     const w = &writer_state.interface;
 
     for (hosts) |h| {
-        try w.print("{s}\n{s}\n{s}\n", .{ h.client.identity, h.client.username, h.client.password });
+        try w.print("{s}\n{s}\n{s}\n", .{ h.address, h.username, h.password });
     }
 
     try w.flush();

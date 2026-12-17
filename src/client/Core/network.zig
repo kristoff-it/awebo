@@ -8,9 +8,7 @@ const proto = @import("../../proto.zig");
 const opus = @import("../media/Audio/opus.zig");
 const persistence = @import("../Core/persistence.zig");
 const Core = @import("../Core.zig");
-const Media = @import("../Media.zig");
-const HostView = Core.HostView;
-const HostId = awebo.Host.ClientOnly.Id;
+const Host = @import("../Host.zig");
 const log = std.log.scoped(.net);
 
 pub const debug = if (builtin.mode != .debug) void else struct {
@@ -23,7 +21,7 @@ pub const debug = if (builtin.mode != .debug) void else struct {
 pub const HostConnectMode = union(enum) {
     join: *Core.ui.FirstConnectionStatus,
     connect: struct {
-        host_id: HostId,
+        host_id: Host.Id,
         max_uid: proto.Uid,
     },
 };
@@ -31,7 +29,7 @@ pub const HostConnectMode = union(enum) {
 pub fn runHostManager(
     core: *Core,
     mode: HostConnectMode,
-    identity: []const u8,
+    address: []const u8,
     username: []const u8,
     password: []const u8,
 ) error{Canceled}!void {
@@ -46,9 +44,9 @@ pub fn runHostManager(
         .connect => {},
     };
 
-    const addr = Io.net.IpAddress.parse(identity, 1991) catch unreachable; // already validated
+    const addr = Io.net.IpAddress.parse(address, 1991) catch unreachable; // already validated
     var hc: HostConnection = .{
-        .identity = identity,
+        .address = address,
         .username = username,
         .password = password,
         .tcp = .{
@@ -62,11 +60,16 @@ pub fn runHostManager(
         if (retry_count > 0) {
             if (mode == .connect) core.putEvent(.{ .host_update = .{
                 .host_id = mode.connect.host_id,
-                .new_status = .{ .disconnected = core.now() + (2 * std.time.ns_per_s) },
+                .new_status = .{ .failed = core.now() + (2 * std.time.ns_per_s) },
             } }) catch return;
             log.debug("disconnected, sleeping", .{});
             io.sleep(.fromSeconds(2), .real) catch return;
         }
+
+        if (mode == .connect) core.putEvent(.{ .host_update = .{
+            .host_id = mode.connect.host_id,
+            .new_status = .attempting,
+        } }) catch return;
 
         hc.tcp.stream = addr.connect(io, .{
             .mode = .stream,
@@ -183,7 +186,7 @@ fn runHostManagerFallible(
         .connect => {},
     }
 
-    const identity = hc.identity;
+    const address = hc.address;
     const username = hc.username;
     const password = hc.password;
     const w = &hc.tcp.writer_state.interface;
@@ -204,13 +207,13 @@ fn runHostManagerFallible(
 
     log.debug("sent auth request", .{});
 
-    {
+    const client_id: proto.client.Id = client_id: {
         var response_arena: std.heap.ArenaAllocator = .init(gpa);
         defer response_arena.deinit();
         const response: proto.server.Packet = try .read(response_arena.allocator(), r);
         switch (response) {
             .authenticate_reply => |auth_reply| switch (auth_reply.result) {
-                .authorized => {},
+                .authorized => |client_id| break :client_id client_id,
                 else => return error.AuthenticationFailed,
             },
             else => |_, response_tag| {
@@ -218,8 +221,8 @@ fn runHostManagerFallible(
                 return error.AweboProtocol;
             },
         }
-        log.debug("authenticated successfully", .{});
-    }
+    };
+    log.debug("authenticated successfully", .{});
 
     switch (mode) {
         .join => |fcs| fcs.update(core, @src(), .authenticated),
@@ -227,14 +230,34 @@ fn runHostManagerFallible(
     }
 
     const host_id = switch (mode) {
-        .connect => |c| c.host_id,
+        .connect => |c| host_id: {
+            var locked = try core.lockStateCancelable();
+            defer locked.unlock();
+            if (core.getHost(c.host_id)) |host| {
+                host.updateSelfUserId(client_id.user_id);
+            }
+            break :host_id c.host_id;
+        },
         .join => |fcs| blk: {
-            const host_id = lock: {
+            const host_id = host: {
+                const db_path = try std.fmt.allocPrintSentinel(gpa, "{f}.db", .{
+                    std.fs.path.fmtJoin(&.{ core.cache_path, address }),
+                }, 0);
+                defer gpa.free(db_path);
+                std.mem.replaceScalar(u8, db_path, ':', '_');
                 var locked = try core.lockStateCancelable();
                 defer locked.unlock();
-                const host = try core.hosts.add(core, identity, username, password, true);
-                try persistence.initHostDb(gpa, core.cache_path, host);
-                break :lock host.client.host_id;
+                const host = try core.addHost(.{
+                    .address = address,
+                    .username = username,
+                    .password = password,
+                    .db = .{ .create = .{
+                        .path = db_path,
+                        .user_id = client_id.user_id,
+                    } },
+                });
+                try persistence.updateHosts(core.io, core.hosts.items);
+                break :host host;
             };
 
             log.debug("host added successfully", .{});
@@ -256,7 +279,11 @@ fn runHostManagerFallible(
     log.debug("notifying core we connected successfully", .{});
     try core.putEvent(.{ .host_update = .{
         .host_id = host_id,
-        .new_status = .{ .connected = hc },
+        .new_status = .{ .active = .{
+            .conn = hc,
+            .client_slot = client_id.slot,
+            .synced = false,
+        } },
     } });
 
     try select.concurrent(.receive, runHostReceive, .{ core, hc, host_id });
@@ -271,7 +298,7 @@ fn runHostManagerFallible(
 fn runHostReceive(
     core: *Core,
     hc: *HostConnection,
-    id: awebo.Host.ClientOnly.Id,
+    host_id: Host.Id,
 ) !void {
     log.debug("{s} started", .{@src().fn_name});
     defer log.debug("{s} exited", .{@src().fn_name});
@@ -298,7 +325,7 @@ fn runHostReceive(
                 return error.InvalidPacket;
             },
             else => try core.putEvent(.{ .net_packet = .{
-                .host_id = id,
+                .host_id = host_id,
                 .packet = packet,
             } }),
         }
@@ -340,7 +367,7 @@ pub fn runHostMediaManager(
     log.debug("{s} started", .{@src().fn_name});
     defer log.debug("{s} exited", .{@src().fn_name});
 
-    const server = Io.net.IpAddress.parse(hc.identity, 1992) catch unreachable;
+    const server = Io.net.IpAddress.parse(hc.address, 1992) catch unreachable;
     const addr = Io.net.IpAddress.parse("0.0.0.0", 0) catch unreachable;
     const sock: Io.net.Socket = addr.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch |err| {
         std.process.fatal("unable to bing socket: {t}", .{err});
@@ -555,7 +582,7 @@ fn runHostMediaSender(
 }
 
 pub const HostConnection = struct {
-    identity: []const u8,
+    address: []const u8,
     username: []const u8,
     password: []const u8,
     tcp: struct {

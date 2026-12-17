@@ -7,8 +7,7 @@ const assert = std.debug.assert();
 const Allocator = std.mem.Allocator;
 const Core = @import("../Core.zig");
 const proto = @import("../../proto.zig");
-const awebo = @import("../../awebo.zig");
-const Host = awebo.Host;
+const Host = @import("../Host.zig");
 
 /// The progress status of a async / long-running task.
 /// Uses atomic operations internally for cross-thread

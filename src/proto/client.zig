@@ -32,16 +32,26 @@ pub const Packet = union(enum(u8)) {
     }
 };
 
-/// A client ID is a user ID + a client slot number.
+/// A user may connect on multiple clients simultaneously; different clients for the same user are
+/// differentiated by their "slot" which is a 4-bit integer (therefore allowing 16 simultaneous
+/// connections per user). See also `Id`.
+pub const Slot = enum(u4) { _ };
+
+/// A client is identified by a user ID alongside a `Slot`.
 pub const Id = packed struct(u30) {
     user_id: proto.user.Id,
-    slot: u4,
+    slot: Slot,
+
+    pub const invalid: proto.client.Id = .{
+        .user_id = .invalid,
+        .slot = @fromBackingInt(0),
+    };
 
     pub fn toInt(id: Id) @Int(.unsigned, @bitSizeOf(Id)) {
         return @bitCast(id);
     }
     pub fn format(id: Id, w: *Io.Writer) !void {
-        try w.print("{f}-{}", .{ id.user_id, id.slot });
+        try w.print("{f}-{d}", .{ id.user_id, id.slot });
     }
 
     pub fn eql(lhs: Id, rhs: Id) bool {

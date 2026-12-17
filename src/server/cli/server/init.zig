@@ -52,7 +52,7 @@ fn seed(
     };
 
     const admin = qs.insert_user.runReturning(@src(), db, .id, .{
-        .created = 0,
+        .created = @fromBackingInt(0), // TODO
         .update_uid = id.new(proto.Uid),
         .handle = cmd.owner.handle,
         .invited_by = @fromBackingInt(@intCast(1)),
@@ -66,7 +66,7 @@ fn seed(
     });
 
     const user = qs.insert_user.runReturning(@src(), db, .id, .{
-        .created = 0,
+        .created = @fromBackingInt(0), // TODO
         .update_uid = id.new(proto.Uid),
         .handle = "user",
         .invited_by = @fromBackingInt(@intCast(1)),

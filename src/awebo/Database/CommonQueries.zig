@@ -75,7 +75,7 @@ select_max_uid: Query(blk: {
     .cols = struct { max_uid: proto.Uid },
 }),
 
-select_host_info: Query(
+select_host_kvs: Query(
     \\SELECT key, value FROM host;
 ,
     .{
@@ -86,6 +86,19 @@ select_host_info: Query(
             // value has a different type per row,
             // use .getAs() to specify the expected type
         },
+    },
+),
+
+select_host_kv: Query(
+    \\SELECT value FROM host WHERE key = ?;
+,
+    .{
+        .kind = .row,
+        .cols = struct {
+            /// The value has a different type per row; use .getAs() to specify the expected type.
+            value: void,
+        },
+        .args = struct { key: []const u8 },
     },
 ),
 
@@ -165,7 +178,7 @@ select_chat_present: Query(
 }),
 
 select_users: Query(
-    \\SELECT id, created, update_uid, handle, power, invited_by, display_name FROM users
+    \\SELECT id, created, update_uid, handle, power, invited_by, display_name, avatar FROM users
 , .{
     .kind = .rows,
     .cols = struct {
@@ -176,6 +189,7 @@ select_users: Query(
         power: proto.user.Power,
         invited_by: ?proto.user.Id,
         display_name: []const u8,
+        avatar: ?[]const u8,
     },
 }),
 
@@ -192,7 +206,7 @@ insert_user: Query(
     .kind = .returning,
     .cols = struct { id: proto.user.Id },
     .args = struct {
-        created: u64,
+        created: proto.Date,
         update_uid: proto.Uid,
         invited_by: ?proto.user.Id,
         power: proto.user.Power,
@@ -306,7 +320,7 @@ upsert_user: Query(
     .kind = .exec,
     .args = struct {
         id: proto.user.Id,
-        created: u64,
+        created: proto.Date,
         update_uid: proto.Uid,
         invited_by: ?proto.user.Id,
         power: proto.user.Power,

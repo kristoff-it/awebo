@@ -217,7 +217,7 @@ pub fn processEncodedFrame(
         // });
 
         const header: media.Header = .{
-            .stream_id = .{ .client_id = .{ .slot = 0, .user_id = .invalid }, .kind = vc.kind.streamKind() },
+            .stream_id = .{ .client_id = .invalid, .kind = vc.kind.streamKind() },
             .sequence = vc.active.?.sequence,
         };
 

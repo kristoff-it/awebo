@@ -8,7 +8,6 @@ const wayland = @import("wayland");
 const wl = wayland.client.wl;
 const wl_ext = wayland.client.ext;
 const Allocator = std.mem.Allocator;
-const awebo = @import("../../../awebo.zig");
 const video = @import("../video.zig");
 const Core = @import("../../Core.zig");
 const log = std.log.scoped(.wayland_screen_capture);

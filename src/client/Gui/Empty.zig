@@ -5,7 +5,6 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const dvui = @import("dvui");
 const awebo = @import("../../awebo.zig");
-const Host = awebo.Host;
 const Core = @import("../Core.zig");
 
 const log = std.log.scoped(.@"gui/empty");
