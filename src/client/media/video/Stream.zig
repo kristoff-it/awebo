@@ -83,8 +83,8 @@ pub fn create(
     });
     errdefer vs.packet_buffer.deinit(core.gpa);
 
-    vs.decoder = try .init(vs.format.config, .fromProtoCodec(vs.format.codec), extradata);
-    errdefer vs.decoder.deinit();
+    vs.decoder = try .init(core.gpa, vs.format.config, .fromProtoCodec(vs.format.codec), extradata);
+    errdefer vs.decoder.deinit(core.gpa);
 
     var frame0: video.Decoder.Frame = try .create();
     errdefer frame0.destroy();
@@ -104,7 +104,7 @@ pub fn destroy(vs: *video.Stream, gpa: Allocator) void {
     // The video thread must exit before we can deinit decoder or packets.
     vs.video_thread.cancel(vs.core.io);
     for (&vs.frames) |*f| f.destroy();
-    vs.decoder.deinit();
+    vs.decoder.deinit(gpa);
     vs.packet_buffer.deinit(gpa);
     if (vs.ui_data) |ui| ui.deinit(gpa, ui.context, ui.data);
     gpa.destroy(vs);
@@ -203,15 +203,12 @@ fn videoThreadFallible(vs: *video.Stream) !void {
         }
 
         const delta_ms: u32 = vs.decodeFrame(packet.payload) catch |err| switch (err) {
-            error.SendPacketFailed,
-            error.ReceiveFrameFailed,
-            error.NeedMoreData,
-            error.EndOfStream,
-            => |e| {
+            error.OutOfMemory => std.process.fatal("oom", .{}),
+            error.RetryableFailure => {
                 if (packet.partial) {
-                    log.warn("failed to decode partial packet: {t}", .{e});
+                    log.warn("failed to decode partial packet", .{});
                 } else {
-                    log.err("failed to decode complete packet: {t}", .{e});
+                    log.err("failed to decode complete packet", .{});
                 }
                 // The decoder is in an invalid state, so we need to reinitialize it and
                 // continue from the next keyframe.
@@ -259,7 +256,7 @@ fn decodeFrame(vs: *video.Stream, framed_data: []const u8) !u32 {
         unreachable; // i'm no mathematician but i don't think `{front,latest}` can be a superset of `{0,1,2}`
     };
 
-    try vs.decoder.decodeFrame(&vs.frames[@backingInt(frame_index)], data);
+    try vs.decoder.decodeFrame(&vs.frames[@backingInt(frame_index)], data, vs.core.gpa);
 
     // Make the frame available by updating `frame_indices.latest`
     while (vs.frame_indices.cmpxchgWeak(prev_frame_indices, .{

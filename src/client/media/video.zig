@@ -1,6 +1,9 @@
 pub const Capture = @import("video/Capture.zig");
 pub const Stream = @import("video/Stream.zig");
-pub const Decoder = @import("video/Decoder.zig");
+pub const Decoder = switch (builtin.target.os.tag) {
+    .macos => @import("video/MacOsDecoder.zig"),
+    else => @import("video/FfmpegDecoder.zig"),
+};
 pub const FfmpegScaler = @import("video/FfmpegScaler.zig");
 
 pub const ColorRepr = union(enum) {
@@ -100,13 +103,19 @@ pub const Image = union(enum) {
     };
 };
 
-pub const CoreVideoPixelBuffer = struct {
+pub const CoreVideoPixelBuffer = opaque {
     comptime {
         std.debug.assert(builtin.target.os.tag == .macos);
     }
 
     extern fn frameRelease(*CoreVideoPixelBuffer) void;
     pub const release = frameRelease;
+
+    extern fn frameGetWidth(*CoreVideoPixelBuffer) u32;
+    pub const getWidth = frameGetWidth;
+
+    extern fn frameGetHeight(*CoreVideoPixelBuffer) u32;
+    pub const getHeight = frameGetHeight;
 
     const RawImage = extern struct {
         image_format: enum(u8) {
@@ -158,5 +167,22 @@ pub const CoreVideoPixelBuffer = struct {
     }
 };
 
+/// Defined separately from `proto.media.Format.Codec` because local decoding
+/// needs to support more formats, e.g. mjpeg (see webcam capture).
+pub const Codec = enum {
+    h264,
+    hevc,
+    av1,
+    mjpeg,
+    pub fn fromProtoCodec(codec: proto.media.Format.Codec) Codec {
+        return switch (codec) {
+            .h264 => .h264,
+            .hevc => .hevc,
+            .av1 => .av1,
+        };
+    }
+};
+
 const std = @import("std");
 const builtin = @import("builtin");
+const proto = @import("../../proto.zig");

@@ -89,6 +89,14 @@ InMemoryImage frameGetImage(CVPixelBufferRef pixelBuffer) {
   }
 }
 
+UInt32 frameGetWidth(CVPixelBufferRef pixelBuffer) {
+  return (UInt32)CVPixelBufferGetWidth(pixelBuffer);
+}
+
+UInt32 frameGetHeight(CVPixelBufferRef pixelBuffer) {
+  return (UInt32)CVPixelBufferGetHeight(pixelBuffer);
+}
+
 void frameRelease(CVPixelBufferRef pixelBuffer) {
   CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
   CFRelease(pixelBuffer);

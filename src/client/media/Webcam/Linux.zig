@@ -202,7 +202,7 @@ fn captureThreadFallible(
     });
 
     var decoder: video.Decoder = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else blk: {
-        break :blk video.Decoder.init(.{
+        break :blk video.Decoder.init(gpa, .{
             .width = @intCast(src.width),
             .height = @intCast(src.height),
             .fps = @intCast(src.fps),
@@ -212,7 +212,7 @@ fn captureThreadFallible(
         };
     };
     defer if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) {} else {
-        decoder.deinit();
+        decoder.deinit(gpa);
     };
 
     var decoder_frame: video.Decoder.Frame = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else try .create();
@@ -487,7 +487,7 @@ fn captureThreadFallible(
             } } },
             c.V4L2_PIX_FMT_MJPEG => image: {
                 const data = b.bytes.ptr[0..buffer_info.length];
-                decoder.decodeFrame(&decoder_frame, data) catch |err| {
+                decoder.decodeFrame(&decoder_frame, data, gpa) catch |err| {
                     log.err("failed to decode frame: {t}", .{err});
                     continue;
                 };

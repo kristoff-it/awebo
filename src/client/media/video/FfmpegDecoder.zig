@@ -45,25 +45,14 @@ pub const Frame = struct {
     }
 };
 
-pub const Codec = enum {
-    h264,
-    hevc,
-    av1,
-    mjpeg,
-    pub fn fromProtoCodec(codec: proto.media.Format.Codec) Codec {
-        return switch (codec) {
-            .h264 => .h264,
-            .hevc => .hevc,
-            .av1 => .av1,
-        };
-    }
-};
-
 pub fn init(
+    gpa: Allocator,
     config: proto.media.Config,
-    codec: Codec,
+    codec: video.Codec,
     extradata: []const u8,
 ) error{ OutOfMemory, NoSuitableCodec }!Decoder {
+    _ = gpa;
+
     var packet: *c.AVPacket = c.av_packet_alloc() orelse return error.OutOfMemory;
     errdefer c.av_packet_free(@ptrCast(&packet));
 
@@ -159,7 +148,8 @@ pub fn init(
     };
 }
 
-pub fn deinit(d: *Decoder) void {
+pub fn deinit(d: *Decoder, gpa: Allocator) void {
+    _ = gpa;
     c.av_packet_free(@ptrCast(&d.packet));
     c.avcodec_free_context(@ptrCast(&d.ctx)); // also frees extradata
 }
@@ -172,23 +162,51 @@ pub fn decodeFrame(
     d: *Decoder,
     dest_frame: *Frame,
     data: []const u8,
-) !void {
+    gpa: Allocator,
+) error{ OutOfMemory, RetryableFailure }!void {
+    _ = gpa;
+
     d.packet.data = @constCast(data.ptr);
     d.packet.size = @intCast(data.len);
 
-    {
-        const ret = c.avcodec_send_packet(d.ctx, d.packet);
-        if (ret < 0) return error.SendPacketFailed;
+    switch (c.avcodec_send_packet(d.ctx, d.packet)) {
+        0 => {},
+        1...std.math.maxInt(c_int) => unreachable, // this function always returns 0 on success
+        -@as(c_int, c.EINVAL) => unreachable, // our usage is valid
+        -@as(c_int, c.ENOMEM) => {
+            log.warn("avcodec_send_packet returned AVERROR(ENOMEM)", .{});
+            return error.OutOfMemory;
+        },
+        -@as(c_int, c.EAGAIN) => {
+            log.warn("avcodec_send_packet returned AVERROR(EAGAIN)", .{});
+            return error.RetryableFailure;
+        },
+        c.AVERROR_EOF => {
+            log.warn("avcodec_send_packet returned AVERROR_EOF", .{});
+            return error.RetryableFailure;
+        },
+        else => |ret| {
+            log.warn("avcodec_send_packet failed with decoding error '{d}'", .{ret});
+            return error.RetryableFailure;
+        },
     }
 
-    {
-        const ret = c.avcodec_receive_frame(d.ctx, dest_frame.avframe);
-        if (ret < 0) {
-            const averror_eagain = -@as(c_int, c.EAGAIN);
-            if (ret == averror_eagain) return error.NeedMoreData;
-            if (ret == c.AVERROR_EOF) return error.EndOfStream;
-            return error.ReceiveFrameFailed;
-        }
+    switch (c.avcodec_receive_frame(d.ctx, dest_frame.avframe)) {
+        0 => {},
+        1...std.math.maxInt(c_int) => unreachable, // this function always returns 0 on success
+        -@as(c_int, c.EINVAL) => unreachable, // our usage is valid
+        -@as(c_int, c.EAGAIN) => {
+            log.warn("avcodec_receive_frame returned AVERROR(EAGAIN)", .{});
+            return error.RetryableFailure;
+        },
+        c.AVERROR_EOF => {
+            log.warn("avcodec_receive_frame returned AVERROR_EOF", .{});
+            return error.RetryableFailure;
+        },
+        else => |ret| {
+            log.warn("avcodec_receive_frame failed with decoding error '{d}'", .{ret});
+            return error.RetryableFailure;
+        },
     }
 
     // I'm not sure if all codecs copy these fields over to the frame after populating them on the

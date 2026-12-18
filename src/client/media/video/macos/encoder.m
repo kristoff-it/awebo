@@ -156,7 +156,9 @@ void encoderManagerDeinit(void *ptr) {
   VTCompressionSessionCompleteFrames(manager.session, kCMTimeIndefinite);
   VTCompressionSessionInvalidate(manager.session);
   CFRelease(manager.session);
+  CFRelease(manager.extradata);
   manager.session = NULL;
+  manager.extradata = NULL;
 }
 void encoderManagerFrame(void *ptr, CVPixelBufferRef pixelBuffer,
                          UInt64 pts_ms) {
