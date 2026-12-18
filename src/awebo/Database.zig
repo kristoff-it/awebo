@@ -151,101 +151,8 @@ pub fn isEmpty(db: Database) bool {
     return r == null;
 }
 
-pub fn loadHost(
-    db: Database,
-    gpa: Allocator,
-    qs: *const awebo.Database.CommonQueries,
-    h: *awebo.Host,
-) !void {
-    if (context != .client) @compileError("client only");
-    // {
-    //     const query = "SELECT value FROM host WHERE key = 'name'";
-    //     const maybe_row = db.row(query, .{}) catch db.fatal(@src());
-    //     const r = maybe_row orelse {
-    //         h.* = .{};
-    //         return;
-    //     };
-    //     h.name = try r.text(gpa, .value);
-    h.name = try gpa.dupe(u8, "banana");
-    // }
-
-    {
-        var rs = qs.select_users.run(@src(), db, .{});
-        while (rs.next()) |r| {
-            const user: awebo.User = .{
-                .id = r.get(.id),
-                .created = r.get(.created),
-                .handle = try r.text(gpa, .handle),
-                .power = r.get(.power),
-                .update_uid = r.get(.update_uid),
-                .invited_by = r.get(.invited_by),
-                .display_name = try r.text(gpa, .display_name),
-                .avatar = "arst",
-            };
-            log.debug("loaded {f}", .{user});
-            h.users.set(gpa, user) catch oom();
-        }
-    }
-
-    {
-        var rs = qs.select_channels.run(@src(), db, .{});
-        while (rs.next()) |r| {
-            const kind = r.get(.kind);
-            const channel: awebo.Channel = .{
-                .id = r.get(.id),
-                .name = try r.text(gpa, .name),
-                .update_uid = r.get(.update_uid),
-                .privacy = r.get(.privacy),
-                .kind = switch (kind) {
-                    inline else => |tag| @unionInit(
-                        awebo.Channel.Kind,
-                        @tagName(tag),
-                        .{},
-                    ),
-                },
-            };
-
-            try h.channels.set(gpa, channel);
-            log.debug("loaded {f}", .{channel});
-
-            //getme
-            // if (channel.kind == .chat) {
-            //     var msgs = qs.select_channel_messages.run(@src(), db, .{
-            //         .channel = channel.id,
-            //         .limit = 64,
-            //     });
-
-            //     while (msgs.next()) |m| {
-            //         const msg: awebo.Message = .{
-            //             .id = m.get(.uid),
-            //             .origin = m.get(.origin),
-            //             .created = m.get(.created),
-            //             .update_uid = m.get(.update_uid),
-            //             .kind = m.get(.kind),
-            //             .author = m.get(.author),
-            //             .text = try m.text(gpa, .body),
-            //         };
-            //         try channel.kind.chat.messages.backfill(gpa, msg);
-            //         log.debug("loaded chat message: {f}", .{msg});
-            //     }
-            // }
-
-        }
-    }
-}
-
 pub fn fatal(db: Database, src: std.builtin.SourceLocation) noreturn {
     std.debug.panic("{s}:{}: fatal db error: {s}", .{ src.file, src.line, db.conn.lastError() });
-}
-
-fn fatalErr(err: anyerror) noreturn {
-    log.err("fatal error: {t}", .{err});
-    if (builtin.mode == .debug) @breakpoint();
-    std.process.exit(1);
-}
-
-fn oom() noreturn {
-    std.process.fatal("oom", .{});
 }
 
 test "test common queries" {
@@ -473,12 +380,11 @@ pub const AnyArg = union(enum) {
     num: i64,
 
     pub fn init(value: anytype) AnyArg {
-        const T = @TypeOf(value);
-        switch (T) {
-            []const u8 => return .{ .string = value },
-            i64, u64, usize => return .{ .num = @intCast(value) },
+        return switch (@TypeOf(value)) {
+            []const u8 => .{ .string = value },
             bool => .{ .num = @intFromBool(value) },
-            else => @compileError("type " ++ @typeName(T) ++ " not supported"),
-        }
+            usize => .{ .num = @bitCast(@as(u64, value)) },
+            else => .{ .num = @bitCast(value) },
+        };
     }
 };

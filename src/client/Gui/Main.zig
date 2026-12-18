@@ -2,7 +2,6 @@ const Main = @This();
 
 const std = @import("std");
 const dvui = @import("dvui");
-const awebo = @import("../../awebo.zig");
 const HostBar = @import("Main/HostBar.zig");
 const ChannelList = @import("Main/ChannelList.zig");
 const HomePanel = @import("Main/HomePanel.zig");
@@ -10,8 +9,6 @@ const ChatPanel = @import("Main/ChatPanel.zig");
 const VoicePanel = @import("Main/VoicePanel.zig");
 const Gui = @import("../Gui.zig");
 const Core = @import("../Core.zig");
-const Host = awebo.Host;
-const Voice = awebo.channels.Voice;
 
 subviews: struct {
     host_bar: HostBar = .{},
@@ -22,12 +19,15 @@ subviews: struct {
 } = .{},
 
 pub fn draw(main: *Main, core: *Core, active_scene: *Gui.ActiveScene) !void {
-    if (core.active_host == 0) {
-        core.active_host = core.hosts.items.keys()[0];
+    if (core.active_host == null) {
+        std.debug.assert(core.hosts.items.len > 0);
+        core.active_host = @fromBackingInt(0);
     }
-
-    const h = core.hosts.get(core.active_host).?;
-    const frozen = h.client.status != .synced;
+    const h = core.getHost(core.active_host.?).?;
+    const frozen: bool = switch (h.connection) {
+        .active => |a| !a.synced,
+        else => true,
+    };
 
     if (core.error_messages.items.len > 0) {
         const fw = dvui.floatingWindow(@src(), .{ .modal = true }, .{
@@ -35,7 +35,9 @@ pub fn draw(main: *Main, core: *Core, active_scene: *Gui.ActiveScene) !void {
         });
         defer fw.deinit();
 
-        fw.dragAreaSet(dvui.windowHeader("Error Message(s)", "", null));
+        fw.dragAreaSet(dvui.windowHeader(.{
+            .title = "Error Message(s)",
+        }));
 
         const vbox = dvui.box(@src(), .{ .dir = .vertical }, .{});
         defer vbox.deinit();
@@ -67,9 +69,12 @@ pub fn draw(main: *Main, core: *Core, active_scene: *Gui.ActiveScene) !void {
             });
             defer bar.deinit();
 
-            switch (h.client.status) {
-                .synced => unreachable,
-                .disconnected => |retry_time| {
+            switch (h.connection) {
+                .none => {},
+                .attempting => {
+                    dvui.labelNoFmt(@src(), "connecting", .{}, .{ .gravity_x = 0.5 });
+                },
+                .failed => |retry_time| {
                     {
                         const millis = @divFloor(dvui.frameTimeNS(), 1_000_000);
                         const left = @as(i32, @intCast(@rem(millis, 1000)));
@@ -77,16 +82,16 @@ pub fn draw(main: *Main, core: *Core, active_scene: *Gui.ActiveScene) !void {
                     }
 
                     {
-                        const left_ns: f32 = @floatFromInt(retry_time -| core.now());
-                        const left_s = left_ns / std.time.ns_per_s;
-                        dvui.label(@src(), "reconnecting in {:.0}s", .{left_s}, .{
+                        const left_s = @divCeil(retry_time -| core.now(), std.time.ns_per_s);
+                        dvui.label(@src(), "reconnecting in {d}s", .{left_s}, .{
                             .gravity_x = 0.5,
                             .color_text = .yellow,
                         });
                     }
                 },
-                else => {
-                    dvui.labelNoFmt(@src(), @tagName(h.client.status), .{}, .{ .gravity_x = 0.5 });
+                .active => |active| {
+                    std.debug.assert(!active.synced); // otherwise `frozen` would be `false`
+                    dvui.labelNoFmt(@src(), "synchronizing", .{}, .{ .gravity_x = 0.5 });
                 },
             }
         }
@@ -97,8 +102,8 @@ pub fn draw(main: *Main, core: *Core, active_scene: *Gui.ActiveScene) !void {
         });
         defer hbox.deinit();
         try main.subviews.channel_list.draw(core, active_scene);
-        if (h.client.active_channel) |ac| {
-            switch (h.channels.get(ac).?.kind) {
+        if (h.active_channel) |ac| {
+            switch (h.getChannel(ac).?.per_kind) {
                 .chat => try main.subviews.chat_panel.draw(core, frozen),
                 .voice => try main.subviews.voice_panel.draw(core, frozen),
             }

@@ -8,22 +8,20 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const zeit = @import("zeit");
 const cli = @import("../cli.zig");
-const awebo = @import("../awebo.zig");
-const proto = awebo.protocol;
-const Host = awebo.Host;
-const HostId = awebo.Host.ClientOnly.Id;
-const Channel = awebo.Channel;
-const Chat = Channel.Chat;
-const Voice = Channel.Voice;
+const proto = @import("../proto.zig");
+const Host = @import("Host.zig");
+const Message = @import("Message.zig");
 const network = @import("Core/network.zig");
 const persistence = @import("Core/persistence.zig");
 pub const ScreenCapture = @import("media/Screen.zig");
 pub const WebcamCapture = @import("media/Webcam.zig");
 pub const Audio = @import("media/Audio.zig");
-pub const VideoStream = @import("media/VideoStream.zig");
+pub const video = @import("media/video.zig");
 
 io: Io,
 gpa: Allocator,
+/// `undefined` before `Core.run`.
+arena: Allocator,
 environ: *std.process.Environ.Map,
 /// Set to true once data has been loaded from disk.
 loaded: std.atomic.Value(bool) = .init(false),
@@ -38,11 +36,18 @@ mutex: Io.Mutex = .init,
 /// Set to an error message when the core logic encounters an unrecoverable error.
 /// The application should show an error dialog and shutdown when this happens.
 failure: UnrecoverableFailure = .none,
-hosts: Hosts = .{},
-active_host: awebo.Host.ClientOnly.Id = 0,
-message_window: awebo.Channel.Chat.MessageWindow = .{},
+hosts: std.ArrayList(Host),
+/// Accessed with `Host.AddressAdapter`.
+hosts_by_address: std.array_hash_map.Auto(void, void),
+hosts_by_id: std.array_hash_map.Auto(Host.Id, void),
+next_host_id: Host.Id,
+active_host: ?Host.Id,
+message_window: Message.Window = .{},
 
-cfg: std.StringHashMapUnmanaged([]const u8) = .{},
+/// Keys and values are owned by `arena` (but the hash map itself is allocated in `gpa`).
+cfg: std.StringHashMapUnmanaged([]const u8),
+
+net_packet_buffers: NetPacketBuffers,
 
 active_call: ?ActiveCall = null,
 
@@ -52,8 +57,39 @@ webcam_capture: WebcamCapture = undefined,
 
 error_messages: std.ArrayList([]const u8) = .empty,
 
-// this is only set to pass the message to `chat_panel`
-search_messages_reply: ?awebo.protocol.server.SearchMessagesReply = null,
+search_messages: struct {
+    mutex: Io.Mutex,
+    arena: std.heap.ArenaAllocator.State,
+    origin: ?u64,
+    query: []const u8,
+    results: ?[]const SearchResult,
+},
+
+outgoing_media_packet_ready: Io.Event,
+
+pub const SearchResult = struct {
+    channel: proto.channel.Id,
+    id: proto.message.Id,
+    created: proto.Date,
+    author: proto.user.Id,
+    preview: []const u8,
+};
+
+const NetPacketBuffers = struct {
+    const capacity = 32;
+    comptime {
+        assert(std.math.isPowerOfTwo(capacity));
+    }
+    /// `capacity` must be a power of two so that we can use wrapping arithmetic on this type to
+    /// create a ring buffer in the `buffers` field.
+    const Index = @Int(.unsigned, std.math.log2(capacity));
+
+    buffers: [capacity]std.heap.ArenaAllocator.State,
+    available: Io.Semaphore,
+    /// This value is truncated to an `Index` before use, so that a simple atomic increment can be
+    /// used rather than requiring a cmpxchg loop.
+    next_index: std.atomic.Value(usize),
+};
 
 pub const ui = @import("Core/ui.zig");
 pub const Device = @import("Device.zig");
@@ -67,48 +103,34 @@ pub const UnrecoverableFailure = union(enum) {
     db_load: anyerror,
 };
 
-pub const Hosts = struct {
-    last_id: u32 = 0,
-    items: std.AutoArrayHashMapUnmanaged(Host.ClientOnly.Id, Host) = .{},
-    identities: std.StringHashMapUnmanaged(Host.ClientOnly.Id) = .{},
+pub fn getHost(core: *Core, id: Host.Id) ?*Host {
+    const index = core.hosts_by_id.getIndex(id) orelse return null;
+    return &core.hosts.items[index];
+}
+pub fn addHost(core: *Core, opts: Host.InitOptions) (Allocator.Error || error{DuplicateHost})!Host.Id {
+    const gpa = core.gpa;
 
-    pub fn get(hosts: @This(), id: Host.ClientOnly.Id) ?*Host {
-        return hosts.items.getPtr(id);
-    }
+    try core.hosts_by_id.ensureUnusedCapacity(gpa, 1);
+    try core.hosts.ensureUnusedCapacity(gpa, 1);
+    const adapter: Host.AddressAdapter = .{ .hosts = core.hosts.items };
+    const gop = try core.hosts_by_address.getOrPutAdapted(gpa, opts.address, adapter);
+    if (gop.found_existing) return error.DuplicateHost;
+    errdefer _ = core.hosts_by_address.pop().?;
 
-    pub fn add(
-        hosts: *@This(),
-        core: *Core,
-        identity: []const u8,
-        username: []const u8,
-        password: []const u8,
-        save: bool,
-    ) error{ DuplicateHost, OutOfMemory }!*Host {
-        const gpa = core.gpa;
-        const io = core.io;
-        const index_gop = try hosts.identities.getOrPut(gpa, identity);
-        if (index_gop.found_existing) return error.DuplicateHost;
-        errdefer _ = hosts.identities.remove(identity);
+    const host: Host = try .init(gpa, opts);
+    errdefer comptime unreachable;
 
-        hosts.last_id += 1;
-        index_gop.value_ptr.* = hosts.last_id;
+    const host_id = core.next_host_id;
+    core.next_host_id = @fromBackingInt(@backingInt(host_id) + 1);
 
-        const gop = try hosts.items.getOrPutValue(gpa, hosts.last_id, .{
-            .client = .{
-                .identity = identity,
-                .host_id = hosts.last_id,
-                .username = username,
-                .password = password,
-            },
-        });
+    assert(gop.index == core.hosts.items.len);
+    core.hosts.appendAssumeCapacity(host);
 
-        // We gained a new server, let's update our persisted data.
-        if (save) persistence.updateHosts(io, hosts.items.values()) catch |err| {
-            log.err("error while saving config: {t}", .{err});
-        };
-        return gop.value_ptr;
-    }
-};
+    assert(gop.index == core.hosts_by_id.count());
+    core.hosts_by_id.putAssumeCapacityNoClobber(host_id, {});
+
+    return host_id;
+}
 
 // This init function should be kept lightweight, we run it in the main thread
 // and it blocks showing the initial spinner animation. Core.run will perform
@@ -122,9 +144,15 @@ pub fn init(
 ) !Core {
     return .{
         .gpa = gpa,
+        .arena = undefined,
         .io = io,
         .environ = environ,
         .start_time = .now(io, .awake),
+        .hosts = .empty,
+        .hosts_by_address = .empty,
+        .hosts_by_id = .empty,
+        .next_host_id = @fromBackingInt(0),
+        .active_host = null,
         .refresh = refreshFn,
         .command_queue = .init(command_queue_buffer),
         .tz = zeit.local(gpa, io, .{}) catch |err| {
@@ -132,69 +160,87 @@ pub fn init(
         },
         .webcam_capture = undefined, // inited in Core.run
         .audio = undefined, // inited in Core.run
+        .cfg = .empty,
+        .net_packet_buffers = .{
+            .buffers = @splat(.init),
+            .available = .{ .permits = NetPacketBuffers.capacity },
+            .next_index = .init(0),
+        },
+        .outgoing_media_packet_ready = .unset,
+        .search_messages = .{
+            .mutex = .init,
+            .arena = .init,
+            .origin = null,
+            .query = &.{},
+            .results = null,
+        },
     };
 }
 
 // Should only denit what is inited in init().
 // Resources inited in Core.run should be deinited by Core.run.
 pub fn deinit(core: *Core) void {
-    for (core.hosts.items.values()) |*host| {
-        host.deinit(core.gpa);
+    const gpa = core.gpa;
+    for (&core.net_packet_buffers.buffers) |packet_arena| {
+        packet_arena.promote(gpa).deinit();
     }
-    core.hosts.identities.deinit(core.gpa);
-    core.hosts.items.deinit(core.gpa);
-    var iter = core.cfg.iterator();
-    while (iter.next()) |entry| {
-        core.gpa.free(entry.key_ptr.*);
-        core.gpa.free(entry.value_ptr.*);
+    for (core.hosts.items) |*host| {
+        host.deinit(gpa);
     }
-    core.cfg.deinit(core.gpa);
+    core.hosts.deinit(gpa);
+    core.hosts_by_address.deinit(gpa);
+    core.hosts_by_id.deinit(gpa);
+    core.message_window.deinit(gpa);
+    core.cfg.deinit(gpa);
     core.tz.deinit();
 }
 
-pub fn run(core: *Core) void {
+pub fn run(core: *Core) Io.Cancelable!void {
     const io = core.io;
+    const gpa = core.gpa;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    core.arena = arena_state.allocator();
 
     log.debug("started", .{});
     defer log.debug("goodbye", .{});
 
     log.debug("starting audio support", .{});
-    const capture_buf = core.gpa.alloc(f32, 4096) catch oom();
-    defer core.gpa.free(capture_buf);
-    const playback_buf_left = core.gpa.alloc(f32, 4096) catch oom();
-    defer core.gpa.free(playback_buf_left);
-    const playback_buf_right = core.gpa.alloc(f32, 4096) catch oom();
-    defer core.gpa.free(playback_buf_right);
-    core.audio.init(capture_buf, .{ playback_buf_left, playback_buf_right });
+
+    const capture_buf = core.arena.alloc(f32, 4096) catch oom();
+    const playback_buf_left = core.arena.alloc(f32, 4096) catch oom();
+    const playback_buf_right = core.arena.alloc(f32, 4096) catch oom();
+
+    core.audio.init(gpa, capture_buf, .{ playback_buf_left, playback_buf_right });
     defer core.audio.deinit();
 
     log.debug("starting screen capture support", .{});
-    core.screen_capture.init(core.io, core.gpa);
-    defer core.screen_capture.deinit(core.gpa);
+    core.screen_capture.init(core);
+    defer core.screen_capture.deinit(core);
 
     log.debug("discovering camera devices", .{});
-    core.webcam_capture.init();
-    core.webcam_capture.discoverDevicesAndListen();
-    defer core.webcam_capture.deinit();
+    core.webcam_capture.init(core);
+    core.webcam_capture.discoverDevicesAndListen(core);
+    defer core.webcam_capture.deinit(core);
 
     log.debug("load state and begin connecting to hosts", .{});
     var first_connect_group: Io.Group = .init;
     defer first_connect_group.cancel(io);
     {
         persistence.load(core) catch return;
-        const hosts = core.hosts.items.values();
-        for (hosts) |h| first_connect_group.async(io, network.runHostManager, .{
-            core,
-            .{
-                .connect = .{
-                    .host_id = h.client.host_id,
-                    .max_uid = h.client.max_uid,
-                },
-            },
-            h.client.identity,
-            h.client.username,
-            h.client.password,
-        });
+        for (core.hosts_by_id.keys(), core.hosts.items) |host_id, *host| {
+            first_connect_group.async(io, network.runHostManager, .{
+                core,
+                .{ .connect = .{
+                    .host_id = host_id,
+                    .max_uid = host.max_uid,
+                } },
+                host.address,
+                host.username,
+                host.password,
+            });
+        }
     }
 
     // Done loading, we can now show the main application screen.
@@ -202,40 +248,79 @@ pub fn run(core: *Core) void {
 
     defer {
         if (core.active_call) |*ac| {
-            ac.disconnect(core);
+            ac.disconnectAndDeinit(core);
+            core.active_call = null;
         }
     }
 
     while (true) {
         const event = core.command_queue.getOne(io) catch return;
         switch (event) {
-            .network => |msg| {
-                // log.debug("from host {} got {any}", .{ msg.host_id, msg.cmd });
-                switch (msg.cmd) {
-                    .host_update => |hcu| hostUpdate(core, msg.host_id, hcu),
-                    .caller_speaking => |cs| {
-                        var locked = lockState(core);
-                        defer locked.unlock();
-                        if (core.active_call) |*ac| {
-                            const caller = ac.callers.get(cs.caller orelse ac.caller_id orelse continue) orelse continue;
-                            caller.audio.speaking_last_ns = cs.time_ns;
-                        }
-                    },
-
-                    .host_sync => |*hs| hostSync(core, msg.host_id, hs),
-                    .chat_typing => |ct| chatTyping(core, msg.host_id, ct),
-                    .chat_message_new => |cms| chatMessageNew(core, msg.host_id, cms),
-                    .chat_history => |chg| chatHistory(core, msg.host_id, chg),
-                    .media_connection_details => |mcd| mediaConnectionDetails(core, msg.host_id, mcd),
-                    .callers_update => |cu| callersUpdate(core, msg.host_id, cu),
-
-                    .search_messages_reply => |smr| core.search_messages_reply = smr,
-                    .client_request_reply => |crr| core.handleRequestReply(crr),
-                    .channels_update => |cu| core.channelsUpdate(cu),
-                }
+            .caller_speaking => |cs| {
+                var locked = lockState(core);
+                defer locked.unlock();
+                const ac = &(core.active_call orelse continue);
+                const caller_id = cs.caller orelse ac.caller_id orelse continue;
+                const caller = ac.callers.get(caller_id) orelse continue;
+                caller.audio.speaking_last_ns = cs.time_ns;
             },
-            .audio_ready => {
-                log.info("audio ready", .{});
+            .host_update => |hu| {
+                var locked = lockState(core);
+                defer locked.unlock();
+                const host = core.getHost(hu.host_id) orelse continue;
+                host.connection = hu.new_status;
+            },
+            .net_packet => |np| {
+                defer core.net_packet_buffers.available.post(io);
+                // log.debug("from host {} got {any}", .{ np.host_id, np.packet });
+                switch (np.packet) {
+                    .authenticate_reply => unreachable, // handled by the network thread
+                    .invite_info_reply => unreachable, // handled by the network thread
+
+                    .host_sync => |*hs| hostSync(core, np.host_id, hs),
+                    .chat_typing => |ct| chatTyping(core, np.host_id, ct),
+                    .chat_message_new => |cms| chatMessageNew(core, np.host_id, cms),
+                    .chat_history => |chg| chatHistory(core, np.host_id, chg),
+                    .media_connection_details => |mcd| mediaConnectionDetails(core, np.host_id, mcd),
+                    .callers_update => |cu| callersUpdate(core, np.host_id, cu),
+
+                    .search_messages_reply => |smr| {
+                        try core.search_messages.mutex.lock(io);
+                        defer core.search_messages.mutex.unlock(io);
+
+                        if (core.search_messages.origin == null or
+                            core.search_messages.origin.? != smr.origin)
+                        {
+                            // These are not the results to our most recent query; ignore.
+                            continue;
+                        }
+
+                        if (core.search_messages.results != null) {
+                            log.warn("server sent duplicate search results", .{});
+                            continue;
+                        }
+
+                        var search_arena_promoted = core.search_messages.arena.promote(gpa);
+                        defer core.search_messages.arena = search_arena_promoted.state;
+
+                        const search_arena = search_arena_promoted.allocator();
+
+                        const results = search_arena.alloc(SearchResult, smr.results.len) catch oom();
+                        for (results, smr.results) |*result, proto_result| {
+                            result.* = .{
+                                .channel = proto_result.channel,
+                                .id = proto_result.preview.id,
+                                .created = proto_result.preview.created,
+                                .author = proto_result.preview.author,
+                                .preview = search_arena.dupe(u8, proto_result.preview.text) catch oom(),
+                            };
+                        }
+                        core.search_messages.results = results;
+                    },
+                    .client_request_reply => |crr| core.handleRequestReply(np.host_id, crr),
+                    .channel_update => |*update| core.channelUpdate(np.host_id, update),
+                    .channel_delete => |channel_id| core.channelDelete(np.host_id, channel_id),
+                }
             },
             .capture_failed => |kind| {
                 if (core.active_call) |*ac| {
@@ -243,14 +328,14 @@ pub fn run(core: *Core) void {
                         .screen => {
                             if (ac.screen != .off) ac.screenshareEnd(core) catch oom();
                             core.error_messages.append(
-                                core.gpa,
+                                gpa,
                                 "screen share was interrupted because of an error (see logs for more info)",
                             ) catch oom();
                         },
                         .camera => {
                             if (ac.camera != .off) ac.cameraShareEnd(core) catch oom();
                             core.error_messages.append(
-                                core.gpa,
+                                gpa,
                                 "camera share was interrupted because of an error (see logs for more info)",
                             ) catch oom();
                         },
@@ -264,33 +349,23 @@ pub fn run(core: *Core) void {
 }
 
 pub const Event = union(enum) {
-    network: Network,
-    audio_ready: void,
+    host_update: struct {
+        host_id: Host.Id,
+        new_status: Host.Connection,
+    },
+    caller_speaking: CallerSpeaking,
+    net_packet: NetPacket,
     capture_failed: enum { screen, camera },
 
-    pub const Network = struct {
-        host_id: awebo.Host.ClientOnly.Id,
-        cmd: union(enum) {
-            host_update: awebo.Host.ClientOnly.Status,
-            caller_speaking: CallerSpeaking,
+    pub const NetPacket = struct {
+        host_id: Host.Id,
+        /// Never `.authenticate_reply` or `.invite_info_reply`.
+        packet: proto.server.Packet,
+    };
 
-            host_sync: awebo.protocol.server.HostSync,
-            chat_typing: awebo.protocol.server.ChatTyping,
-            chat_message_new: awebo.protocol.server.ChatMessageNew,
-            chat_history: awebo.protocol.server.ChatHistory,
-            media_connection_details: awebo.protocol.server.MediaConnectionDetails,
-            callers_update: awebo.protocol.server.CallersUpdate,
-
-            search_messages_reply: awebo.protocol.server.SearchMessagesReply,
-
-            channels_update: awebo.protocol.server.ChannelsUpdate,
-            client_request_reply: awebo.protocol.server.ClientRequestReply,
-        },
-
-        pub const CallerSpeaking = struct {
-            time_ns: u64,
-            caller: ?awebo.Caller.Id, // null means ourselves
-        };
+    pub const CallerSpeaking = struct {
+        time_ns: u64,
+        caller: ?proto.client.Id, // null means ourselves
     };
 };
 
@@ -298,145 +373,108 @@ pub fn putEvent(core: *Core, event: Event) error{ Canceled, Closed }!void {
     return core.command_queue.putOne(core.io, event);
 }
 
-fn hostUpdate(core: *Core, id: HostId, hu: awebo.Host.ClientOnly.Status) void {
-    var locked = lockState(core);
-    defer locked.unlock();
-
-    const host = core.hosts.get(id).?;
-    host.client.status = hu;
-}
-
-fn hostSync(core: *Core, id: HostId, hs: *const awebo.protocol.server.HostSync) void {
+fn hostSync(core: *Core, id: Host.Id, hs: *const proto.server.HostSync) void {
     var locked = lockState(core);
     defer locked.unlock();
 
     log.debug("host sync data: {f}", .{hs});
 
-    if (core.hosts.get(id)) |host| {
-        const db = host.client.db;
-        db.conn.transaction() catch db.fatal(@src());
-        host.sync(core.gpa, hs);
-        db.conn.commit() catch db.fatal(@src());
+    if (core.getHost(id)) |host| {
+        host.db.conn.transaction() catch host.db.fatal(@src());
+        host.sync(core.gpa, hs) catch |err| switch (err) {
+            error.OutOfMemory => oom(),
+        };
+        host.db.conn.commit() catch host.db.fatal(@src());
+        host.connection.active.synced = true;
     } else {
         // Not considering this a programming error because it seems possible for
         // a message to be stuck in the queue while this host is being deleted by the user.
         log.debug("received update for host (id={}) that doesn't exist, dropping it", .{id});
-        hs.deinit(core.gpa);
     }
 }
 
-fn channelsUpdate(core: *Core, cu: awebo.protocol.server.ChannelsUpdate) void {
-    const gpa = core.gpa;
-
+fn channelUpdate(core: *Core, host_id: Host.Id, update: *const proto.channel.Update) void {
     var locked = lockState(core);
     defer locked.unlock();
-
-    const h = core.hosts.get(1).?;
-    switch (cu.op) {
-        .create => {
-            for (cu.channels) |channel| {
-                h.client.qs.upsert_channel.run(@src(), h.client.db, .{
-                    .id = channel.id,
-                    .update_uid = channel.update_uid,
-                    .section = null,
-                    .sort = 0,
-                    .name = channel.name,
-                    .kind = channel.kind,
-                    .privacy = channel.privacy,
-                });
-                h.channels.set(gpa, channel) catch oom();
-            }
-        },
-        .delete => {},
-    }
+    const h = core.getHost(host_id) orelse return;
+    h.addOrUpdateChannel(core.gpa, update) catch |err| switch (err) {
+        error.OutOfMemory => oom(),
+    };
 }
-fn handleRequestReply(core: *Core, crr: awebo.protocol.server.ClientRequestReply) void {
+fn channelDelete(core: *Core, host_id: Host.Id, channel_id: proto.channel.Id) void {
+    var locked = lockState(core);
+    defer locked.unlock();
+    const h = core.getHost(host_id) orelse return;
+    h.removeChannel(channel_id);
+}
+fn handleRequestReply(core: *Core, host_id: Host.Id, crr: proto.server.ClientRequestReply) void {
     var locked = lockState(core);
     defer locked.unlock();
 
-    log.debug("Reply(m: '{c}' orig: {} res: {t})", .{
-        crr.reply_marker,
+    log.debug("Reply(m: '{t}' orig: {} res: {t})", .{
+        crr.request_tag,
         crr.origin,
         crr.result,
     });
 
-    switch (crr.reply_marker) {
-        awebo.protocol.client.ChannelCreate.marker => {
-            const h = core.hosts.get(1).?;
+    switch (crr.request_tag) {
+        .channel_create => {
+            const h = core.getHost(host_id) orelse return;
 
-            if (h.client.pending_requests.get(crr.origin)) |status| {
-                const new: ui.ChannelCreate.Status.Enum = switch (crr.result) {
+            if (h.pending_channel_create.get(crr.origin)) |status| {
+                status.store(switch (crr.result) {
                     .ok => .ok,
                     .rate_limit => .rate_limit,
                     .no_permission => .no_permission,
                     .err => |err| @fromBackingInt(@intCast(err.code)),
-                };
-
-                @atomicStore(u8, status, @backingInt(new), .release);
+                }, .monotonic);
             }
         },
-        else => log.warn("unhandled ClientRequestReply marker '{c}'", .{
-            crr.reply_marker,
-        }),
+        else => log.warn(
+            "unhandled ClientRequestReply request tag '{t}'",
+            .{crr.request_tag},
+        ),
     }
 }
 
-fn chatTyping(core: *Core, host_id: HostId, ct: awebo.protocol.server.ChatTyping) void {
+fn chatTyping(core: *Core, host_id: Host.Id, ct: proto.server.ChatTyping) void {
     var locked = lockState(core);
     defer locked.unlock();
-
-    const h = core.hosts.get(host_id).?;
-    const u = h.users.get(ct.uid).?;
-    const c = &h.channels.get(ct.channel).?.kind.chat;
-
-    _ = c.client.typing.orderedRemove(u.id);
-    c.client.typing.putNoClobber(core.gpa, u.id, core.now()) catch oom();
+    const host = core.getHost(host_id) orelse return;
+    host.startTyping(ct.uid, ct.channel, core.now());
 }
 
-fn chatMessageNew(core: *Core, host_id: HostId, cmn: awebo.protocol.server.ChatMessageNew) void {
+fn chatMessageNew(core: *Core, host_id: Host.Id, cmn: proto.server.ChatMessageNew) void {
     var locked = lockState(core);
     defer locked.unlock();
 
-    const h = core.hosts.get(host_id).?;
-    const channel = h.channels.get(cmn.channel).?;
-    const chat = &channel.kind.chat;
-    const u = h.users.get(cmn.msg.author).?;
+    const host = core.getHost(host_id) orelse return;
+    host.newMessage(&cmn);
 
-    const db = h.client.db;
-    const new = cmn.msg;
-    h.client.qs.insert_message.run(@src(), db, .{
-        .uid = new.id,
-        .origin = new.origin,
-        .created = new.created,
-        .update_uid = new.update_uid,
-        .channel = cmn.channel,
-        .kind = new.kind,
-        .author = new.author,
-        .body = new.text,
-    });
-    _ = chat.client.typing.orderedRemove(u.id);
-
-    if (cmn.origin != 0) {
-        if (chat.client.pending_messages.orderedRemove(cmn.origin)) {
-            core.refresh(core, @src(), 0);
-        }
-    }
-
-    if (host_id == core.active_host) {
-        if (h.client.active_channel) |ac| {
-            if (ac == channel.id) {
-                chat.client.new_messages = true;
-                if (chat.client.loaded_all_new_messages) {
-                    core.message_window.pushNew(core.gpa, new) catch @panic("oom");
-                }
-            }
+    if (core.active_host != null and
+        core.active_host.? == host_id and
+        host.active_channel != null and
+        host.active_channel.? == cmn.channel)
+    {
+        const chat = &host.getChannel(cmn.channel).?.per_kind.chat;
+        chat.new_messages = true;
+        if (chat.loaded_all_new_messages) {
+            core.message_window.pushNew(core.gpa, .{
+                .id = cmn.msg.id,
+                .origin = cmn.msg.origin,
+                .created = cmn.msg.created,
+                .update_uid = cmn.msg.update_uid,
+                .kind = .fromProto(cmn.msg.kind),
+                .author = cmn.msg.author,
+                .text = core.gpa.dupe(u8, cmn.msg.text) catch @panic("oom"),
+            }) catch @panic("oom");
         }
     }
 }
 
-fn chatHistory(core: *Core, host_id: HostId, ch: awebo.protocol.server.ChatHistory) void {
-    const h = core.hosts.get(host_id).?;
-    const channel = h.channels.get(ch.channel) orelse {
+fn chatHistory(core: *Core, host_id: Host.Id, ch: proto.server.ChatHistory) void {
+    const h = core.getHost(host_id) orelse return;
+    const channel = h.getChannel(ch.channel) orelse {
         log.err("received a chat history message for a channel that doesn't exist", .{});
         return;
     };
@@ -444,14 +482,14 @@ fn chatHistory(core: *Core, host_id: HostId, ch: awebo.protocol.server.ChatHisto
     for (ch.history, 0..) |msg, idx| {
         log.debug("chatHistory channel ({}): saving history message {}", .{ ch.channel, msg });
 
-        if (idx != awebo.Channel.window_size - 1) {
-            h.client.qs.upsert_message.run(@src(), h.client.db, .{
+        if (idx != Message.Window.window_size - 1) {
+            h.qs.upsert_message.run(@src(), h.db, .{
                 .uid = msg.id,
                 .origin = msg.origin,
                 .created = msg.created,
                 .update_uid = msg.update_uid,
                 .channel = ch.channel,
-                .kind = msg.kind,
+                .kind = .fromProto(msg.kind),
                 .author = msg.author,
                 .body = msg.text,
                 .reactions = null,
@@ -463,11 +501,11 @@ fn chatHistory(core: *Core, host_id: HostId, ch: awebo.protocol.server.ChatHisto
 
             log.debug("saving missing messages marker at uid = {}", .{msg.id});
 
-            const kind: awebo.Message.Kind = if (ch.history[0].id > ch.history[1].id)
+            const kind: Message.Kind = if (ch.history[0].id.uid().compare(.gt, ch.history[1].id.uid()))
                 .missing_messages_older
             else
                 .missing_messages_newer;
-            h.client.qs.insert_message_or_ignore.run(@src(), h.client.db, .{
+            h.qs.insert_message_or_ignore.run(@src(), h.db, .{
                 .uid = msg.id,
                 .origin = msg.origin,
                 .created = msg.created,
@@ -480,74 +518,65 @@ fn chatHistory(core: *Core, host_id: HostId, ch: awebo.protocol.server.ChatHisto
         }
     }
 
-    channel.kind.chat.client.state = .ready;
-    if (ch.history.len < awebo.Channel.window_size) {
-        channel.kind.chat.client.fetched_all_old_messages = true;
-    }
+    channel.per_kind.chat.waiting_for_history = false;
 }
-fn callersUpdate(core: *Core, host_id: HostId, cu: awebo.protocol.server.CallersUpdate) void {
+fn callersUpdate(core: *Core, host_id: Host.Id, cu: proto.server.CallersUpdate) void {
     var locked = lockState(core);
     defer locked.unlock();
 
-    const h = core.hosts.get(host_id).?;
+    const h = core.getHost(host_id) orelse return;
 
-    if (core.active_call) |*ac| ac.callersUpdate(core, h, cu);
+    if (core.active_call) |*ac| {
+        if (ac.host_id == host_id) {
+            ac.callersUpdate(core, cu);
+        }
+    }
 
     switch (cu.action) {
-        .join => |join| {
-            h.client.callers.set(core.gpa, .{
-                .id = cu.id,
-                .voice = join.voice,
-                .state = .{
-                    .muted = join.muted,
-                    .muted_server = join.muted_server,
-                    .deafened = join.deafened,
-                },
-            }) catch oom();
-        },
-        .channel_move => unreachable, //TODO
-        .audio => |audio| {
-            const caller = h.client.callers.get(cu.id) orelse return;
-            caller.state.deafened = audio.deafened;
-            caller.state.muted = audio.muted;
-            caller.state.muted_server = audio.muted_server;
-        },
-        .share_begin => |share| h.client.callers.addStream(
-            .{
-                .client_id = cu.id,
-                .kind = switch (share.kind) {
-                    .screen => .screen,
-                    .camera => .camera,
-                },
-            },
-            share.format,
-        ),
-        .share_watch_join => |swj| h.client.callers.addViewer(
-            core.gpa,
-            cu.id,
-            swj.stream,
-        ) catch oom(),
-        .share_watch_leave => |swl| h.client.callers.removeViewer(
-            cu.id,
-            swl.stream,
-        ),
-        .share_end => |kind| h.client.callers.removeStream(core.gpa, .{
-            .client_id = cu.id,
-            .kind = switch (kind) {
-                .screen => .screen,
-                .camera => .camera,
-            },
+        .join => |join| h.addToCall(.{
+            .client = cu.id,
+            .channel = join.voice,
+            .muted = join.muted,
+            .muted_server = join.muted_server,
+            .deafened = join.deafened,
+            .sharing_screen = null,
+            .sharing_camera = null,
         }),
-        .leave => {
-            h.client.callers.remove(core.gpa, cu.id) catch oom();
+        .channel_move => @panic("TODO"),
+        .audio => |audio| h.updateCallerAudio(.{
+            .client = cu.id,
+            .deafened = audio.deafened,
+            .muted = audio.muted,
+            .muted_server = audio.muted_server,
+        }),
+        .share_begin => |share| h.updateCallerVideo(.{
+            .client = cu.id,
+            .kind = share.kind,
+            .format = share.format,
+        }),
+        .share_end => |kind| h.updateCallerVideo(.{
+            .client = cu.id,
+            .kind = kind,
+            .format = null,
+        }),
+        .share_start_watching => |stream| h.startWatchingStream(core.gpa, .{
+            .viewer = cu.id,
+            .stream = stream,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => oom(),
         },
+        .share_stop_watching => |stream| h.stopWatchingStream(.{
+            .viewer = cu.id,
+            .stream = stream,
+        }),
+        .leave => h.removeFromCall(cu.id),
     }
 }
 
 fn mediaConnectionDetails(
     core: *Core,
-    host_id: HostId,
-    mcd: awebo.protocol.server.MediaConnectionDetails,
+    host_id: Host.Id,
+    mcd: proto.server.MediaConnectionDetails,
 ) void {
     const io = core.io;
 
@@ -586,30 +615,33 @@ fn mediaConnectionDetails(
     // - The right server has given us MCD for the right channel.
     // - The active_call has successfully transitioned state to 'connecting'.
 
-    const host = core.hosts.get(host_id).?;
-    if (host.client.callers.getVoiceRoom(ac.voice_id)) |callers| {
-        for (callers) |c| {
-            const gop = ac.callers.getOrPut(core.gpa, c) catch oom();
-            if (!gop.found_existing) {
-                gop.value_ptr.* = .{
-                    .audio = Audio.Caller.create(core.gpa, core) catch oom(),
-                    .screen = null,
-                };
-            }
+    const host = core.getHost(host_id) orelse return;
+    var it = host.iterateCallers(ac.voice_id);
+    while (it.next(host)) |caller| {
+        const gop = ac.callers.getOrPut(core.gpa, caller.client_id) catch oom();
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .audio = Audio.Caller.create(core.gpa, core) catch oom(),
+                .screen = null,
+            };
         }
     }
 
+    core.screen_capture.vc.packets.reset();
+    core.webcam_capture.vc.packets.reset();
     core.audio.capture_packets.reset();
-    core.screen_capture.packets.reset();
 
     // Activate audio streams, which we know will not fail for missing
     // microphone permissions because callJoin esures it.
     core.audio.callBegin();
+    const self_client_id: proto.client.Id = .{
+        .user_id = host.self_user_id,
+        .slot = host.connection.active.client_slot,
+    };
     ac.manager_future = io.concurrent(network.runHostMediaManager, .{
         core,
-        host_id,
-        host.client.status.synced,
-        host.client.id,
+        host.connection.active.conn,
+        self_client_id,
         mcd.nonce,
     }) catch @panic("no concurrency");
 }
@@ -650,13 +682,12 @@ pub const UpdateDevicesEvent = union(enum) {
 };
 
 pub const ActiveCall = struct {
-    host_id: Host.ClientOnly.Id = undefined,
-    voice_id: Channel.Id = undefined,
-    caller_id: ?awebo.Caller.Id = null,
-    status: Status = .{},
-    push_future: ?Io.Future(error{ Closed, Canceled }!void) = null,
-    manager_future: ?Io.Future(void) = null,
-    callers: std.AutoArrayHashMapUnmanaged(awebo.Caller.Id, ActiveCaller),
+    host_id: Host.Id,
+    voice_id: proto.channel.Id,
+    caller_id: ?proto.client.Id,
+    status: Status,
+    manager_future: ?Io.Future(void),
+    callers: std.array_hash_map.Auto(proto.client.Id, Caller),
 
     /// The user has pressed the mute button and expressed the intent of
     /// staying muted. The server might apply server-side mute but, once
@@ -669,14 +700,14 @@ pub const ActiveCall = struct {
     /// interface will be set to muted as well, but this variable will be
     /// still set to `unmuted`, which should result in the audio device
     /// becoming unmuted once server mute ends.
-    muted: Audio.DeviceMuteState = .unmuted,
-    screen: ShareStatus = .off,
-    camera: ShareStatus = .off,
+    muted: Audio.DeviceMuteState,
+    screen: ShareStatus,
+    camera: ShareStatus,
 
-    pub const ActiveCaller = struct {
+    pub const Caller = struct {
         audio: *Audio.Caller,
-        screen: ?*VideoStream = null,
-        camera: ?*VideoStream = null,
+        screen: ?*video.Stream = null,
+        camera: ?*video.Stream = null,
     };
 
     pub const ShareStatus = enum {
@@ -691,29 +722,26 @@ pub const ActiveCall = struct {
         .disconnected,
     }, &.{.quit});
 
-    pub fn getVoice(ac: *const ActiveCall, core: *Core) *Voice {
-        return core.hosts.get(ac.host_id).?.shared.voices.get(ac.voice_id).?;
+    pub fn getVoice(ac: *const ActiveCall, core: *Core) *Host.Channel.Voice {
+        return core.getHost(ac.host_id).?.shared.voices.get(ac.voice_id).?;
     }
 
     pub fn screenshareBegin(
         ac: *ActiveCall,
         core: *Core,
-        lossless: bool,
-        config: awebo.protocol.media.Config,
-        display_idx: ?usize,
+        config: proto.media.Config,
+        display_index: ?u32,
     ) !void {
         assert(ac.screen == .off);
-        const format = try core.screen_capture.startCapture(lossless, config, display_idx);
-        core.screen_capture.send.store(true, .unordered);
+        const format = try core.screen_capture.startCapture(core, config, display_index);
 
-        const host = core.hosts.get(ac.host_id).?;
-        const msg: awebo.protocol.client.CallShareBegin = .{
+        const host = core.getHost(ac.host_id).?;
+
+        try core.sendToHost(host, .{ .call_share_begin = .{
             .origin = now(core),
             .format = format,
             .kind = .screen,
-        };
-        const bytes = try msg.serializeAlloc(core.gpa);
-        try host.client.status.synced.tcp.queue.putOne(core.io, bytes);
+        } });
 
         ac.screen = .requesting_permission;
     }
@@ -735,30 +763,25 @@ pub const ActiveCall = struct {
 
     pub fn screenshareEnd(ac: *ActiveCall, core: *Core) !void {
         assert(ac.screen != .off);
-        core.screen_capture.stopCapture();
+        core.screen_capture.stopCapture(core);
         ac.screen = .off;
 
-        const host = core.hosts.get(ac.host_id).?;
-        const msg: awebo.protocol.client.CallShareEnd = .{
+        const host = core.getHost(ac.host_id).?;
+        try core.sendToHost(host, .{ .call_share_end = .{
             .kind = .screen,
-        };
-        const bytes = try msg.serializeAlloc(core.gpa);
-        try host.client.status.synced.tcp.queue.putOne(core.io, bytes);
+        } });
     }
 
     pub fn cameraShareBegin(ac: *ActiveCall, core: *Core) !void {
         assert(ac.camera == .off);
-        core.webcam_capture.send.store(true, .unordered);
-        const format = try core.webcam_capture.startCapture();
+        const format = try core.webcam_capture.startCapture(core);
 
-        const host = core.hosts.get(ac.host_id).?;
-        const msg: awebo.protocol.client.CallShareBegin = .{
+        const host = core.getHost(ac.host_id).?;
+        try core.sendToHost(host, .{ .call_share_begin = .{
             .origin = now(core),
             .format = format,
             .kind = .camera,
-        };
-        const bytes = try msg.serializeAlloc(core.gpa);
-        try host.client.status.synced.tcp.queue.putOne(core.io, bytes);
+        } });
         ac.camera = .requesting_permission;
     }
 
@@ -779,15 +802,13 @@ pub const ActiveCall = struct {
 
     pub fn cameraShareEnd(ac: *ActiveCall, core: *Core) !void {
         assert(ac.camera != .off);
-        core.webcam_capture.stopCapture();
+        core.webcam_capture.stopCapture(core);
         ac.camera = .off;
 
-        const host = core.hosts.get(ac.host_id).?;
-        const msg: awebo.protocol.client.CallShareEnd = .{
+        const host = core.getHost(ac.host_id).?;
+        try core.sendToHost(host, .{ .call_share_end = .{
             .kind = .camera,
-        };
-        const bytes = try msg.serializeAlloc(core.gpa);
-        try host.client.status.synced.tcp.queue.putOne(core.io, bytes);
+        } });
     }
 
     pub fn shareSessionJoin(
@@ -795,7 +816,7 @@ pub const ActiveCall = struct {
         core: *Core,
         id: proto.client.Id,
         kind: proto.media.StreamKind,
-        format: awebo.protocol.media.Format,
+        format: proto.media.Format,
     ) !void {
         const streamer = ac.callers.getPtr(id).?;
 
@@ -811,67 +832,54 @@ pub const ActiveCall = struct {
             },
         }
 
-        const host = core.hosts.get(ac.host_id).?;
-        const msg: awebo.protocol.client.CallShareWatch = .{
+        const host = core.getHost(ac.host_id).?;
+        try core.sendToHost(host, .{ .call_share_watch = .{
             .origin = now(core),
             .stream = .{ .client_id = id, .kind = kind },
             .action = .join,
-        };
-        const bytes = try msg.serializeAlloc(core.gpa);
-        try host.client.status.synced.tcp.queue.putOne(core.io, bytes);
+        } });
     }
 
     pub fn shareSessionLeave(
         ac: *ActiveCall,
         core: *Core,
-        caller: *ActiveCaller,
         id: proto.client.Id,
         kind: proto.media.StreamKind,
     ) !void {
+        const caller = ac.callers.getPtr(id).?;
         switch (kind) {
             else => unreachable,
             .screen => {
                 caller.screen.?.destroy(core.gpa);
                 caller.screen = null;
-
-                const host = core.hosts.get(ac.host_id).?;
-                const msg: awebo.protocol.client.CallShareWatch = .{
-                    .origin = now(core),
-                    .stream = .{ .client_id = id, .kind = kind },
-                    .action = .leave,
-                };
-                const bytes = try msg.serializeAlloc(core.gpa);
-                try host.client.status.synced.tcp.queue.putOne(core.io, bytes);
             },
             .camera => {
                 caller.camera.?.destroy(core.gpa);
                 caller.camera = null;
-
-                const host = core.hosts.get(ac.host_id).?;
-                const msg: awebo.protocol.client.CallShareWatch = .{
-                    .origin = now(core),
-                    .stream = .{ .client_id = id, .kind = kind },
-                    .action = .leave,
-                };
-                const bytes = try msg.serializeAlloc(core.gpa);
-                try host.client.status.synced.tcp.queue.putOne(core.io, bytes);
             },
         }
+        const host = core.getHost(ac.host_id).?;
+        try core.sendToHost(host, .{ .call_share_watch = .{
+            .origin = now(core),
+            .stream = .{ .client_id = id, .kind = kind },
+            .action = .leave,
+        } });
     }
 
     pub fn callersUpdate(
         ac: *ActiveCall,
         core: *Core,
-        h: *Host,
-        cu: awebo.protocol.server.CallersUpdate,
+        cu: proto.server.CallersUpdate,
     ) void {
-        // We don't deinit CU because we transfer ownership of the only allocated field
-        // defer cu.deinit();
-
+        const host = core.getHost(ac.host_id).?;
         switch (cu.action) {
             .join => {
                 // if we see ourselves join, we know we're in
-                if (cu.id == h.client.id) {
+                const self_client_id: proto.client.Id = .{
+                    .user_id = host.self_user_id,
+                    .slot = host.connection.active.client_slot,
+                };
+                if (cu.id == self_client_id) {
                     ac.caller_id = cu.id;
                     _ = ac.status.updateCompare(core, @src(), .connecting, .connected);
                 }
@@ -882,25 +890,19 @@ pub const ActiveCall = struct {
                     .audio = Audio.Caller.create(core.gpa, core) catch oom(),
                 };
             },
-            .channel_move => unreachable, // TODO
+            .channel_move => @panic("TODO"),
             .share_begin => {},
-            .share_watch_join => {},
-            .share_watch_leave => {},
             .share_end => |kind| {
                 log.debug("share end user: {f}", .{cu.id});
                 if (ac.callers.getPtr(cu.id)) |caller| {
                     switch (kind) {
-                        .screen => {
-                            if (caller.screen) |s| {
-                                s.destroy(core.gpa);
-                                caller.screen = null;
-                            }
+                        .screen => if (caller.screen) |s| {
+                            s.destroy(core.gpa);
+                            caller.screen = null;
                         },
-                        .camera => {
-                            if (caller.camera) |c| {
-                                c.destroy(core.gpa);
-                                caller.camera = null;
-                            }
+                        .camera => if (caller.camera) |c| {
+                            c.destroy(core.gpa);
+                            caller.camera = null;
                         },
                     }
                 }
@@ -913,144 +915,109 @@ pub const ActiveCall = struct {
                     if (entry.value.camera) |vs| vs.destroy(core.gpa);
                 }
             },
+            .share_start_watching => {},
+            .share_stop_watching => {},
         }
     }
 
-    pub fn disconnect(ac: *const ActiveCall, core: *Core) void {
+    pub fn disconnectAndDeinit(ac: *ActiveCall, core: *Core) void {
         const io = core.io;
-        const call = &(core.active_call orelse return);
         core.audio.callEnd();
 
-        if (ac.screen != .off) core.screen_capture.stopCapture();
+        if (ac.screen != .off) core.screen_capture.stopCapture(core);
+        if (ac.camera != .off) core.webcam_capture.stopCapture(core);
 
         log.debug("stopped capturing, cleaning up futures", .{});
-        if (call.push_future) |*push_future| push_future.cancel(io) catch {};
         log.debug("push future done", .{});
-        if (call.manager_future) |*manager_future| manager_future.cancel(io);
+        if (ac.manager_future) |*manager_future| manager_future.cancel(io);
         log.debug("manager future done", .{});
-        for (call.callers.values()) |caller| {
+        for (ac.callers.values()) |caller| {
             caller.audio.destroy();
             if (caller.screen) |vs| vs.destroy(core.gpa);
             if (caller.camera) |vs| vs.destroy(core.gpa);
         }
-
-        core.active_call = null;
+        ac.callers.deinit(core.gpa);
     }
 };
 
 pub fn chatHistoryGet(
     core: *Core,
-    h: *Host,
-    channel_id: awebo.Channel.Id,
-    from_uid: u64,
-    direction: awebo.protocol.client.ChatHistoryGet.Direction,
-) void {
-    const conn = h.client.status.synced; // UI must prevent chatHistoryGet when disconnected
-
-    const chg: awebo.protocol.client.ChatHistoryGet = .{
+    host: *Host,
+    channel_id: proto.channel.Id,
+    from_uid: proto.Uid,
+    direction: proto.client.ChatHistoryGet.Direction,
+) Io.Cancelable!void {
+    try core.sendToHost(host, .{ .chat_history_get = .{
         .chat_channel = channel_id,
         .origin = 0,
         .direction = direction,
-        .from_uid = switch (direction) {
-            .newer => from_uid - 1,
-            .older => from_uid + 1,
-        },
-    };
-
-    const bytes = chg.serializeAlloc(core.gpa) catch oom();
-    errdefer core.gpa.free(bytes);
-
-    conn.tcp.queue.putOne(core.io, bytes) catch oom();
+        .from_uid = from_uid,
+    } });
 }
 
-pub fn chatTypingNotify(core: *Core, h: *Host, c: *Channel) !void {
+pub fn chatTypingNotify(core: *Core, host_id: Host.Id, channel_id: proto.channel.Id) !void {
+    const host = core.getHost(host_id) orelse return;
     // Throttle to 2 seconds
     const throttle = 2 * std.time.ns_per_s;
     const timestamp = core.now();
-    if (timestamp -% h.client.last_sent_typing <= throttle) return;
-    h.client.last_sent_typing = timestamp;
+    if (host.last_sent_typing) |last_typing_timestamp| {
+        if (timestamp -% last_typing_timestamp <= throttle) return;
+    }
+    host.last_sent_typing = timestamp;
 
-    const conn = switch (h.client.status) {
-        .synced => |conn| conn,
-        else => return, // do nothing if we're not synced
-    };
-
-    const ChatTypingNotify = awebo.protocol.client.ChatTypingNotify;
-    const ctn: ChatTypingNotify = .{
-        .channel = c.id,
-    };
-
-    const bytes = try ctn.serializeAlloc(core.gpa);
-    errdefer core.gpa.free(bytes);
-
-    try conn.tcp.queue.putOne(core.io, bytes);
+    try core.sendToHost(host, .{ .chat_typing_notify = .{
+        .channel = channel_id,
+    } });
 }
 
 /// On error return, the message was not scheduled for sending and should be
 /// left untouched in the UI text input element, letting the user know that
 /// more resources must be freed in order to be able to complete the operation.
-pub fn messageSend(core: *Core, h: *Host, c: *Channel, text: []const u8) !void {
+pub fn messageSend(core: *Core, host_id: Host.Id, channel_id: proto.channel.Id, text: []const u8) !void {
     const gpa = core.gpa;
-    const io = core.io;
-    const ChatMessageSend = awebo.protocol.client.ChatMessageSend;
-    const cms: ChatMessageSend = .{
-        .origin = core.now(),
-        .channel = c.id,
+    const host = core.getHost(host_id) orelse return;
+    const origin = core.now();
+    try core.sendToHost(host, .{ .chat_message_send = .{
+        .origin = origin,
+        .channel = channel_id,
         .text = text,
-    };
+    } });
+    try host.addPendingMessage(gpa, channel_id, origin, text);
+    host.last_sent_typing = null;
 
-    const conn = h.client.status.synced; // UI must prevent messageSend if disconnected
-
-    // for max performance it would be better to do serialization work in a separate coroutine
-    // but from a robustness perspective doing the work here lets us rollback gracefully
-    // once we realize we don't have enough resources to complete the task
-    const bytes = try cms.serializeAlloc(gpa);
-    errdefer gpa.free(bytes);
-
-    // peding_messages now owns `text` and is expected to free it once confirmation arrives
-    // in case of network errors, this is where the "retry" option will also be present
-    const gop = try c.kind.chat.client.pending_messages.getOrPut(gpa, cms.origin);
-    errdefer _ = c.kind.chat.client.pending_messages.swapRemove(cms.origin);
-    assert(!gop.found_existing);
-    gop.value_ptr.* = .{
-        .cms = cms,
-        .push_future = try io.concurrent(@TypeOf(conn.tcp.queue).putOne, .{
-            &conn.tcp.queue,
-            io,
-            bytes,
-        }),
-    };
+    if (core.active_host != null and
+        core.active_host.? == host_id and
+        host.active_channel != null and
+        host.active_channel.? == channel_id)
+    {
+        // Ensure we automatically scroll down to the pending message preview if necessary.
+        const chat = &host.getChannel(channel_id).?.per_kind.chat;
+        chat.new_messages = true;
+    }
 }
 
 pub fn channelCreate(core: *Core, cmd: *ui.ChannelCreate) !void {
     const gpa = core.gpa;
-    const io = core.io;
-
-    const msg: awebo.protocol.client.ChannelCreate = .{
+    try core.sendToHost(cmd.host, .{ .channel_create = .{
         .kind = .chat,
         .name = cmd.name,
         .origin = cmd.origin,
-    };
-
-    const bytes = try msg.serializeAlloc(gpa);
-    try cmd.host.client.pending_requests.put(gpa, cmd.origin, @ptrCast(&cmd.status.impl.raw));
-    try cmd.host.client.status.synced.tcp.queue.putOne(io, bytes);
+    } });
+    try cmd.host.pending_channel_create.put(gpa, cmd.origin, &cmd.status.impl);
 }
 
-/// Returns a future representing the frist connection attempt.
+/// Returns a future representing the first connection attempt.
 pub fn hostJoin(
     core: *Core,
-    identity: []const u8,
+    address: []const u8,
     username: []const u8,
     password: []const u8,
     fcs: *ui.FirstConnectionStatus,
 ) !Io.Future(error{Canceled}!void) {
-    const io = core.io;
-    if (core.hosts.identities.contains(identity)) return error.Duplicate;
-    return io.concurrent(network.runHostManager, .{
+    return core.io.concurrent(network.runHostManager, .{
         core,
         .{ .join = fcs },
-        identity,
+        address,
         username,
         password,
     });
@@ -1058,52 +1025,44 @@ pub fn hostJoin(
 
 pub fn callJoin(
     core: *Core,
-    host_id: HostId,
-    voice_id: Channel.Id,
+    host_id: Host.Id,
+    voice_id: proto.channel.Id,
 ) !Core.Audio.CapturePermission {
-    const gpa = core.gpa;
-    const io = core.io;
-
     // We ensure now that we can use the microphone but the actual audio
     // activation will happen once we receve MediaConnectionDetails from
     // the host.
     const permission = core.audio.ensureCapturePermission();
     if (permission != .granted) return permission;
 
-    const host = core.hosts.get(host_id).?;
-    const conn = host.client.status.synced; // UI must prevent callJoin in other states
+    const host = core.getHost(host_id) orelse return .granted;
 
     log.debug("call join: '{}'", .{voice_id});
-    const cj: awebo.protocol.client.CallJoin = .{
+
+    if (core.active_call) |*ac| ac.disconnectAndDeinit(core);
+
+    try core.sendToHost(host, .{ .call_join = .{
         .voice = voice_id,
         .origin = core.now(),
         .muted = core.audio.capture_mute_state == .muted,
         .deafened = core.audio.playback_mute_state == .muted,
-    };
-    const bytes = try cj.serializeAlloc(gpa);
-    errdefer gpa.free(bytes);
+    } });
 
-    var call: ActiveCall = .{
+    assert(core.active_call == null);
+    core.active_call = .{
         .host_id = host_id,
         .voice_id = voice_id,
+        .caller_id = null,
+        .status = .{},
+        .manager_future = null,
         .callers = .empty,
+        .muted = .unmuted,
+        .screen = .off,
+        .camera = .off,
     };
-
-    // Attempt to push immediately, in case of contention spawn a coroutine for doing it.
-    if (0 == conn.tcp.queue.put(io, &.{bytes}, 0) catch return .granted) {
-        call.push_future = try io.concurrent(@TypeOf(conn.tcp.queue).putOne, .{
-            &conn.tcp.queue,
-            io,
-            bytes,
-        });
-    }
-
-    if (core.active_call) |*ac| ac.disconnect(core);
-    core.active_call = call;
     return .granted;
 }
 
-pub fn callSetMute(core: *Core, new_state: Audio.DeviceMuteState) void {
+pub fn callSetMute(core: *Core, new_state: Audio.DeviceMuteState) Io.Cancelable!void {
     const ac = &(core.active_call orelse return);
     const transition = core.audio.setCaptureMute(new_state) catch {
         log.debug("unable to toggle capture mute state", .{});
@@ -1111,31 +1070,23 @@ pub fn callSetMute(core: *Core, new_state: Audio.DeviceMuteState) void {
     };
     ac.muted = new_state;
     if (transition) {
-        const host = core.hosts.get(ac.host_id).?;
-        const msg: awebo.protocol.client.CallUpdate = .{
+        const host = core.getHost(ac.host_id) orelse return;
+        try core.sendToHost(host, .{ .call_update = .{
             .muted = new_state == .muted,
             .deafened = false,
-        };
-        const bytes = msg.serializeAlloc(core.gpa) catch oom();
-        host.client.status.synced.tcp.queue.putOne(core.io, bytes) catch {
-            log.debug("unable to push message!", .{});
-        };
+        } });
         core.refresh(core, @src(), 0);
     }
 }
 
 pub fn callLeave(core: *Core) !void {
-    const io = core.io;
-    const gpa = core.gpa;
-
     const ac = &(core.active_call orelse return);
     const host_id = ac.host_id;
-    ac.disconnect(core);
+    ac.disconnectAndDeinit(core);
+    core.active_call = null;
 
-    const host = core.hosts.get(host_id).?;
-    const msg: awebo.protocol.client.CallLeave = .{};
-    const bytes = try msg.serializeAlloc(gpa);
-    try host.client.status.synced.tcp.queue.putOne(io, bytes);
+    const host = core.getHost(host_id) orelse return;
+    try core.sendToHost(host, .call_leave);
 }
 
 pub fn now(core: *Core) u64 {
@@ -1144,11 +1095,37 @@ pub fn now(core: *Core) u64 {
     return @intCast(core.start_time.durationTo(n).toNanoseconds());
 }
 
+/// Called from TCP network threads. Acquires a buffer from `net_packet_buffers` to hold an incoming
+/// packet. The caller is responsible for promoting the arena state, clearing its old contents, and
+/// saving the new arena state to the pointer (which must be done *before* submitting the packet).
+pub fn nextPacketBuffer(core: *Core) Io.Cancelable!*std.heap.ArenaAllocator.State {
+    try core.net_packet_buffers.available.wait(core.io);
+    const index: NetPacketBuffers.Index = @truncate(
+        core.net_packet_buffers.next_index.fetchAdd(1, .monotonic),
+    );
+    return &core.net_packet_buffers.buffers[index];
+}
+
+pub fn sendToHost(core: *Core, host: *Host, packet: proto.client.Packet) Io.Cancelable!void {
+    var aw: Io.Writer.Allocating = .init(core.gpa);
+    defer aw.deinit();
+    packet.write(&aw.writer) catch |err| switch (err) {
+        error.WriteFailed => oom(),
+        error.SliceTooBig => @panic("tried to serialize invalid packet"),
+    };
+    const slice = aw.toOwnedSlice() catch |err| switch (err) {
+        error.OutOfMemory => oom(),
+    };
+    host.connection.active.conn.tcp.queue.putOne(core.io, slice) catch |err| switch (err) {
+        error.Closed => unreachable, // we never close this queue
+        else => |e| return e,
+    };
+}
+
 fn oom() noreturn {
     @panic("oom");
 }
 
 test {
-    _ = awebo;
     _ = Audio;
 }

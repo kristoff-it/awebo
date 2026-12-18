@@ -3,8 +3,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const zqlite = @import("zqlite");
-const awebo = @import("../../awebo.zig");
-const Database = awebo.Database;
+const proto = @import("../../proto.zig");
+const Database = @import("../../awebo.zig").Database;
 const Query = Database.Query;
 
 const cli = @import("../../cli.zig");
@@ -32,9 +32,9 @@ const Queries = struct {
     , .{
         .kind = .rows,
         .cols = struct {
-            author: awebo.User.Id,
+            author: proto.user.Id,
             handle: []const u8,
-            channel_id: awebo.Channel.Id,
+            channel_id: proto.channel.Id,
             channel_name: []const u8,
             hl_text: []const u8,
         },
@@ -98,7 +98,7 @@ fn exitHelp(status: u8) noreturn {
 }
 
 test "message search queries" {
-    const _db: awebo.Database = .init(":memory:", .create);
+    const _db: Database = .init(":memory:", .create);
     defer _db.close();
     _ = _db.initQueries(Queries);
 }

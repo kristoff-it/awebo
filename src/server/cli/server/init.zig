@@ -4,6 +4,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const zqlite = @import("zqlite");
 const Settings = @import("../../Settings.zig");
+const proto = @import("../../../proto.zig");
 const awebo = @import("../../../awebo.zig");
 const Database = awebo.Database;
 const Query = Database.Query;
@@ -16,20 +17,9 @@ pub const Queries = struct {
     insert_user: @FieldType(Database.CommonQueries, "insert_user"),
     insert_password: @FieldType(user_add.Queries, "insert_password"),
     insert_message: @FieldType(Database.CommonQueries, "insert_message"),
-    insert_roles: @FieldType(Database.CommonQueries, "insert_roles"),
+    insert_role: @FieldType(Database.CommonQueries, "insert_role"),
     insert_host_kv: @FieldType(Database.CommonQueries, "insert_host_kv"),
-    insert_channels: Query(std.fmt.comptimePrint(
-        \\INSERT INTO channels
-        \\  (update_uid, section, sort, name, kind, privacy)
-        \\ VALUES
-        \\  (?1, NULL, 0, 'Default Chat Channel', 0, {0}),
-        \\  (?2, NULL, 0, 'Second Chat Channel', 0, {0}),
-        \\  (?3, NULL, 0, 'Default Voice Channel', 1, {0})
-        \\;
-    , .{@backingInt(awebo.Channel.Privacy.private)}), .{
-        .kind = .exec,
-        .args = struct { u64, u64, u64 },
-    }),
+    insert_channel: @FieldType(Database.CommonQueries, "insert_channel"),
 };
 
 pub fn run(io: Io, gpa: Allocator, it: *std.process.Args.Iterator) void {
@@ -51,7 +41,7 @@ fn seed(
     db: Database,
     qs: *const Queries,
 ) !void {
-    var id: awebo.IdGenerator = .init(0);
+    var id: awebo.IdGenerator = .init(.min);
 
     var out: [4096]u8 = undefined;
     const pass_str = std.crypto.pwhash.argon2.strHash(cmd.owner.password, .{
@@ -62,8 +52,8 @@ fn seed(
     };
 
     const admin = qs.insert_user.runReturning(@src(), db, .id, .{
-        .created = 0,
-        .update_uid = id.new(),
+        .created = @fromBackingInt(0), // TODO
+        .update_uid = id.new(proto.Uid),
         .handle = cmd.owner.handle,
         .invited_by = @fromBackingInt(@intCast(1)),
         .power = .owner,
@@ -76,8 +66,8 @@ fn seed(
     });
 
     const user = qs.insert_user.runReturning(@src(), db, .id, .{
-        .created = 0,
-        .update_uid = id.new(),
+        .created = @fromBackingInt(0), // TODO
+        .update_uid = id.new(proto.Uid),
         .handle = "user",
         .invited_by = @fromBackingInt(@intCast(1)),
         .power = .user,
@@ -89,11 +79,30 @@ fn seed(
         .hash = pass_str,
     });
 
-    qs.insert_channels.run(@src(), db, .{
-        id.new(),
-        id.new(),
-        id.new(),
+    const default_chat = qs.insert_channel.runReturning(@src(), db, .id, .{
+        .update_uid = id.new(proto.Uid),
+        .sort = 0,
+        .name = "Default Chat Channel",
+        .kind = .chat,
+        .privacy = .secret,
     });
+    const second_chat = qs.insert_channel.runReturning(@src(), db, .id, .{
+        .update_uid = id.new(proto.Uid),
+        .sort = 0,
+        .name = "Second Chat Channel",
+        .kind = .chat,
+        .privacy = .secret,
+    });
+    const default_voice = qs.insert_channel.runReturning(@src(), db, .id, .{
+        .update_uid = id.new(proto.Uid),
+        .sort = 0,
+        .name = "Default Voice Channel",
+        .kind = .voice,
+        .privacy = .secret,
+    });
+
+    _ = second_chat;
+    _ = default_voice;
 
     const epoch = Io.Clock.real.now(io);
 
@@ -102,18 +111,18 @@ fn seed(
     var buf: [1024]u8 = undefined;
     for (0..100) |i| {
         qs.insert_message.run(@src(), db, .{
-            .uid = id.new(),
+            .uid = id.new(proto.message.Id),
             .origin = 0,
             .created = .now(io, epoch.toSeconds()),
             .update_uid = null,
             .kind = .chat,
             .author = if (i % 2 == 0) admin else user,
-            .channel = 1,
+            .channel = default_chat,
             .body = std.fmt.bufPrint(&buf, "message #{}", .{i}) catch unreachable,
         });
     }
 
-    qs.insert_roles.run(@src(), db, .{id.new()});
+    qs.insert_role.run(@src(), db, .{id.new(proto.Uid)});
 
     const settings: Settings = .{
         .name = cmd.server.name,
@@ -223,7 +232,7 @@ fn tableInfo(arena: Allocator, conn: zqlite.Conn, table_name: []const u8) !Table
     return table_info;
 }
 
-fn getTables(arena: Allocator, db: awebo.Database) !TableMap {
+fn getTables(arena: Allocator, db: Database) !TableMap {
     const conn = db.conn;
     var rows = try conn.rows(
         \\SELECT name, sql FROM sqlite_schema
@@ -331,7 +340,7 @@ pub fn migrateSchema(gpa: Allocator, conn: zqlite.Conn) !void {
     const arena = arena_alloc.allocator();
 
     log.debug("creating pristine", .{});
-    const pristine: awebo.Database = try .init(
+    const pristine: Database = try .init(
         ":memory:",
         @backingInt(Database.Mode.create) | zqlite.OpenFlags.EXResCode,
     );
@@ -581,7 +590,7 @@ pub fn fatalDb(conn: zqlite.Conn, src: std.builtin.SourceLocation) noreturn {
 }
 
 test "server init queries" {
-    const _db: awebo.Database = .init(":memory:", .create);
+    const _db: Database = .init(":memory:", .create);
     defer _db.close();
     _ = _db.initQueries(Queries);
 }

@@ -5,58 +5,29 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Core = @import("../../Core.zig");
-const ffmpeg = @import("../ffmpeg.zig");
-const VideoStream = @import("../VideoStream.zig");
-const ScreenCapture = @import("../Screen.zig");
+const video = @import("../video.zig");
 const WebcamCapture = @import("../Webcam.zig");
 const c = @import("c");
 const log = std.log.scoped(.v4l2);
 const errno = std.os.linux.errno;
 
 pub const Webcam = struct {};
-pub const LinuxFrame = struct {
-    width: u32,
-    height: u32,
-    bytes: [*]u8,
-    busy: std.atomic.Value(bool) = .init(false),
 
-    pub fn getImage(f: *LinuxFrame) VideoStream.Image {
-        return .{
-            .nv12 = .{
-                .height = f.height,
-                .width = f.width,
-                .y = f.bytes,
-                .y_stride = f.width,
-                .cbcr = f.bytes[f.height * f.width ..],
-                .cbcr_stride = f.width,
-                .color = .bt709f,
-            },
-        };
-    }
-
-    pub fn release(lf: *LinuxFrame) void {
-        lf.busy.store(false, .release);
-    }
-};
-
-frames: [2]LinuxFrame = undefined,
 capture_thread: ?Io.Future(void) = null,
 
-pub fn init(i: *Interface) void {
+pub fn init(i: *Interface, core: *Core, wc: *WebcamCapture) void {
+    _ = core;
+    _ = wc;
     i.* = .{};
 }
 
-pub fn deinit(i: *Interface) void {
-    const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
+pub fn deinit(i: *Interface, core: *Core) void {
     const io = core.io;
-
     if (i.capture_thread) |*as| as.cancel(io);
 }
 
-pub fn discoverDevicesAndListen(i: *Interface) !void {
-    const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
+pub fn discoverDevicesAndListen(i: *Interface, core: *Core, wc: *WebcamCapture) !void {
+    _ = i;
     const io = core.io;
 
     const v4l_dir = Io.Dir.cwd().openDir(io, "/dev", .{ .iterate = true }) catch |err| switch (err) {
@@ -157,18 +128,25 @@ pub fn discoverDevicesAndListen(i: *Interface) !void {
             continue;
         }
 
-        wc.upsertDevice(entry.name, &caps.card, true, .{});
+        wc.upsertDevice(entry.name, &caps.card, true);
     }
 }
 
-pub fn startCapture(i: *Interface, device: ?*WebcamCapture.Device, width: i32, height: i32, fps: i32) !void {
-    const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
-    i.capture_thread = try core.io.concurrent(captureThread, .{ i, device, width, height, fps });
+pub fn startCapture(
+    i: *Interface,
+    core: *Core,
+    device: ?*WebcamCapture.Device,
+    vc: *video.Capture,
+) !void {
+    i.capture_thread = try core.io.concurrent(captureThread, .{ core, device, vc });
 }
 
-fn captureThread(i: *Interface, device: ?*WebcamCapture.Device, width: i32, height: i32, fps: i32) void {
-    captureThreadFallible(i, device, width, height, fps) catch |err| switch (err) {
+fn captureThread(
+    core: *Core,
+    device: ?*WebcamCapture.Device,
+    vc: *video.Capture,
+) void {
+    captureThreadFallible(core, device, vc) catch |err| switch (err) {
         error.Canceled => {
             // This indicates a non-error exit of the capture loop.
             // We don't need to propagate cancelation as this is the end of this
@@ -179,19 +157,20 @@ fn captureThread(i: *Interface, device: ?*WebcamCapture.Device, width: i32, heig
             // Something went wrong, we must cancel the webcam streaming session
             log.debug("capture loop exited with an error", .{});
             if (@errorReturnTrace()) |et| std.debug.dumpErrorReturnTrace(et);
-
-            const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-            const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
             core.putEvent(.{ .capture_failed = .camera }) catch {};
         },
     };
 }
 
-fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i32, height: i32, fps: i32) !noreturn {
-    const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
+fn captureThreadFallible(
+    core: *Core,
+    device: ?*WebcamCapture.Device,
+    vc: *video.Capture,
+) !noreturn {
     const io = core.io;
     const gpa = core.gpa;
+
+    const config = vc.active.?.config;
 
     const dev_dir = Io.Dir.cwd().openDir(io, "/dev", .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
@@ -213,109 +192,53 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
     defer device_file.close(io);
 
     // Source format
-    const src = try negotiateFormat(io, device_file);
+    const src = try negotiateFormat(io, device_file, vc.active.?.config.width, vc.active.?.config.height);
 
-    log.debug("active format: {}x{} {s}", .{
+    log.debug("active format: {}x{}@{d}fps {s}", .{
         src.width,
         src.height,
+        src.fps,
         @as([4]u8, @bitCast(src.pixfmt)),
     });
 
-    var decoder: *c.AVCodecContext = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else blk: {
-        const codec = c.avcodec_find_decoder(c.AV_CODEC_ID_MJPEG) orelse {
-            log.debug("unable to find decoder for mjpeg", .{});
-            return error.Failed;
+    var decoder: video.Decoder = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else blk: {
+        break :blk video.Decoder.init(.{
+            .width = @intCast(src.width),
+            .height = @intCast(src.height),
+            .fps = @intCast(src.fps),
+        }, .mjpeg) catch |err| switch (err) {
+            else => |e| return e,
+            error.NoSuitableCodec => return error.Failed,
         };
-
-        var ctx: *c.AVCodecContext = c.avcodec_alloc_context3(codec) orelse
-            return error.OutOfMemory;
-        errdefer c.avcodec_free_context(@ptrCast(&ctx));
-
-        ctx.width = @intCast(src.width);
-        ctx.height = @intCast(src.height);
-        ctx.framerate = .{ .num = @intCast(src.fps), .den = 1 };
-
-        ctx.flags = c.AV_CODEC_FLAG_LOW_DELAY;
-        ctx.flags2 = c.AV_CODEC_FLAG2_FAST;
-        ctx.thread_type = c.FF_THREAD_SLICE;
-        ctx.thread_count = 0;
-
-        {
-            const ret = c.avcodec_open2(ctx, codec, null);
-            if (ret < 0) {
-                log.debug(
-                    "unable to open decoder: '{s}'",
-                    .{ffmpeg.err2str(ret)},
-                );
-                return error.NoSuitableCodec;
-            }
-        }
-
-        break :blk ctx;
     };
-
     defer if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) {} else {
-        c.avcodec_free_context(@ptrCast(&decoder));
+        decoder.deinit();
     };
 
-    var decoder_packet = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else blk: {
-        var packet: *c.AVPacket = c.av_packet_alloc() orelse return error.OutOfMemory;
-        packet.buf = null;
-        break :blk packet;
-    };
+    var decoder_frame: video.Decoder.Frame = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else try .create();
+    defer if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) {} else decoder_frame.destroy();
 
-    defer if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) {} else {
-        c.av_packet_free(@ptrCast(&decoder_packet));
-    };
+    var scaler: video.FfmpegScaler = try .init(.{
+        .src_width = src.width,
+        .src_height = src.height,
+        .dst_width = config.width,
+        .dst_height = config.height,
+        .dst_format = .nv12_bt709f,
+    });
+    defer scaler.deinit();
 
-    var decoder_frame = if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) undefined else blk: {
-        const frame: *c.AVFrame = c.av_frame_alloc() orelse return error.OutOfMemory;
-        break :blk frame;
-    };
+    const frame_buf_len = scaler.destBufferSize();
 
-    var encoder: ffmpeg.Encoder = try .init(false, .{
-        .width = @intCast(width),
-        .height = @intCast(height),
-        .fps = @intCast(fps),
-    }, .camera);
-    assert(encoder.codec.kind == .h264);
-
-    defer if (src.pixfmt != c.V4L2_PIX_FMT_MJPEG) {} else {
-        c.av_frame_free(@ptrCast(&decoder_frame));
-    };
-
-    var maybe_sws_context: ?*c.SwsContext = null;
-    defer if (maybe_sws_context) |sws_context| c.sws_freeContext(sws_context);
-
-    const c_width: usize = @intCast(width);
-    const c_height: usize = @intCast(height);
-    const nv12_bufs = try gpa.alloc(u8, 2 * ((c_height * c_width) + (c_width * c_height / 2)));
+    const nv12_bufs = try gpa.alloc(u8, 3 * frame_buf_len);
     defer gpa.free(nv12_bufs);
 
-    i.frames = .{
-        .{
-            .width = @intCast(width),
-            .height = @intCast(height),
-            .bytes = nv12_bufs.ptr,
-        },
-        .{
-            .width = @intCast(width),
-            .height = @intCast(height),
-            .bytes = nv12_bufs.ptr + @divExact(nv12_bufs.len, 2),
-        },
+    const nv12_slices: [3][]u8 = .{
+        nv12_bufs[0 * frame_buf_len ..][0..frame_buf_len],
+        nv12_bufs[1 * frame_buf_len ..][0..frame_buf_len],
+        nv12_bufs[2 * frame_buf_len ..][0..frame_buf_len],
     };
 
-    defer {
-        if (wc.framePull()) |f| f.release();
-        for (&i.frames) |*f| {
-            // A busy frame is still being read by the GUI thread.
-            while (f.busy.load(.monotonic)) {
-                io.sleep(.fromMilliseconds(5), .awake) catch {};
-                log.debug("waiting for frame to be released before exiting...", .{});
-            }
-        }
-        log.debug("all frames released, returning", .{});
-    }
+    defer vc.waitToFreeFrames(io);
 
     var reqbuf = std.mem.zeroes(c.v4l2_requestbuffers);
     reqbuf.type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -485,9 +408,8 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
 
     // main capture loop
     defer log.debug("exiting main loop", .{});
-    const start = Io.Timestamp.now(io, .awake).toMilliseconds();
-    var last_keyframe_ms: i64 = start;
-    var last_frame: i64 = start;
+    const start: Io.Timestamp = .now(io, .awake);
+    //var last_frame: Io.Timestamp = start;
     while (true) {
         var buffer_info = std.mem.zeroes(c.v4l2_buffer);
         buffer_info.type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -525,24 +447,12 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
                 .SUCCESS => {},
             }
         }
-        const now = Io.Timestamp.now(io, .awake).toMilliseconds();
+        const now: Io.Timestamp = .now(io, .awake);
         // log.debug("frame delta {}ms", .{now - last_frame});
-        last_frame = now;
-
-        const awebo_frame: *LinuxFrame = frame: while (true) {
-            for (&i.frames) |*f| {
-                const busy = f.busy.load(.acquire);
-                if (busy == false) {
-                    f.busy.store(true, .release);
-                    break :frame f;
-                }
-            }
-
-            unreachable; // this function fails to call awebo_frame.release() in some branch
-        };
+        // last_frame = now;
 
         const b = buffers[buffer_info.index];
-        const src_format: c.AVPixelFormat, const src_color_is_full_range: bool, const src_planes: [8]?[*]const u8, const src_strides: [8]c_int = switch (src.pixfmt) {
+        const src_image: video.Image = switch (src.pixfmt) {
             else => {
                 log.err(
                     "missing support for V4L2 pixel format '{s}'",
@@ -550,133 +460,43 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
                 );
                 return error.Failed;
             },
-            c.V4L2_PIX_FMT_YUYV => .{
-                c.AV_PIX_FMT_YUYV422,
-                false,
-                .{ b.bytes.ptr, null, null, null, null, null, null, null },
-                .{ @intCast(src.stride), 0, 0, 0, 0, 0, 0, 0 },
-            },
-            c.V4L2_PIX_FMT_MJPEG => blk: {
-                decoder_packet.data = b.bytes.ptr;
-                decoder_packet.size = @intCast(buffer_info.length);
-                {
-                    const ret = c.avcodec_send_packet(decoder, decoder_packet);
-                    if (ret < 0) {
-                        log.err("avcodec_send_packet failed", .{});
-                        awebo_frame.release();
-                        continue;
-                    }
-                }
-
-                {
-                    const ret = c.avcodec_receive_frame(decoder, decoder_frame);
-                    if (ret < 0) {
-                        log.err("avcodec_receive_frame failed", .{});
-                        awebo_frame.release();
-                        continue;
-                    }
-                }
-
-                break :blk .{
-                    // These formats are deprecated ways to communicate the color range which we
-                    // will instead get from `decoder_frame.color_range`. Unfortunately, libavcodec
-                    // gives us the deprecated formats anyway, so it's our job to convert to the
-                    // correct ones so that libswscale doesn't scream at us.
-                    switch (decoder_frame.format) {
-                        c.AV_PIX_FMT_YUVJ420P => c.AV_PIX_FMT_YUV420P,
-                        c.AV_PIX_FMT_YUVJ422P => c.AV_PIX_FMT_YUV422P,
-                        c.AV_PIX_FMT_YUVJ444P => c.AV_PIX_FMT_YUV444P,
-                        c.AV_PIX_FMT_YUVJ440P => c.AV_PIX_FMT_YUV440P,
-                        c.AV_PIX_FMT_YUVJ411P => c.AV_PIX_FMT_YUV411P,
-                        else => |format| format,
-                    },
-                    decoder_frame.color_range == c.AVCOL_RANGE_JPEG,
-                    decoder_frame.data,
-                    decoder_frame.linesize,
+            c.V4L2_PIX_FMT_YUYV => .{ .in_memory = .{ .yuv_packed = .{
+                .layout = .yuyv422,
+                .data = b.bytes.ptr,
+                .stride = src.stride,
+                .color = color: {
+                    const full: bool = switch (src.quantization) {
+                        c.V4L2_QUANTIZATION_DEFAULT => false,
+                        c.V4L2_QUANTIZATION_LIM_RANGE => false,
+                        c.V4L2_QUANTIZATION_FULL_RANGE => true,
+                        else => |quantization| std.debug.panic(
+                            "unsupported V4L2 YCbCr quantization '{d}'",
+                            .{quantization},
+                        ),
+                    };
+                    break :color switch (src.ycbcr_encoding) {
+                        c.V4L2_YCBCR_ENC_601 => if (full) .bt601f else .bt601v,
+                        c.V4L2_YCBCR_ENC_709 => if (full) .bt709f else .bt709v,
+                        c.V4L2_YCBCR_ENC_BT2020 => if (full) .bt2020f else .bt2020v,
+                        else => |encoding| std.debug.panic(
+                            "unsupported V4L2 YCbCr encoding '{d}'",
+                            .{encoding},
+                        ),
+                    };
+                },
+            } } },
+            c.V4L2_PIX_FMT_MJPEG => image: {
+                const data = b.bytes.ptr[0..buffer_info.length];
+                decoder.decodeFrame(&decoder_frame, data, &.{}) catch |err| {
+                    log.err("failed to decode frame: {t}", .{err});
+                    continue;
                 };
+                break :image decoder_frame.image();
             },
         };
 
-        const sws_context = c.sws_getCachedContext(
-            maybe_sws_context,
-
-            @intCast(src.width),
-            @intCast(src.height),
-            src_format,
-
-            @intCast(width),
-            @intCast(height),
-            c.AV_PIX_FMT_NV12,
-
-            c.SWS_FAST_BILINEAR,
-
-            // filters
-            null,
-            null,
-
-            null,
-        ) orelse {
-            @panic("ffmpeg sws context creation failed");
-        };
-        maybe_sws_context = sws_context;
-
-        // Annoyingly, `sws_getCachedContext` doesn't allow setting the color range, so we need to
-        // do that ourself. Even more annoyingly, the only way to do that is with a setter for like
-        // a million attributes we do not give a fuck about.
-        {
-            var inv_table: ?[*]c_int = undefined;
-            var table: ?[*]c_int = undefined;
-            var src_range: c_int = undefined;
-            var dst_range: c_int = undefined;
-            var brightness: c_int = undefined;
-            var contrast: c_int = undefined;
-            var saturation: c_int = undefined;
-            if (c.sws_getColorspaceDetails(
-                sws_context,
-                &inv_table,
-                &src_range,
-                &table,
-                &dst_range,
-                &brightness,
-                &contrast,
-                &saturation,
-            ) < 0) {
-                @panic("ffmpeg sws_getColorspaceDetails failed");
-            }
-            if (src_range != @intFromBool(src_color_is_full_range)) {
-                // This sometimes fails, but libswscale's own calls to this damn function ignore the
-                // errors, so I'm going to do that too! :)
-                _ = c.sws_setColorspaceDetails(
-                    sws_context,
-                    inv_table,
-                    @intFromBool(src_color_is_full_range),
-                    table,
-                    dst_range,
-                    brightness,
-                    contrast,
-                    saturation,
-                );
-            }
-        }
-
-        const nv12_planes: [4:null]?[*]u8 = .{
-            awebo_frame.bytes[0..],
-            awebo_frame.bytes[c_height * c_width ..],
-            null,
-            null,
-        };
-
-        const nv12_strides: [4]c_int = .{ @intCast(width), @intCast(width), 0, 0 };
-
-        assert(c.sws_scale(
-            sws_context,
-            &src_planes,
-            &src_strides,
-            0,
-            @intCast(src.height),
-            &nv12_planes,
-            &nv12_strides,
-        ) == height);
+        const frame_index = vc.writableFrame();
+        const dst_image = try scaler.frame(src_image, nv12_slices[@backingInt(frame_index)]);
 
         // Release v4l2 frame
         {
@@ -700,27 +520,15 @@ fn captureThreadFallible(i: *Interface, device: ?*WebcamCapture.Device, width: i
             }
         }
 
-        wc.framePush(awebo_frame);
-
-        const packet, const extradata = (try encoder.encode(
-            awebo_frame.getImage(),
-            @intCast(now - start),
-        )) orelse {
-            awebo_frame.release();
-            continue;
-        };
-
-        ScreenCapture.pushPacket(gpa, &wc.sequence, &wc.packets, .camera, packet, extradata, @intCast(now - last_keyframe_ms));
-
-        if (extradata.len > 0) last_keyframe_ms = now;
+        vc.frames[@backingInt(frame_index)] = dst_image;
+        vc.newFrame(frame_index);
+        vc.encodeFrame(@intCast(start.durationTo(now).toMilliseconds()));
     }
 }
 
-pub fn stopCapture(i: *Interface) void {
-    const wc: *WebcamCapture = @alignCast(@fieldParentPtr("os", i));
-    const core: *Core = @alignCast(@fieldParentPtr("webcam_capture", wc));
+pub fn stopCapture(i: *Interface, core: *Core, vc: *video.Capture) void {
+    _ = vc;
     const io = core.io;
-
     i.capture_thread.?.cancel(io);
 }
 
@@ -728,172 +536,313 @@ const SrcFormat = struct {
     height: u32,
     width: u32,
     pixfmt: u32,
+    ycbcr_encoding: u32,
+    quantization: u32,
     stride: u32,
     fps: u32,
 };
 
-fn negotiateFormat(io: Io, device_file: Io.File) !SrcFormat {
-    var active = std.mem.zeroes(c.v4l2_format);
-    active.type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE;
-
-    // Get the current active config
-    {
-        const result = try io.operate(.{
-            .device_io_control = .{
+fn negotiateFormat(io: Io, device_file: Io.File, dest_width: u16, dest_height: u16) !SrcFormat {
+    const want_format: u32 = want_format: {
+        var fmt_desc: c.v4l2_fmtdesc = .{
+            .type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            .index = 0,
+            .flags = undefined,
+            .description = undefined,
+            .pixelformat = undefined,
+            .mbus_code = 0,
+            .reserved = @splat(0),
+        };
+        while (true) : (fmt_desc.index += 1) {
+            const result = try io.operate(.{ .device_io_control = .{
                 .file = device_file,
-                .code = c.VIDIOC_G_FMT,
-                .arg = &active,
-            },
-        });
+                .code = c.VIDIOC_ENUM_FMT,
+                .arg = &fmt_desc,
+            } });
+            switch (errno(result.device_io_control)) {
+                else => |e| {
+                    log.err("failed to enumerate pixel formats with VIDIOC_ENUM_FMT: {t}", .{e});
+                    return error.Failed;
+                },
+                .INVAL => break,
+                .SUCCESS => {},
+            }
 
-        switch (errno(result.device_io_control)) {
-            else => |err| {
-                log.err("unable to query pixel format ({t}, {})", .{
-                    err,
-                    result.device_io_control,
-                });
-                return error.Failed;
-            },
-            .SUCCESS => {},
-        }
-    }
-
-    // If the config doesn't have mjpeg as pixfmt, try to switch to it.
-    // If that fails, switch to a non-compressed format as a fallback.
-    if (active.fmt.pix.pixelformat != c.V4L2_PIX_FMT_MJPEG) {
-        var has_mjpeg = false;
-        var first_non_compressed: ?u32 = null;
-
-        // Discover supported formats
-        {
-            var fmt_desc = std.mem.zeroes(c.v4l2_fmtdesc);
-            fmt_desc.type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            fmt_desc.index = 0;
-            while (true) : (fmt_desc.index += 1) {
-                const result = try io.operate(.{
-                    .device_io_control = .{
-                        .file = device_file,
-                        .code = c.VIDIOC_ENUM_FMT,
-                        .arg = &fmt_desc,
-                    },
-                });
-
-                switch (result.device_io_control) {
-                    0 => {
-                        if (fmt_desc.pixelformat == c.V4L2_PIX_FMT_MJPEG) {
-                            has_mjpeg = true;
-                            continue;
-                        }
-
-                        const compressed = (fmt_desc.flags & c.V4L2_FMT_FLAG_COMPRESSED) != 0;
-                        if (!compressed) {
-                            first_non_compressed = fmt_desc.pixelformat;
-                        }
-                    },
-                    else => break,
-                }
+            if (fmt_desc.pixelformat == c.V4L2_PIX_FMT_YUYV or
+                fmt_desc.pixelformat == c.V4L2_PIX_FMT_MJPEG)
+            {
+                break :want_format fmt_desc.pixelformat;
             }
         }
+        log.err("VIDIOC_ENUM_FMT reported no supported formats", .{});
+        return error.Failed;
+    };
 
-        active.fmt.pix.width = 0;
-        active.fmt.pix.height = 0;
-        if (has_mjpeg) {
-            active.fmt.pix.pixelformat = c.V4L2_PIX_FMT_MJPEG;
-        } else if (first_non_compressed) |pixfmt| {
-            active.fmt.pix.pixelformat = pixfmt;
-        } else {
-            log.err("unable to find a supported pixel format", .{});
-            return error.Failed;
-        }
-
-        const change_result = try io.operate(.{
-            .device_io_control = .{
-                .file = device_file,
-                .code = c.VIDIOC_S_FMT,
-                .arg = &active,
-            },
-        });
-
-        switch (errno(change_result.device_io_control)) {
-            else => |err| {
-                log.err("unable to change pixel format ({t}, {})", .{
-                    err,
-                    change_result.device_io_control,
-                });
-                return error.Failed;
-            },
-            .SUCCESS => {},
-        }
-    }
-
-    // Request 24fps.
-    var active_stream = std.mem.zeroes(c.v4l2_streamparm);
-    active_stream.type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    {
-        const result = try io.operate(.{
-            .device_io_control = .{
-                .file = device_file,
-                .code = c.VIDIOC_G_PARM,
-                .arg = &active_stream,
-            },
-        });
-
-        switch (errno(result.device_io_control)) {
-            else => |err| {
-                log.err("unable to get stream info ({t}, {})", .{
-                    err,
-                    result.device_io_control,
-                });
-                return error.Failed;
-            },
-            .SUCCESS => {},
-        }
-    }
-
-    // Set fps if needed
-
-    const num: f32 = @floatFromInt(active_stream.parm.capture.timeperframe.numerator);
-    const den: f32 = @floatFromInt(active_stream.parm.capture.timeperframe.denominator);
-    if (num / den != 1.0 / 30.0) {
-        log.debug("found fps {any}, setting to 1/30", .{active_stream.parm.capture.timeperframe});
-        active_stream.parm.capture.timeperframe = .{
-            .numerator = 1,
-            .denominator = 30,
+    const want_width: u32, const want_height: u32 = want_size: {
+        var selected: ?[2]u32 = null;
+        var frmsize: c.v4l2_frmsizeenum = .{
+            .index = 0,
+            .pixel_format = want_format,
+            .type = undefined,
+            .unnamed_0 = undefined,
+            .reserved = @splat(0),
         };
-        const result = try io.operate(.{
-            .device_io_control = .{
+        while (true) {
+            const result = try io.operate(.{ .device_io_control = .{
                 .file = device_file,
-                .code = c.VIDIOC_S_PARM,
-                .arg = &active_stream,
-            },
-        });
+                .code = c.VIDIOC_ENUM_FRAMESIZES,
+                .arg = &frmsize,
+            } });
+            switch (errno(result.device_io_control)) {
+                else => |e| {
+                    log.err("failed to enumerate frame sizes with VIDIOC_ENUM_FRAMESIZES: {t}", .{e});
+                    return error.Failed;
+                },
+                .INVAL => break,
+                .SUCCESS => {},
+            }
 
+            switch (frmsize.type) {
+                c.V4L2_FRMSIZE_TYPE_DISCRETE => {
+                    const width = frmsize.unnamed_0.discrete.width;
+                    const height = frmsize.unnamed_0.discrete.height;
+                    const prefer: bool = prefer: {
+                        const other = selected orelse {
+                            // This is the first format.
+                            break :prefer true;
+                        };
+                        if (other[0] >= dest_width and other[1] >= dest_height) {
+                            // The existing format is already big enough; only prefer this if it is
+                            // also big enough yet is smaller than the existing format.
+                            break :prefer width >= dest_width and height >= dest_height and
+                                (@as(u64, width) * height) < (@as(u64, other[0]) * other[1]);
+                        } else {
+                            // The old format isn't big enough to match our output yet, so prefer
+                            // this one if it's bigger.
+                            break :prefer (@as(u64, width) * height) > (@as(u64, other[0]) * other[1]);
+                        }
+                    };
+                    if (prefer) {
+                        selected = .{ width, height };
+                    }
+                    frmsize.index += 1;
+                    continue;
+                },
+
+                c.V4L2_FRMSIZE_TYPE_STEPWISE,
+                c.V4L2_FRMSIZE_TYPE_CONTINUOUS,
+                => break :want_size .{
+                    frmsize.unnamed_0.stepwise.max_width,
+                    frmsize.unnamed_0.stepwise.max_height,
+                },
+
+                else => {
+                    log.err("invalid v4l2_frmsizetypes value '{d}'", .{frmsize.type});
+                    return error.Failed;
+                },
+            }
+            comptime unreachable;
+        }
+        break :want_size selected orelse {
+            log.err("VIDIOC_ENUM_FRAMESIZES reported no available sizes", .{});
+            return error.Failed;
+        };
+    };
+
+    const want_frame_interval: c.v4l2_fract = want_interval: {
+        var selected: ?c.v4l2_fract = null;
+        var frmival: c.v4l2_frmivalenum = .{
+            .index = 0,
+            .pixel_format = want_format,
+            .width = want_width,
+            .height = want_height,
+            .type = undefined,
+            .unnamed_0 = undefined,
+            .reserved = @splat(0),
+        };
+        while (true) {
+            const result = try io.operate(.{ .device_io_control = .{
+                .file = device_file,
+                .code = c.VIDIOC_ENUM_FRAMEINTERVALS,
+                .arg = &frmival,
+            } });
+            switch (errno(result.device_io_control)) {
+                else => |e| {
+                    log.err("failed to enumerate frame intervals with VIDIOC_ENUM_FRAMEINTERVALS: {t}", .{e});
+                    return error.Failed;
+                },
+                .INVAL => break,
+                .SUCCESS => {},
+            }
+
+            switch (frmival.type) {
+                c.V4L2_FRMIVAL_TYPE_DISCRETE => {
+                    const interval = frmival.unnamed_0.discrete;
+                    const prefer: bool = if (selected) |other| prefer: {
+                        // integer div with rounding (round(a/b) ~= floor((a+b/2)/b))
+                        // fraction is reversed to get fps instead of frame interval
+                        const other_fps = @divFloor(
+                            (other.denominator + @divFloor(other.numerator, 2)),
+                            other.numerator,
+                        );
+                        const this_fps = @divFloor(
+                            (interval.denominator + @divFloor(interval.numerator, 2)),
+                            interval.numerator,
+                        );
+                        if (this_fps > 35 and other_fps <= 35) {
+                            // Prefer things under ~35fps so the camera stream isn't too heavy.
+                            break :prefer false;
+                        } else if (this_fps <= 35 and other_fps > 35) {
+                            // Prefer things under ~35fps so the camera stream isn't too heavy.
+                            break :prefer true;
+                        } else if (this_fps <= 35 and other_fps <= 35) {
+                            // Below 35fps, pick whichever is faster.
+                            break :prefer interval.numerator * other.denominator < other.numerator * interval.denominator;
+                        } else {
+                            // Above 35fps, pick whichever is slower.
+                            break :prefer interval.numerator * other.denominator > other.numerator * interval.denominator;
+                        }
+                    } else true;
+                    if (prefer) {
+                        selected = interval;
+                    }
+                    frmival.index += 1;
+                    continue;
+                },
+
+                c.V4L2_FRMIVAL_TYPE_CONTINUOUS => {
+                    const target_fps = 30;
+                    const min_ival = frmival.unnamed_0.stepwise.min;
+                    const max_ival = frmival.unnamed_0.stepwise.min;
+                    const min_fps = @divFloor(
+                        (max_ival.denominator + @divFloor(max_ival.numerator, 2)),
+                        max_ival.denominator,
+                    );
+                    const max_fps = @divFloor(
+                        (min_ival.denominator + @divFloor(min_ival.numerator, 2)),
+                        min_ival.denominator,
+                    );
+                    if (min_fps >= target_fps) {
+                        break :want_interval frmival.unnamed_0.stepwise.min;
+                    } else if (max_fps <= target_fps) {
+                        break :want_interval frmival.unnamed_0.stepwise.max;
+                    } else {
+                        break :want_interval .{ .numerator = 1, .denominator = target_fps };
+                    }
+                },
+
+                c.V4L2_FRMIVAL_TYPE_STEPWISE => {
+                    const target_fps = 30;
+                    const min_ival = frmival.unnamed_0.stepwise.min;
+                    const max_ival = frmival.unnamed_0.stepwise.min;
+                    const step_ival = frmival.unnamed_0.stepwise.step;
+                    const f_min_ival = @as(f32, @floatFromInt(min_ival.numerator)) / @as(f32, @floatFromInt(min_ival.denominator));
+                    const f_max_ival = @as(f32, @floatFromInt(max_ival.numerator)) / @as(f32, @floatFromInt(max_ival.denominator));
+                    const f_step_ival = @as(f32, @floatFromInt(step_ival.numerator)) / @as(f32, @floatFromInt(step_ival.denominator));
+                    const f_target_ival = @as(f32, 1.0) / @as(f32, target_fps);
+                    if (f_min_ival >= f_target_ival) {
+                        break :want_interval min_ival;
+                    } else if (f_max_ival <= f_target_ival) {
+                        break :want_interval max_ival;
+                    } else {
+                        const num_steps: u32 = @round((f_target_ival - f_min_ival) / f_step_ival);
+                        // cross-multiply for common denominator
+                        const min_numerator = min_ival.numerator * step_ival.denominator;
+                        const step_numerator = step_ival.numerator * min_ival.denominator;
+                        const denominator = min_ival.denominator * step_ival.denominator;
+                        break :want_interval .{
+                            .numerator = min_numerator + num_steps * step_numerator,
+                            .denominator = denominator,
+                        };
+                    }
+                },
+
+                else => {
+                    log.err("invalid v4l2_frmivaltypes value '{d}'", .{frmival.type});
+                    return error.Failed;
+                },
+            }
+            comptime unreachable;
+        }
+        break :want_interval selected orelse {
+            log.err("VIDIOC_ENUM_FRAMEINTERVALS reported no available intervals", .{});
+            return error.Failed;
+        };
+    };
+
+    var format: c.v4l2_format = .{
+        .type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        .fmt = .{ .pix = .{
+            .width = want_width,
+            .height = want_height,
+            .pixelformat = want_format,
+            .field = c.V4L2_FIELD_ANY,
+            .bytesperline = 0,
+            .sizeimage = 0,
+            .colorspace = 0,
+            .priv = 0,
+            .flags = 0,
+            .unnamed_0 = .{ .ycbcr_enc = 0 },
+            .quantization = 0,
+            .xfer_func = 0,
+        } },
+    };
+    {
+        const result = try io.operate(.{ .device_io_control = .{
+            .file = device_file,
+            .code = c.VIDIOC_S_FMT,
+            .arg = &format,
+        } });
         switch (errno(result.device_io_control)) {
-            else => |err| {
-                log.err("unable to set fps to 1/30 ({t}, {})", .{
-                    err,
-                    result.device_io_control,
-                });
+            else => |e| {
+                log.err("failed to set image format with VIDIOC_S_FMT: {t}", .{e});
                 return error.Failed;
             },
             .SUCCESS => {},
         }
+    }
+    // The driver has now updated `format` to contain the real configuration (it may have modified it).
 
-        const num_after: f32 = @floatFromInt(active_stream.parm.capture.timeperframe.numerator);
-        const den_after: f32 = @floatFromInt(active_stream.parm.capture.timeperframe.denominator);
-        if (num_after / den_after != 1.0 / 30.0) {
-            log.err("failed to set fps to 1/30 ({any})", .{
-                active_stream.parm.capture.timeperframe,
-            });
-            return error.Failed;
+    var parm: c.v4l2_streamparm = .{
+        .type = c.V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        .parm = .{ .capture = .{
+            .capability = 0,
+            .capturemode = 0,
+            .timeperframe = want_frame_interval,
+            .extendedmode = 0,
+            .readbuffers = 0,
+            .reserved = @splat(0),
+        } },
+    };
+    {
+        const result = try io.operate(.{ .device_io_control = .{
+            .file = device_file,
+            .code = c.VIDIOC_S_PARM,
+            .arg = &parm,
+        } });
+        switch (errno(result.device_io_control)) {
+            else => |e| {
+                log.err("failed to set frame interval with VIDIOC_S_PARM: {t}", .{e});
+                return error.Failed;
+            },
+            .SUCCESS => {},
         }
     }
+    // The driver has now updated `parm` to contain the real configuration (it may have modified it).
 
     return .{
-        .width = active.fmt.pix.width,
-        .height = active.fmt.pix.height,
-        .pixfmt = active.fmt.pix.pixelformat,
-        .stride = active.fmt.pix.bytesperline,
-        .fps = 30,
+        .width = format.fmt.pix.width,
+        .height = format.fmt.pix.height,
+        .pixfmt = format.fmt.pix.pixelformat,
+        .ycbcr_encoding = format.fmt.pix.unnamed_0.ycbcr_enc,
+        .quantization = format.fmt.pix.quantization,
+        .stride = format.fmt.pix.bytesperline,
+        .fps = fps: {
+            const frame_interval = parm.parm.capture.timeperframe;
+            break :fps @divFloor(
+                (frame_interval.denominator + @divFloor(frame_interval.numerator, 2)),
+                frame_interval.numerator,
+            );
+        },
     };
 }

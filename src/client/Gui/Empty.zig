@@ -5,7 +5,6 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const dvui = @import("dvui");
 const awebo = @import("../../awebo.zig");
-const Host = awebo.Host;
 const Core = @import("../Core.zig");
 
 const log = std.log.scoped(.@"gui/empty");
@@ -70,7 +69,10 @@ fn newHostFloatingWindow(empty: *Empty, core: *Core) !void {
     });
     defer fw.deinit();
 
-    fw.dragAreaSet(dvui.windowHeader("Add new server", "", &empty.show_add_host));
+    fw.dragAreaSet(dvui.windowHeader(.{
+        .title = "Add new server",
+        .open_flag = &empty.show_add_host,
+    }));
 
     _ = dvui.spacer(@src(), .{ .min_size_content = dvui.Size.all(10) });
 
@@ -179,7 +181,10 @@ fn inviteSignUpFloatingWindow(empty: *Empty, core: *Core) !void {
     });
     defer fw.deinit();
 
-    fw.dragAreaSet(dvui.windowHeader("Invite Sign-up", "", &empty.show_invite_signup));
+    fw.dragAreaSet(dvui.windowHeader(.{
+        .title = "Invite Sign-up",
+        .open_flag = &empty.show_invite_signup,
+    }));
 
     _ = dvui.spacer(@src(), .{ .min_size_content = dvui.Size.all(10) });
 

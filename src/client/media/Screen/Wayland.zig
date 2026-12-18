@@ -8,15 +8,9 @@ const wayland = @import("wayland");
 const wl = wayland.client.wl;
 const wl_ext = wayland.client.ext;
 const Allocator = std.mem.Allocator;
-const awebo = @import("../../../awebo.zig");
-const media = awebo.protocol.media;
-const ScreenCapture = @import("../Screen.zig");
-const framePush = ScreenCapture.framePush;
-const streamWasInterrupted = ScreenCapture.streamWasInterrupted;
-const VideoStream = @import("../VideoStream.zig");
+const video = @import("../video.zig");
+const Core = @import("../../Core.zig");
 const log = std.log.scoped(.wayland_screen_capture);
-
-const c = @import("c");
 
 pub const supports_os_picker = false;
 
@@ -26,8 +20,7 @@ pub const supports_os_picker = false;
 /// related fields.
 mutex: Io.Mutex = .init,
 
-io: Io,
-gpa: Allocator,
+core: *Core,
 arena: std.heap.ArenaAllocator,
 event_loop: Io.Future(error{Canceled}!void) = undefined,
 capture_session_loop: Io.Future(CaptureSessionError!void) = undefined,
@@ -40,6 +33,7 @@ ext_output_image_capture_source_manager: ?*wl_ext.OutputImageCaptureSourceManage
 
 /// Each `wl_output` is bound from the registry and stored here.
 outputs: std.array_hash_map.Auto(*wl.Output, struct {
+    done: bool,
     /// arena-allocated string
     name: ?[]const u8,
     /// arena-allocated string
@@ -58,50 +52,28 @@ buf_width: u32 = 0,
 buf_height: u32 = 0,
 
 frame_ready: Io.Event = .unset,
-frames: [2]WaylandFrame = undefined,
+frames: [3]WaylandFrame = undefined,
 
 pub const WaylandFrame = struct {
-    height: u32,
-    width: u32,
-    wl_buffer_bytes: [*]u8,
     wl_buffer: *wl.Buffer,
-    busy: std.atomic.Value(u32) = .init(0),
-    nv12_buffer_bytes: [*]u8,
-
-    pub fn release(f: *WaylandFrame) void {
-        _ = f.busy.fetchSub(1, .monotonic);
-    }
-
-    pub fn getImage(f: *WaylandFrame) VideoStream.Image {
-        return .{
-            .nv12 = .{
-                .height = f.height,
-                .width = f.width,
-                .y = f.nv12_buffer_bytes,
-                .y_stride = f.width,
-                .cbcr = f.nv12_buffer_bytes[f.height * f.width ..],
-                .cbcr_stride = f.width,
-                .color = .bt709f,
-            },
-        };
-    }
+    wl_buffer_bytes: [*]u8,
 };
 
-pub fn init(i: *Interface, io: Io, gpa: Allocator, _: *ScreenCapture) void {
+pub fn init(i: *Interface, core: *Core) void {
     i.* = .{
-        .io = io,
-        .gpa = gpa,
-        .arena = .init(gpa),
+        .core = core,
+        .arena = .init(core.gpa),
         .display = wl.Display.connect(null) catch @panic("could not connect to wayland display"),
     };
-    i.event_loop = io.concurrent(eventLoop, .{i}) catch @panic("oom");
+    i.event_loop = core.io.concurrent(eventLoop, .{i}) catch @panic("oom");
 }
 
-pub fn deinit(i: *Interface) void {
-    i.event_loop.cancel(i.io) catch {};
+pub fn deinit(i: *Interface, core: *Core) void {
+    assert(core == i.core);
+    i.event_loop.cancel(core.io) catch {};
     i.display.disconnect();
-    i.outputs.deinit(i.gpa);
-    i.shm_formats.deinit(i.gpa);
+    i.outputs.deinit(core.gpa);
+    i.shm_formats.deinit(core.gpa);
     i.arena.deinit();
 }
 
@@ -155,7 +127,7 @@ fn eventLoop(i: *Interface) Io.Cancelable!void {
         switch (poll_result) {
             0 => i.display.cancelRead(), // timeout
             1 => switch (i.display.readEvents()) {
-                .SUCCESS => log.debug("received wayland events", .{}),
+                .SUCCESS => {},
                 else => |e| {
                     log.err("wayland event read failed: {t}", .{e});
                     return;
@@ -163,7 +135,7 @@ fn eventLoop(i: *Interface) Io.Cancelable!void {
             },
             else => unreachable, // we only passed one fd
         }
-        try i.io.checkCancel();
+        try i.core.io.checkCancel();
 
         if (!logged_outputs and i.pending_outputs == 0) {
             logged_outputs = true;
@@ -178,8 +150,14 @@ fn eventLoop(i: *Interface) Io.Cancelable!void {
     }
 }
 
-pub fn startCapture(i: *Interface, config: media.Config, display_idx: usize) void {
-    i.capture_session_loop = i.io.concurrent(captureSessionLoop, .{ i, config, display_idx }) catch @panic("oom");
+pub fn startCapture(
+    i: *Interface,
+    core: *Core,
+    vc: *video.Capture,
+    display_index: usize,
+) void {
+    assert(core == i.core);
+    i.capture_session_loop = i.core.io.concurrent(captureSessionLoop, .{ i, vc, display_index }) catch @panic("oom");
 }
 
 pub const CaptureSessionError = error{
@@ -197,7 +175,16 @@ pub const CaptureSessionError = error{
     Canceled,
 };
 
-pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usize) CaptureSessionError!void {
+fn captureSessionLoop(
+    i: *Interface,
+    vc: *video.Capture,
+    display_idx: usize,
+) CaptureSessionError!void {
+    const io = i.core.io;
+    const gpa = i.core.gpa;
+
+    const config = vc.active.?.config;
+
     i.shm_formats.clearRetainingCapacity();
     i.shm_formats_done.reset();
 
@@ -233,7 +220,7 @@ pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usiz
 
     log.debug("waiting for shm_formats_done...", .{});
     if (i.display.flush() != .SUCCESS) @panic("flush failed");
-    try i.shm_formats_done.wait(i.io);
+    try i.shm_formats_done.wait(io);
 
     for (i.shm_formats.items) |shm_format| {
         log.debug("supported pix_fmt {t}", .{shm_format});
@@ -243,18 +230,22 @@ pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usiz
     // support either `.argb8888` or `.xrgb8888`. Note that those are written from least-significant
     // bit to most-significant bit of a little-endian u32, so in terms of *byte* order, they're
     // actually BGRA and BGRx respectively.
-    const shm_format: wl.Shm.Format = for (i.shm_formats.items) |shm_format| {
-        switch (shm_format) {
-            .xrgb8888,
-            .argb8888,
-            .xbgr8888,
-            => break shm_format,
-            else => {},
-        }
+    const shm_format: wl.Shm.Format, const shm_rgb_layout: video.Image.InMemory.Rgb.Layout = for (i.shm_formats.items) |shm_format| {
+        break switch (shm_format) {
+            else => continue,
+            .xrgb8888 => .{ shm_format, .bgrx8888 },
+            .argb8888 => .{ shm_format, .bgra8888 },
+            .xbgr8888 => .{ shm_format, .rgbx8888 },
+        };
     } else @panic("pixel format not supported");
 
+    // Although technically unspecified, the captured image almost always uses sRGB. In the future
+    // we may be able to use the xx-image-capture-color-management-v1 protocol (if it's available)
+    // to reliably determine the color space, but that extension is way too new right now.
+    const shm_rgb_color: video.ColorRepr.Rgb = .srgb;
+
     // Either way, this is the number of bytes we need:
-    const buf_size = i.buf_width * i.buf_height * 4 * 2;
+    const buf_size = i.buf_width * i.buf_height * 4 * 3;
 
     // We need to create a shared memory fd (memfd) to hold the data:
     const fd = try std.posix.memfd_create("awebo-wayland-screencap", 0);
@@ -287,7 +278,7 @@ pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usiz
     defer shm_buf1.destroy();
 
     const shm_buf2 = try shm_pool.createBuffer(
-        @intCast(@divExact(buf_size, 2)),
+        @intCast(@divExact(buf_size, 3)),
         @intCast(i.buf_width),
         @intCast(i.buf_height),
         @intCast(i.buf_width * 4), // stride
@@ -295,89 +286,67 @@ pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usiz
     );
     defer shm_buf2.destroy();
 
-    const src_pix_fmt = switch (shm_format) {
-        .xrgb8888 => c.AV_PIX_FMT_BGR0,
-        .argb8888 => c.AV_PIX_FMT_BGRA,
-        .xbgr8888 => c.AV_PIX_FMT_RGB0,
-        else => unreachable,
-    };
-
-    const sws_context = c.sws_getContext(
-        //src
+    const shm_buf3 = try shm_pool.createBuffer(
+        @intCast(@divExact(buf_size, 3) * 2),
         @intCast(i.buf_width),
         @intCast(i.buf_height),
-        src_pix_fmt,
+        @intCast(i.buf_width * 4), // stride
+        shm_format,
+    );
+    defer shm_buf3.destroy();
 
-        //dest
-        @intCast(config.width),
-        @intCast(config.height),
-        c.AV_PIX_FMT_NV12,
-        c.SWS_FAST_BILINEAR,
+    var scaler: video.FfmpegScaler = try .init(.{
+        .src_width = i.buf_width,
+        .src_height = i.buf_height,
+        .dst_width = config.width,
+        .dst_height = config.height,
+        .dst_format = .nv12_bt709f,
+    });
+    defer scaler.deinit();
 
-        //filters
-        null,
-        null,
-        null,
-    ) orelse {
-        std.debug.panic("ffmpeg sws context creation failed", .{});
+    const nv12_buf_len = scaler.destBufferSize();
+    const nv12_bufs = try gpa.alloc(u8, 3 * nv12_buf_len);
+    defer gpa.free(nv12_bufs);
+
+    const nv12_slices: [3][]u8 = .{
+        nv12_bufs[0 * nv12_buf_len ..][0..nv12_buf_len],
+        nv12_bufs[1 * nv12_buf_len ..][0..nv12_buf_len],
+        nv12_bufs[2 * nv12_buf_len ..][0..nv12_buf_len],
     };
-
-    const c_height: u32 = config.height;
-    const c_width: u32 = config.width;
-    const nv12_bufs = try i.gpa.alloc(u8, 2 * ((c_height * c_width) + (c_width * c_height / 2)));
-    defer i.gpa.free(nv12_bufs);
 
     i.frames = .{
         .{
-            .height = config.height,
-            .width = config.width,
-            .wl_buffer_bytes = buf_mapped.ptr,
             .wl_buffer = shm_buf1,
-            .nv12_buffer_bytes = nv12_bufs[0..].ptr,
+            .wl_buffer_bytes = buf_mapped.ptr,
         },
         .{
-            .height = config.height,
-            .width = config.width,
-            .wl_buffer_bytes = buf_mapped[@divExact(buf_size, 2)..].ptr,
             .wl_buffer = shm_buf2,
-            .nv12_buffer_bytes = nv12_bufs[@divExact(nv12_bufs.len, 2)..].ptr,
+            .wl_buffer_bytes = buf_mapped[@divExact(buf_size, 3)..].ptr,
+        },
+        .{
+            .wl_buffer = shm_buf3,
+            .wl_buffer_bytes = buf_mapped[@divExact(buf_size, 3) * 2 ..].ptr,
         },
     };
 
+    defer vc.waitToFreeFrames(io);
+
     // Now we're ready to start actually capturing frames! We'll use sleeps to limit the FPS. This
     // definitely isn't a great way of doing it, but for screen sharing it's... probably fine.
-    const start_time: std.Io.Timestamp = .now(i.io, .awake);
-    const frames_per_second = config.fps;
+    const start_time: std.Io.Timestamp = .now(io, .awake);
 
-    var wip_frame: ?*WaylandFrame = null;
+    var wip_frame_index: video.Capture.FrameIndex = .none;
     var wip_capture_frame: ?*wl_ext.ImageCopyCaptureFrameV1 = null;
     defer if (wip_capture_frame) |frame| frame.destroy();
 
-    const sc: *ScreenCapture = @fieldParentPtr("os", i);
     var frame_index: usize = 1;
-    var last_sent_frame: ?*WaylandFrame = null;
     while (true) : (frame_index += 1) {
-        if (wip_frame == null) {
-            wip_frame = frame: while (true) {
-                for (&i.frames) |*f| {
-                    if (f.busy.load(.monotonic) == 0) {
-                        break :frame f;
-                    }
-                }
-
-                // The GUI might not be rendering for performance optimization reasons
-                // (e.g. it's not visible), so we might need to yank that frame back.
-                if (sc.framePull()) |f| {
-                    f.release();
-                    break :frame f;
-                }
-
-                log.warn("both frames were busy and neither could be retreived!", .{});
-            };
+        if (wip_frame_index == .none) {
+            wip_frame_index = vc.writableFrame();
 
             const frame = try capture_session.createFrame();
             wip_capture_frame = frame;
-            frame.attachBuffer(wip_frame.?.wl_buffer);
+            frame.attachBuffer(i.frames[@backingInt(wip_frame_index)].wl_buffer);
             frame.damageBuffer(0, 0, @intCast(i.buf_width), @intCast(i.buf_height));
             frame.setListener(*Interface, copyCaptureFrameListener, i);
 
@@ -397,70 +366,53 @@ pub fn captureSessionLoop(i: *Interface, config: media.Config, display_idx: usiz
         // error or some other kind of malfunction).
         if (i.display.flush() != .SUCCESS) @panic("flush failed");
 
-        const delta_from_start_ms: u64 = frame_index * std.time.ms_per_s / frames_per_second;
+        const delta_from_start_ms: u64 = frame_index * std.time.ms_per_s / config.fps;
         const capture_at = start_time.addDuration(.fromMilliseconds(@intCast(delta_from_start_ms)));
-        try std.Io.Timeout.sleep(.{ .deadline = capture_at.withClock(.awake) }, i.io);
+        try std.Io.Timeout.sleep(.{ .deadline = capture_at.withClock(.awake) }, io);
 
-        log.debug("capture frame @ {d}!", .{delta_from_start_ms});
-        const awebo_frame: *WaylandFrame = if (i.frame_ready.isSet()) new_frame: {
-            const f = wip_frame.?;
+        if (false) log.debug("capture frame @ {d}!", .{delta_from_start_ms});
+
+        if (i.frame_ready.isSet()) {
+            const src_image: video.Image = .{ .in_memory = .{ .rgb = .{
+                .layout = shm_rgb_layout,
+                .pixels = i.frames[@backingInt(wip_frame_index)].wl_buffer_bytes,
+                .stride = i.buf_width * 4,
+                .color = shm_rgb_color,
+            } } };
+
+            const dst_image = scaler.frame(src_image, nv12_slices[@backingInt(wip_frame_index)]) catch |err| switch (err) {
+                error.ScaleFail => @panic("image scaling failed"),
+            };
+            vc.frames[@backingInt(wip_frame_index)] = dst_image;
+            vc.newFrame(wip_frame_index);
+
             wip_capture_frame.?.destroy();
-            wip_frame = null;
             wip_capture_frame = null;
-            break :new_frame f;
-        } else (last_sent_frame orelse continue);
-        _ = awebo_frame.busy.fetchAdd(1, .monotonic);
+            wip_frame_index = .none;
+        }
 
-        last_sent_frame = awebo_frame;
-
-        const rgb_planes: [4:null]?[*]const u8 = .{ awebo_frame.wl_buffer_bytes, null, null, null };
-        const rgb_strides: [4]c_int = .{ @intCast(i.buf_width * 4), 0, 0, 0 };
-        const nv12_planes: [4:null]?[*]u8 = .{
-            awebo_frame.nv12_buffer_bytes[0..],
-            awebo_frame.nv12_buffer_bytes[c_height * c_width ..],
-            null,
-            null,
-        };
-        const nv12_strides: [4]c_int = .{ @intCast(config.width), @intCast(config.width), 0, 0 };
-
-        _ = c.sws_scale(
-            sws_context,
-            &rgb_planes,
-            &rgb_strides,
-            0,
-            @intCast(i.buf_height),
-            &nv12_planes,
-            &nv12_strides,
-        );
-
-        sc.framePush(awebo_frame, delta_from_start_ms);
+        vc.encodeFrame(delta_from_start_ms);
     }
 }
 
-/// Unsupported by this implementation.
-pub fn showOsPicker(i: *Interface, config: media.Config, img_kind: VideoStream.ImageKind) void {
-    _ = .{ i, config, img_kind };
-    @compileError("unsupported by this implementation");
-}
-
-pub fn stopCapture(i: *Interface) void {
-    log.debug("stop capture requested", .{});
-    i.capture_session_loop.cancel(i.io) catch {};
-    log.debug("capture canceled", .{});
+pub fn stopCapture(i: *Interface, core: *Core, vc: *video.Capture) void {
+    _ = vc;
+    assert(core == i.core);
+    i.capture_session_loop.cancel(core.io) catch {};
 }
 
 fn registryListener(registry: *wl.Registry, event: wl.Registry.Event, i: *Interface) void {
-    i.mutex.lock(i.io) catch |err| switch (err) {
+    i.mutex.lock(i.core.io) catch |err| switch (err) {
         error.Canceled => return,
     };
-    defer i.mutex.unlock(i.io);
+    defer i.mutex.unlock(i.core.io);
 
     switch (event) {
         .global => |global| if (std.mem.orderZ(u8, global.interface, wl.Output.interface.name).compare(.eq)) {
             const output = registry.bind(global.name, wl.Output, 4) catch |err| {
                 std.debug.panic("error binding: {s}", .{@errorName(err)});
             };
-            i.outputs.putNoClobber(i.gpa, output, .{ .name = null, .description = null }) catch @panic("oom");
+            i.outputs.putNoClobber(i.core.gpa, output, .{ .done = false, .name = null, .description = null }) catch @panic("oom");
             i.pending_outputs += 1;
             output.setListener(*Interface, outputListener, i);
         } else if (std.mem.orderZ(u8, global.interface, wl.Shm.interface.name).compare(.eq)) {
@@ -484,16 +436,23 @@ fn registryListener(registry: *wl.Registry, event: wl.Registry.Event, i: *Interf
 }
 
 fn outputListener(output: *wl.Output, event: wl.Output.Event, i: *Interface) void {
-    i.mutex.lock(i.io) catch |err| switch (err) {
+    i.mutex.lock(i.core.io) catch |err| switch (err) {
         error.Canceled => return,
     };
-    defer i.mutex.unlock(i.io);
+    defer i.mutex.unlock(i.core.io);
 
     const dest = i.outputs.getPtr(output).?;
+    if (dest.done) {
+        i.pending_outputs += 1;
+        dest.done = false;
+    }
     switch (event) {
         .name => |n| dest.name = i.arena.allocator().dupe(u8, std.mem.span(n.name)) catch @panic("oom"),
         .description => |d| dest.description = i.arena.allocator().dupe(u8, std.mem.span(d.description)) catch @panic("oom"),
-        .done => i.pending_outputs -= 1,
+        .done => {
+            dest.done = true;
+            i.pending_outputs -= 1;
+        },
         .scale, .mode, .geometry => {},
     }
 }
@@ -507,13 +466,13 @@ fn copyCaptureSessionListener(
     log.debug("copyCaptureSessionListener new event: {any}", .{event});
     switch (event) {
         .shm_format => |f| {
-            i.shm_formats.append(i.gpa, f.format) catch @panic("oom");
+            i.shm_formats.append(i.core.gpa, f.format) catch @panic("oom");
         },
         .buffer_size => |s| {
             i.buf_width = s.width;
             i.buf_height = s.height;
         },
-        .done => i.shm_formats_done.set(i.io),
+        .done => i.shm_formats_done.set(i.core.io),
         .dmabuf_device, .dmabuf_format, .stopped => {},
     }
 }
@@ -528,7 +487,7 @@ fn copyCaptureFrameListener(
         .transform, .damage, .presentation_time => {},
         .failed => @panic("oh deary me"),
         .ready => {
-            i.frame_ready.set(i.io);
+            i.frame_ready.set(i.core.io);
         },
     }
 }

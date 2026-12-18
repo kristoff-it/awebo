@@ -10,12 +10,13 @@ const rnnoise = @import("Audio/rnnoise.zig");
 const opus = @import("Audio/opus.zig");
 const Core = @import("../Core.zig");
 const RingBuffer = @import("../RingBuffer.zig").RingBuffer;
-const PacketRing = @import("packet_ring.zig").PacketRing;
+const PacketQueue = @import("PacketQueue.zig");
 const MiniaudioInterface = @import("Audio/Miniaudio.zig");
 const log = std.log.scoped(.audio);
+const proto = @import("../../proto.zig");
 
 /// Space for buffered packets. Must be a power of 2.
-const buffer_len: usize = 16;
+const buffer_len: usize = 32;
 /// Number of packets that must be present in the buffer
 /// before we start playing. Must be lower than `buffer_len`
 const start_count = 5; // 5 packets @ 20ms = 100ms jitter
@@ -57,12 +58,6 @@ pub const CapturePermission = enum(u32) {
 
 pub const SourceKind = enum(u32) { mono = 1, stereo = 2 };
 
-pub const Packet = struct {
-    silence: bool,
-    data: [300]u8,
-    len: usize,
-};
-
 /// Os interface
 const OsInterface = if (options.dummy) DummyInterface else switch (builtin.target.os.tag) {
     // .macos => MacOsInterface,
@@ -94,7 +89,10 @@ capture_noise_gate: std.atomic.Value(NoiseGate) = .init(.denoiser),
 capture_silence_count: u32 = 10,
 capture_stream: Stream(f32, 1),
 capture_encoder: *opus.Encoder,
-capture_packets: PacketRing(Packet, 8) = .empty,
+/// 0 means we have not sent any sequence for this restart yet, thus we are muted.
+capture_sequence: u32,
+capture_restart: u32,
+capture_packets: PacketQueue,
 
 /// Same as input, but for the playback device
 playback_selected: ?usize = null,
@@ -279,7 +277,7 @@ pub const Caller = struct {
 
 /// Audio is initialized by the Core logic thread after the rest of core
 /// has been initialized.
-pub fn init(audio: *Audio, capture_buf: []f32, playback_bufs: [2][]f32) void {
+pub fn init(audio: *Audio, gpa: Allocator, capture_buf: []f32, playback_bufs: [2][]f32) void {
     assert(playback_bufs[0].len == playback_bufs[1].len);
     const capture_encoder = opus.Encoder.create() catch unreachable;
     const capture_denoiser = rnnoise.Denoiser.create() catch unreachable;
@@ -289,6 +287,9 @@ pub fn init(audio: *Audio, capture_buf: []f32, playback_bufs: [2][]f32) void {
         .capture_encoder = capture_encoder,
         .capture_denoiser = capture_denoiser,
         .capture_stream = .init(.{capture_buf}),
+        .capture_sequence = 0,
+        .capture_restart = 1,
+        .capture_packets = .empty,
         .playback_stream = .init(playback_bufs),
         .playback_decoder = playback_decoder,
         .devices = .empty,
@@ -297,6 +298,12 @@ pub fn init(audio: *Audio, capture_buf: []f32, playback_bufs: [2][]f32) void {
     audio.os = .init(audio);
     audio.capture_permission = audio.os.discoverCapturePermissionState();
     audio.os.discoverDevicesAndListen(audio);
+    audio.capture_packets.prepareBuffers(
+        gpa,
+        proto.media.Voice.serializedLen(300),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => oom(),
+    };
 }
 
 pub fn deinit(audio: *Audio) void {
@@ -311,6 +318,7 @@ pub fn deinit(audio: *Audio) void {
     }
 
     audio.devices.deinit(core.gpa);
+    audio.capture_packets.deinit(core.gpa);
 }
 
 /// Should be called before committing to join a call.
@@ -408,29 +416,26 @@ pub fn capturePush(audio: *Audio, frames: [*]const f32, frame_count: u32) callco
 
         const noise_gate = audio.capture_noise_gate.load(.unordered);
 
-        const silence = switch (noise_gate) {
-            .denoiser => blk: {
+        switch (noise_gate) {
+            .denoiser => {
                 // rnnoise wants float values to be centered around 32k,
                 // so we perform the computation back and forth
                 for (&pcm) |*s| {
                     s.* *= 32768;
                 }
-                const voice1 = audio.capture_denoiser.processFrame(
+                _ = audio.capture_denoiser.processFrame(
                     pcm[0..rnnoise.FRAME_SIZE],
                     pcm[0..rnnoise.FRAME_SIZE],
                 );
-                const voice2 = audio.capture_denoiser.processFrame(
+                _ = audio.capture_denoiser.processFrame(
                     pcm[rnnoise.FRAME_SIZE..],
                     pcm[rnnoise.FRAME_SIZE..],
                 );
-
                 for (&pcm) |*s| {
                     s.* /= 32768;
                 }
-
-                break :blk voice1 < 0.7 and voice2 < 0.7;
             },
-            .threshold => blk: {
+            .threshold => {
                 const threshold = audio.capture_threshold.load(.unordered);
                 const power = computePower(&pcm);
 
@@ -440,28 +445,48 @@ pub fn capturePush(audio: *Audio, frames: [*]const f32, frame_count: u32) callco
                     audio.capture_silence_count = 0;
                 }
 
-                const silence = audio.capture_silence_count > 10;
-                if (silence) {
+                if (audio.capture_silence_count > 10) {
                     @memset(&pcm, 0);
                 }
-
-                break :blk silence;
             },
-        };
+        }
 
-        const write = audio.capture_packets.beginWrite() orelse {
-            log.err("capture buffer is full, network thread is lagging behind!", .{});
-            return;
-        };
-
-        write.packet.silence = silence;
-        write.packet.len = audio.capture_encoder.encodeFloat(&pcm, &write.packet.data) catch |err| {
+        var encoded_buf: [300]u8 = undefined;
+        const encoded_len = audio.capture_encoder.encodeFloat(&pcm, &encoded_buf) catch |err| {
             log.err("opus encoder error: {t}", .{err});
             capture.read_index = 0;
             capture.write_index = 0;
         };
+        if (encoded_len < 3) {
+            if (audio.capture_sequence != 0) {
+                audio.capture_sequence = 0;
+                audio.capture_restart += 1;
+            }
+            continue;
+        }
 
-        audio.capture_packets.commitWrite(write);
+        {
+            const packet_len = proto.media.Voice.serializedLen(encoded_len);
+            const packet_buf = audio.capture_packets.beginWriteAssumeCapacity(.{
+                .num_chunks = 1,
+                .last_chunk_len = @intCast(packet_len),
+            }) orelse {
+                log.err("capture buffer is full, network thread is lagging behind!", .{});
+                return;
+            };
+            defer audio.capture_packets.commitWrite();
+            audio.capture_sequence += 1;
+            proto.media.Voice.serialize(
+                packet_buf,
+                .voice,
+                audio.capture_sequence,
+                audio.capture_restart,
+                encoded_buf[0..encoded_len],
+            );
+        }
+
+        const core: *Core = @alignCast(@fieldParentPtr("audio", audio));
+        core.outgoing_media_packet_ready.set(core.io);
     }
 }
 

@@ -1,20 +1,24 @@
-#import "utils.h"
-#import "video.h"
+#import <CoreMedia/CoreMedia.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 
-void aweboScreenCapturePushFrame(void *, CVPixelBufferRef, UInt64);
-__attribute__((weak)) void
-aweboScreenCapturePushFrame(void *userdata, CVPixelBufferRef ref,
-                            UInt64 delta_from_start) {
-  __builtin_unreachable();
-}
+// Used to check if the deinit function truly deinits an objective c manager
+// object.
+#ifdef DEBUG
+#define DDAssertLastRef(obj)                                                   \
+  do {                                                                         \
+    __weak __typeof__(obj) _weak = (obj);                                      \
+    (obj) = nil;                                                               \
+    NSCAssert(_weak == nil,                                                    \
+              @"" #obj " still has live references after release");            \
+  } while (0)
+#else
+#define DDAssertLastRef(obj) ((obj) = nil)
+#endif
 
-void aweboScreenCaptureUpdate(void *, UInt32);
-__attribute__((weak)) void aweboScreenCaptureUpdate(void *userdata,
-                                                    UInt32 new) {
-  __builtin_unreachable();
-};
+void aweboScreenCapturePushFrame(void *, CVPixelBufferRef, UInt64);
+
+void aweboScreenCaptureUpdate(void *);
 
 // --------------------------
 
@@ -26,8 +30,6 @@ __attribute__((weak)) void aweboScreenCaptureUpdate(void *userdata,
 @property int32_t width;
 @property int32_t height;
 @property int32_t fps;
-@property OSType pixelFormat;
-@property CMTime startTime;
 @end
 
 @implementation ScreenCaptureManager
@@ -46,27 +48,11 @@ void screenCaptureManagerDeinit(void *ptr) {
 }
 
 void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height,
-                                    UInt8 fps, AweboPixelFmtID imgKind) {
+                                    UInt8 fps) {
   ScreenCaptureManager *self = (__bridge ScreenCaptureManager *)manager;
   self.width = width;
   self.height = height;
   self.fps = fps;
-
-  switch (imgKind) {
-  case AweboYUV:
-    // self.pixelFormat = kCVPixelFormatType_420YpCbCr8PlanarFullRange;
-    __builtin_unreachable(); // not supported by screencapturekit
-  case AweboNV12:
-  case AweboVideoToolbox:
-    self.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-    break;
-  case AweboBGRA:
-    self.pixelFormat = kCVPixelFormatType_32BGRA;
-    break;
-  default:
-    __builtin_unreachable();
-  }
-
   [self showPicker];
 }
 
@@ -91,7 +77,7 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height,
 - (void)contentSharingPicker:(SCContentSharingPicker *)picker
           didCancelForStream:(SCStream *)stream {
   NSLog(@"User cancelled picker");
-  aweboScreenCaptureUpdate(self.userdata, 0);
+  aweboScreenCaptureUpdate(self.userdata);
 }
 
 - (void)contentSharingPicker:(SCContentSharingPicker *)picker
@@ -99,13 +85,13 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height,
                    forStream:(SCStream *)stream {
   NSLog(@"User selected content");
 
-  aweboScreenCaptureUpdate(self.userdata, 2);
+  aweboScreenCaptureUpdate(self.userdata);
   [self startCaptureWithFilter:filter];
 }
 
 - (void)contentSharingPickerStartDidFailWithError:(NSError *)error {
   NSLog(@"Picker failed to start: %@", error);
-  aweboScreenCaptureUpdate(self.userdata, 0);
+  aweboScreenCaptureUpdate(self.userdata);
 }
 
 // MARK: - Start Capture
@@ -117,10 +103,17 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height,
   config.width = self.width;
   config.height = self.height;
   config.minimumFrameInterval = CMTimeMake(1, self.fps);
-  config.pixelFormat = self.pixelFormat;
+
+  // TODO: currently these values are hardcoded to match a hardcoded `.{ .yuv =
+  // .bt709f }` in Awebo
+  config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+  config.colorSpaceName = kCGColorSpaceITUR_709;
+  config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+
   config.ignoreGlobalClipDisplay = true;
   config.ignoreGlobalClipSingleWindow = true;
   config.scalesToFit = true;
+  config.preservesAspectRatio = false;
   // config.showMouseClicks = false;
   // config.showsCursor = true;
 
@@ -148,7 +141,7 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height,
 
   if (error) {
     NSLog(@"Failed to add video output: %@", error);
-    aweboScreenCaptureUpdate(self.userdata, 0);
+    aweboScreenCaptureUpdate(self.userdata);
     return;
   }
 
@@ -160,7 +153,7 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height,
 
   if (error) {
     NSLog(@"Failed to add audio output: %@", error);
-    aweboScreenCaptureUpdate(self.userdata, 0);
+    aweboScreenCaptureUpdate(self.userdata);
     return;
   }
 
@@ -168,7 +161,7 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height,
   NSLog(@"stream is nil? %p", self.stream);
   [self.stream startCaptureWithCompletionHandler:^(NSError *error) {
     if (error) {
-      aweboScreenCaptureUpdate(self.userdata, 0);
+      aweboScreenCaptureUpdate(self.userdata);
       NSLog(@"Failed to start capture: %@", error);
     } else {
       NSLog(@"Capture started successfully");
@@ -180,7 +173,7 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height,
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
   NSLog(@"Stream stopped: %@", error);
-  aweboScreenCaptureUpdate(self.userdata, 0);
+  aweboScreenCaptureUpdate(self.userdata);
 }
 
 - (void)stream:(SCStream *)stream
@@ -195,18 +188,12 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height,
 
 - (void)processVideoFrame:(CMSampleBufferRef)sampleBuffer {
   CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-  UInt64 delta_from_start = 0;
-  if (self.startTime.value == 0) {
-    self.startTime = pts;
-  } else {
-    CMTime kf = self.startTime;
-    double d = (double)(pts.value - kf.value) * 1000 / pts.timescale;
-    delta_from_start += round(d);
-  }
-
   CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-  CVPixelBufferRetain(pixelBuffer);
-  aweboScreenCapturePushFrame(self.userdata, pixelBuffer, delta_from_start);
+  CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+  CFRetain(pixelBuffer); // freed by Zig code calling `frameRelease` (defined in
+                         // `frame.m`)
+  aweboScreenCapturePushFrame(self.userdata, pixelBuffer,
+                              pts.value * 1000 / pts.timescale);
 }
 
 - (void)processAudioBuffer:(CMSampleBufferRef)audioBuffer {
@@ -243,114 +230,25 @@ void screenCaptureManagerShowPicker(void *manager, UInt32 width, UInt32 height,
   }
 }
 
-RawImage frameGetImage(CVPixelBufferRef pixelBuffer) {
-  // Lock the pixel buffer to get access to the memory
-  CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-
-  OSType pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer);
-  size_t width = CVPixelBufferGetWidth(pixelBuffer);
-  size_t height = CVPixelBufferGetHeight(pixelBuffer);
-
-  switch (pixelFormat) {
-  case kCVPixelFormatType_420YpCbCr8PlanarFullRange: {
-    // --- Plane 0: Luma (Y) ---
-    size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
-    uint8_t *yPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
-
-    // --- Plane 1: Cb ---
-    size_t cbStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
-    uint8_t *cbPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
-
-    // --- Plane 2: Cr ---
-    size_t crStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 2);
-    uint8_t *crPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 2);
-
-    return (RawImage){width,   height,   yPlane,   cbPlane, crPlane,
-                      yStride, cbStride, crStride, 0};
-  }
-  case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: {
-    // --- Plane 0: Luma (Y) ---
-    size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
-    uint8_t *yPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
-
-    // --- Plane 1: Chroma (CbCr, interleaved) ---
-    size_t cbcrStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
-    uint8_t *cbcrPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
-
-    return (RawImage){width,   height,     yPlane, cbcrPlane, 0,
-                      yStride, cbcrStride, 0,      1};
-  }
-
-  case kCVPixelFormatType_32BGRA: {
-    size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
-    void *baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer);
-    uint8_t *pixels = (uint8_t *)baseAddress;
-
-    return (RawImage){width, height, pixels, 0, 0, bytesPerRow, 0, 0, 3};
-  }
-
-  default:
-    NSLog(@"requested unsupported pixel format: %c%c%c%c",
-          *((UInt8 *)&pixelFormat), *(((UInt8 *)&pixelFormat) + 1),
-          *(((UInt8 *)&pixelFormat) + 2), *(((UInt8 *)&pixelFormat) + 3));
-    __builtin_unreachable();
-  }
-}
-
-void frameRelease(CVPixelBufferRef pixelBuffer) {
-  CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-  CVPixelBufferRelease(pixelBuffer);
-}
-
 // MARK: - Cleanup
 void screenCaptureManagerStopCapture(void *manager) {
   ScreenCaptureManager *self = (__bridge ScreenCaptureManager *)manager;
-  aweboScreenCaptureUpdate(self.userdata, 0);
+  aweboScreenCaptureUpdate(self.userdata);
   [self stopCapture];
 }
 
 - (void)stopCapture {
+  dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
   [self.stream stopCaptureWithCompletionHandler:^(NSError *error) {
     if (error) {
       NSLog(@"Error stopping: %@", error);
     }
+    dispatch_semaphore_signal(stopped);
   }];
-
   [self.picker removeObserver:self];
+  dispatch_semaphore_wait(stopped, DISPATCH_TIME_FOREVER);
+  // no dispatch_release call, we're using ARC
 }
-
-// VTSessionSetProperty(_compressionSession,
-//                      kVTCompressionPropertyKey_AllowFrameReordering,
-//                      kCFBooleanFalse);
-
-// VTSessionSetProperty(_compressionSession,
-//                      kVTCompressionPropertyKey_ExpectedFrameRate,
-//                      (__bridge CFTypeRef) @(30));
-
-// VTSessionSetProperty(
-//     _compressionSession,
-//     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-//     kCFBooleanTrue);
-
-// // Real-time encoding priority
-// VTSessionSetProperty(_compressionSession, kVTCompressionPropertyKey_RealTime,
-//                      kCFBooleanTrue);
-
-// // Constant bitrate ~8 Mbps
-// VTSessionSetProperty(_compressionSession,
-//                      kVTCompressionPropertyKey_AverageBitRate,
-//                      (__bridge CFTypeRef) @(8000000));
-
-// // Keyframe interval (2 seconds at 30fps)
-// VTSessionSetProperty(_compressionSession,
-//                      kVTCompressionPropertyKey_MaxKeyFrameInterval,
-//                      (__bridge CFTypeRef) @(60));
-
-// // Prefer hardware
-// VTSessionSetProperty(
-//     _compressionSession,
-//     kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-//     kCFBooleanTrue);
 
 - (void)invalidate {
   if (_stream) {

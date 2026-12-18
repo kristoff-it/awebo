@@ -9,24 +9,8 @@ typedef struct VideoDevice {
 } VideoDevice;
 
 void aweboWebcamUpsert(void *, const char *, const char *, bool);
-__attribute__((weak)) void aweboWebcamUpsert(void *userdata, const char *id,
-                                             const char *name, bool active) {
-  __builtin_unreachable();
-}
 
-CVPixelBufferRef aweboWebcamFramePush(void *, CVPixelBufferRef);
-__attribute__((weak)) CVPixelBufferRef
-aweboWebcamFramePush(void *userdata, CVPixelBufferRef ref) {
-  __builtin_unreachable();
-}
-
-CVPixelBufferRef aweboWebcamCompressedFramePush(void *, const char *, UInt32,
-                                                const char *, UInt32, UInt32);
-__attribute__((weak)) CVPixelBufferRef aweboWebcamCompressedFramePush(
-    void *userdata, const char *data, UInt32 data_len, const char *extradata,
-    UInt32 extradata_len, UInt32 delta) {
-  __builtin_unreachable();
-}
+void aweboWebcamPushFrame(void *, CVPixelBufferRef, UInt64);
 
 @interface WebcamCaptureManager
     : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
@@ -34,11 +18,7 @@ __attribute__((weak)) CVPixelBufferRef aweboWebcamCompressedFramePush(
 @property(strong) AVCaptureDeviceInput *videoInput;
 @property(strong) AVCaptureVideoDataOutput *videoOutput;
 @property(strong) dispatch_queue_t captureQueue;
-@property CMTime startTime;
 @property void *webcam_capture;
-
-@property(nonatomic, assign) VTCompressionSessionRef compressionSession;
-@property(nonatomic, assign) CMVideoCodecType selectedCodec;
 @end
 
 @implementation WebcamCaptureManager
@@ -50,48 +30,10 @@ void *webcamCaptureManagerInit(void *zig_interface) {
   manager.captureQueue =
       dispatch_queue_create("awebo.webcam.capture", DISPATCH_QUEUE_SERIAL);
 
-  printAvailableCodecs();
-
   return (__bridge_retained void *)manager;
 }
 
 #import <VideoToolbox/VideoToolbox.h>
-
-void printAvailableCodecs(void) {
-  CFArrayRef encoders = NULL;
-  VTCopyVideoEncoderList(NULL, &encoders);
-
-  NSArray *encoderList = CFBridgingRelease(encoders);
-  NSLog(@"\n=== Available Video Encoders (%lu) ===", encoderList.count);
-
-  for (NSDictionary *encoder in encoderList) {
-    NSLog(@"  [%@] %@\n"
-          @"       CodecType : %@\n"
-          @"       ID        : %@\n"
-          @"       Hardware  : %@",
-          encoder[(id)kVTVideoEncoderList_CodecName],
-          encoder[(id)kVTVideoEncoderList_EncoderName],
-          encoder[(id)kVTVideoEncoderList_CodecType],
-          encoder[(id)kVTVideoEncoderList_EncoderID],
-          encoder[(id)kVTVideoEncoderList_IsHardwareAccelerated] ?: @NO);
-  }
-
-  // // --- Decoder codecs ---
-  // CFArrayRef decoders = NULL;
-  // VTCopyVideoDecoderList(NULL, &decoders);
-
-  // NSArray *decoderList = CFBridgingRelease(decoders);
-  // NSLog(@"\n=== Available Video Decoders (%lu) ===", decoderList.count);
-
-  // for (NSDictionary *decoder in decoderList) {
-  //   NSLog(@"  [%@]\n"
-  //         @"       CodecType : %@\n"
-  //         @"       ID        : %@",
-  //         decoder[(id)kVTDecoderList_DecoderName],
-  //         decoder[(id)kVTDecoderList_CodecType],
-  //         decoder[(id)kVTDecoderList_DecoderID]);
-  // }
-}
 
 void webcamCaptureManagerDeinit(void *ptr) {
   WebcamCaptureManager *manager = (__bridge_transfer WebcamCaptureManager *)ptr;
@@ -100,7 +42,8 @@ void webcamCaptureManagerDeinit(void *ptr) {
 }
 
 // MARK: - Device Enumeration
-void webcamDiscoverDevicesAndListen(void *ptr, void *webcam_capture) {
+void webcamCaptureManagerDiscoverDevicesAndListen(void *ptr,
+                                                  void *webcam_capture) {
   WebcamCaptureManager *manager = (__bridge WebcamCaptureManager *)ptr;
   manager.webcam_capture = webcam_capture;
 
@@ -162,10 +105,9 @@ void webcamDiscoverDevicesAndListen(void *ptr, void *webcam_capture) {
 
 // MARK: - Capture Session
 
-bool webcamStartCapture(void *manager, const char *deviceID, int width,
-                        int height, int fps) {
+bool webcamCaptureManagerStart(void *manager, const char *deviceID, int width,
+                               int height, int fps) {
   WebcamCaptureManager *self = (__bridge WebcamCaptureManager *)manager;
-  [self setupCompressionSession];
   return [self startCaptureWithDeviceID:deviceID
                                   width:width
                                  height:height
@@ -296,7 +238,7 @@ bool webcamStartCapture(void *manager, const char *deviceID, int width,
   return true;
 }
 
-void webcamStopCapture(void *manager) {
+void webcamCaptureManagerStop(void *manager) {
   WebcamCaptureManager *self = (__bridge WebcamCaptureManager *)manager;
   [self stopCapture];
 }
@@ -305,13 +247,6 @@ void webcamStopCapture(void *manager) {
   if (self.captureSession && self.captureSession.isRunning) {
     [self.captureSession stopRunning];
     NSLog(@"Webcam capture session stopped");
-  }
-
-  if (_compressionSession) {
-    VTCompressionSessionCompleteFrames(_compressionSession, kCMTimeIndefinite);
-    VTCompressionSessionInvalidate(_compressionSession);
-    CFRelease(_compressionSession);
-    _compressionSession = NULL;
   }
 
   self.captureSession = nil;
@@ -324,38 +259,19 @@ void webcamStopCapture(void *manager) {
 - (void)captureOutput:(AVCaptureOutput *)output
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
            fromConnection:(AVCaptureConnection *)connection {
-
-  // Get the pixel buffer (same type as ScreenCaptureKit!)
-  CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
   CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-  CMTime duration = CMSampleBufferGetDuration(sampleBuffer);
-
-  VTEncodeInfoFlags flags;
-  OSStatus status = VTCompressionSessionEncodeFrame(
-      _compressionSession, pixelBuffer, pts, duration,
-      NULL, // frameProperties (nil = defaults)
-      NULL, // sourceFrameRefCon
-      &flags);
-
-  if (status != noErr) {
-    NSLog(@"VTCompressionSessionEncodeFrame failed: %d", (int)status);
-  }
-
-  if (pixelBuffer) {
-    [self processVideoFrame:pixelBuffer];
-  }
+  CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+  CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+  CFRetain(pixelBuffer); // freed by Zig code calling `frameRelease` (defined in
+                         // `frame.m`)
+  aweboWebcamPushFrame(self.webcam_capture, pixelBuffer,
+                       pts.value * 1000 / pts.timescale);
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output
     didDropSampleBuffer:(CMSampleBufferRef)sampleBuffer
          fromConnection:(AVCaptureConnection *)connection {
   NSLog(@"Dropped frame");
-}
-
-// MARK: - Frame Processing (reuses your existing functions)
-- (void)processVideoFrame:(CVPixelBufferRef)pixelBuffer {
-  CVPixelBufferRetain(pixelBuffer);
-  aweboWebcamFramePush(self.webcam_capture, pixelBuffer);
 }
 
 // MARK: - Camera Permissions
@@ -376,164 +292,5 @@ void webcamRequestPermission(void (*callback)(bool granted)) {
                              }
                            }];
 }
-// Encoding
 
-- (void)setupCompressionSession {
-  self.selectedCodec = [self bestAvailableCodec];
-  BOOL isHEVC = (self.selectedCodec == kCMVideoCodecType_HEVC);
-  NSLog(@"Using codec: %@", isHEVC ? @"H.265 (HEVC)" : @"H.264 (AVC)");
-
-  OSStatus status = VTCompressionSessionCreate(
-      kCFAllocatorDefault,
-      1920, // width
-      1080, // height
-      self.selectedCodec,
-      NULL,                  // encoderSpecification (nil = let VT choose)
-      NULL,                  // sourceImageBufferAttributes
-      NULL,                  // compressedDataAllocator
-      EncodedFrameCallback,  // output callback
-      (__bridge void *)self, // refcon
-      &_compressionSession);
-
-  if (status != noErr) {
-    NSLog(@"VTCompressionSessionCreate failed: %d", (int)status);
-    return;
-  }
-
-  // Real-time encoding priority
-  VTSessionSetProperty(_compressionSession, kVTCompressionPropertyKey_RealTime,
-                       kCFBooleanTrue);
-
-  // Constant bitrate ~3 Mbps
-  VTSessionSetProperty(_compressionSession,
-                       kVTCompressionPropertyKey_AverageBitRate,
-                       (__bridge CFTypeRef) @(3000000));
-
-  // Keyframe interval (2 seconds at 30fps)
-  VTSessionSetProperty(_compressionSession,
-                       kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                       (__bridge CFTypeRef) @(60));
-
-  // Prefer hardware
-  VTSessionSetProperty(
-      _compressionSession,
-      kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-      kCFBooleanTrue);
-
-  if (isHEVC) {
-    // TODO
-    // VTSessionSetProperty(_compressionSession,
-    //                      kVTCompressionPropertyKey_ProfileLevel,
-    //                      kVTProfileLevel_HEVC_Main_AutoLevel);
-  } else {
-    // No B-frames
-    VTSessionSetProperty(_compressionSession,
-                         kVTCompressionPropertyKey_AllowFrameReordering,
-                         kCFBooleanFalse);
-    // fast encoding
-    VTSessionSetProperty(
-        _compressionSession,
-        kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-        kCFBooleanTrue);
-  }
-
-  status = VTCompressionSessionPrepareToEncodeFrames(_compressionSession);
-
-  if (status != noErr) {
-    NSLog(@"CTCompressionsessionPrepareToEncodeFrames failed: %d", (int)status);
-    return;
-  }
-}
-
-- (CMVideoCodecType)bestAvailableCodec {
-  // Temporarily disabled to have all clients use h264
-  // if (@available(macOS 10.13, *)) {
-  //   if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
-  //     return kCMVideoCodecType_HEVC;
-  //   }
-  // }
-
-  NSLog(@"H.265 HW encoder unavailable, falling back to H.264");
-  return kCMVideoCodecType_H264;
-}
-
-static void EncodedFrameCallback(void *outputCallbackRefCon,
-                                 void *sourceFrameRefCon, OSStatus status,
-                                 VTEncodeInfoFlags infoFlags,
-                                 CMSampleBufferRef sampleBuffer) {
-  if (status != noErr || !sampleBuffer) {
-    NSLog(@"Encode error: %d", (int)status);
-    return;
-  }
-
-  BOOL isKeyFrame = NO;
-  NSData *extradata = NULL;
-
-  CFArrayRef attachments =
-      CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
-  if (attachments && CFArrayGetCount(attachments) > 0) {
-    CFDictionaryRef attachment = CFArrayGetValueAtIndex(attachments, 0);
-    CFBooleanRef notSync =
-        CFDictionaryGetValue(attachment, kCMSampleAttachmentKey_NotSync);
-    isKeyFrame = (notSync == NULL || !CFBooleanGetValue(notSync));
-    extradata = GetExtraData(sampleBuffer);
-  }
-
-  CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
-  size_t totalLength = 0;
-  char *dataPointer = NULL;
-  CMBlockBufferGetDataPointer(block, 0, NULL, &totalLength, &dataPointer);
-
-  // NSLog(@"%@ frame encoded, size: %zu bytes", isKeyFrame ? @" Key" : @"
-  // Delta",
-  //       totalLength);
-
-  WebcamCaptureManager *self =
-      (__bridge WebcamCaptureManager *)outputCallbackRefCon;
-
-  CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-  UInt64 delta_from_start = 0;
-  if (self.startTime.value == 0) {
-    self.startTime = pts;
-    delta_from_start = 33;
-  } else {
-    CMTime kf = self.startTime;
-    double d = (double)(pts.value - kf.value) * 1000 / pts.timescale;
-    delta_from_start += round(d);
-  }
-
-  if (isKeyFrame) {
-    self.startTime = pts;
-  }
-
-  if (isKeyFrame) {
-    aweboWebcamCompressedFramePush(self.webcam_capture, dataPointer,
-                                   totalLength, extradata.bytes,
-                                   extradata.length, delta_from_start);
-  } else {
-    aweboWebcamCompressedFramePush(self.webcam_capture, dataPointer,
-                                   totalLength, "", 0, delta_from_start);
-  }
-}
-
-static NSData *GetExtraData(CMSampleBufferRef sampleBuffer) {
-  CMFormatDescriptionRef format =
-      CMSampleBufferGetFormatDescription(sampleBuffer);
-
-  if (!format)
-    return nil;
-
-  CFDictionaryRef atoms = CMFormatDescriptionGetExtension(
-      format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
-
-  if (!atoms)
-    return nil;
-
-  CFDataRef avcC = CFDictionaryGetValue(atoms, CFSTR("avcC"));
-
-  if (!avcC)
-    return nil;
-
-  return [(__bridge NSData *)avcC copy];
-}
 @end

@@ -18,6 +18,7 @@
 
 #ifdef __APPLE__
 #include <CoreAudio/CoreAudio.h>
+#include <CoreMedia/CoreMedia.h>
 #endif
 
 #ifdef __linux__

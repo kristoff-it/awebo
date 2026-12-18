@@ -2,27 +2,27 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 
+const proto = @import("proto.zig");
+
 pub const permissions = @import("awebo/permissions.zig");
-pub const protocol = @import("awebo/protocol.zig");
-// pub const Clock = @import("awebo/Clock.zig");
 pub const Database = @import("awebo/Database.zig");
 pub const Channel = @import("awebo/Channel.zig");
 pub const Host = @import("awebo/Host.zig");
 pub const Message = @import("awebo/Message.zig");
 pub const User = @import("awebo/User.zig");
-pub const Caller = @import("awebo/Caller.zig");
 pub const Invite = @import("awebo/Invite.zig");
 
 pub const IdGenerator = struct {
-    last: u64,
+    last: proto.Uid,
 
-    pub fn init(last: u64) IdGenerator {
+    pub fn init(last: proto.Uid) IdGenerator {
         return .{ .last = last };
     }
 
-    pub fn new(g: *IdGenerator) u64 {
-        g.last += 1;
-        return g.last;
+    pub fn new(g: *IdGenerator, comptime Id: type) Id {
+        const id = g.last.next();
+        g.last = id;
+        return @bitCast(id);
     }
 };
 
@@ -82,10 +82,32 @@ pub const Date = enum(u32) {
 /// networking / realtine OS fiddling.
 pub const network_utils = struct {
     pub fn setCurrentThreadRealtime(period_ms: usize) void {
+        const period_ns: u64 = @as(u64, period_ms) * std.time.ns_per_ms;
+        const computation_ns = period_ns * 2 / 10; // estimate: 20% of period needed
+        const constraint_ns = period_ns * 3 / 10; // must finish within 30% of period
+
         switch (builtin.os.tag) {
             else => @compileError("TODO: add support for new OS"),
-            .linux => {
-                std.log.err("TODO: implement thread realtime scheduling for linux", .{});
+            .linux => for (@as([]const std.os.linux.sched_attr, &.{ .{
+                .policy = @bitCast(std.os.linux.SCHED{ .mode = .DEADLINE }),
+                .runtime = computation_ns,
+                .deadline = constraint_ns,
+                .period = period_ns,
+            }, .{
+                .policy = @bitCast(std.os.linux.SCHED{ .mode = .RR }),
+                .priority = 1,
+            }, .{
+                .policy = @bitCast(std.os.linux.SCHED{ .mode = .NORMAL }),
+                .nice = @bitCast(@as(i32, -15)),
+            } })) |*attr| {
+                const policy = @as(std.os.linux.SCHED, @bitCast(attr.policy)).mode;
+                switch (std.os.linux.errno(std.os.linux.sched_setattr(0, attr, 0))) {
+                    .SUCCESS => {
+                        std.log.info("set realtime policy {t} for network thread", .{policy});
+                        break;
+                    },
+                    else => |err| std.log.err("unable to set realtime policy {t} for the network thread: {t}", .{ policy, err }),
+                }
             },
             .windows => {
                 std.log.err("TODO: implement thread realtime scheduling for windows", .{});
@@ -106,10 +128,6 @@ pub const network_utils = struct {
                         return @intCast(ns * denom / numer);
                     }
                 }.convert;
-
-                const period_ns: u64 = @as(u64, period_ms) * 1_000_000;
-                const computation_ns = period_ns * 2 / 10; // estimate: 20% of period needed
-                const constraint_ns = period_ns * 3 / 10; // must finish within 30% of period
 
                 var policy = c.thread_time_constraint_policy_data_t{
                     .period = ns_to_abs(period_ns, timebase.denom, timebase.numer),

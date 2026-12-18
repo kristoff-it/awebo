@@ -5,10 +5,7 @@ const Allocator = std.mem.Allocator;
 const folders = @import("folders");
 const dvui = @import("dvui");
 const zeit = @import("zeit");
-const awebo = @import("awebo.zig");
 const Gui = @import("client/Gui.zig");
-const Host = awebo.Host;
-const Voice = awebo.VoiceChannel;
 const cli = @import("cli.zig");
 
 const log = std.log.scoped(.client);
@@ -60,7 +57,7 @@ fn deinit(window: *dvui.Window) void {
 pub const App = struct {
     gui: Gui = .{},
     core: Core,
-    core_future: Io.Future(void),
+    core_future: Io.Future(Io.Cancelable!void),
     command_queue_buffer: [1024]Core.Event = undefined,
     environ: *std.process.Environ.Map,
     window: *dvui.Window,
@@ -123,7 +120,7 @@ fn checkClosing(app: *App) bool {
                 log.debug("FIXME: delete windows shutdown workaround when zig fixes cancelation", .{});
                 std.process.exit(0);
             }
-            app.core_future.cancel(io);
+            app.core_future.cancel(io) catch {};
             return true;
         }
     }
@@ -148,7 +145,7 @@ fn initialLoadingFrame() !dvui.App.Result {
     // Synchronization for the initial load happens via an atomic enum
     // because locking the entire state right now would either hang or
     // slow down the initial setup process.
-    dvui.spinner(@src(), .{
+    dvui.spinner(@src(), .{}, .{
         .gravity_x = 0.5,
         .gravity_y = 0.5,
         .expand = .both,

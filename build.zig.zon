@@ -9,8 +9,8 @@
             .hash = "miniaudio-0.11.25-LWmAGwwgAAAdQQ-kMRYz0yW-p-KQkFKDSZI3RlC1YWN8",
         },
         .dvui = .{
-            .url = "git+https://github.com/david-vanderson/dvui#4ed19f847fd0ec6ec97f9600316d86c0e0cd255c",
-            .hash = "dvui-0.6.0-dev-AQFJmaGoBAG4gedKz36Pkv4RuRs86V5BjXavPsYijdkp",
+            .url = "git+https://github.com/david-vanderson/dvui#9c1c97b2f6483c46ac4edc1d06e8b1890e6cf793",
+            .hash = "dvui-0.6.0-dev-AQFJmd87BAG7AAuiDheKPzLjG6pAGVDp9zaiVB9u4xPN",
         },
         .opus = .{
             .url = "git+https://github.com/allyourcodebase/opus?ref=0.17-dev#7fc2bef07389ad5731d670099774e8368f83f61b",
@@ -43,8 +43,8 @@
             .hash = "zeit-0.10.0-dev-5I6bk4i0AgANIwpoMN_iBL-OGEpyDuInvQLfrPe_FVb1",
         },
         .xcode_frameworks = .{
-            .url = "git+https://codeberg.org/brodo/xcode-frameworks.git#b18b8f6a273ce344ce43a1d4540ffbab9c81f104",
-            .hash = "xcode_frameworks-0.0.0-VCh8gqVlnBE2dqERPX5bGlCfJRD6v5vOD62pMAkIeSHy",
+            .url = "git+https://codeberg.org/brodo/xcode-frameworks#9b7602d63699660a962ceecc8b8b7c560e5ff700",
+            .hash = "xcode_frameworks-0.0.0-VCh8gmdl9BRLVmGBqLlc2BCAdzPCUjud3h6vzn-L7QMJ",
             .lazy = true,
         },
         .rnnoise = .{
@@ -52,8 +52,8 @@
             .hash = "rnnoise-0.0.1-7NNaDOAZAACgbO86yoLlnsJvt5r-kgZYbyJFiYyGoxKs",
         },
         .ffmpeg = .{
-            .url = "git+https://github.com/allyourcodebase/ffmpeg#334f343113ae77b8522de8e117c0c946decc15a2",
-            .hash = "ffmpeg-8.1.1-6-zT7QA0j0UQQo_DEGnhkpNwIqHV7FLgglTQg-geJcF7LS",
+            .url = "git+https://github.com/allyourcodebase/ffmpeg?ref=dev-0.17.x#37318617a4af8308b4d6df9ab814c5d7f7459ce3",
+            .hash = "ffmpeg-11.0.0-unreleased+9.1.0-zig0.17-zT7QA7gMgwTU0OfrHru1weH09jHqaaaSP_WxynuCnF4H",
             .lazy = true,
         },
         .translate_c = .{

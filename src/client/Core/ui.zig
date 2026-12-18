@@ -6,10 +6,8 @@ const std = @import("std");
 const assert = std.debug.assert();
 const Allocator = std.mem.Allocator;
 const Core = @import("../Core.zig");
-const awebo = @import("../../awebo.zig");
-const Host = awebo.Host;
-const Chat = awebo.channels.Chat;
-const Voice = awebo.channels.Voice;
+const proto = @import("../../proto.zig");
+const Host = @import("../Host.zig");
 
 /// The progress status of a async / long-running task.
 /// Uses atomic operations internally for cross-thread
@@ -110,7 +108,7 @@ pub fn AtomicEnum(
 pub const ChannelCreate = struct {
     origin: u64,
     host: *Host,
-    kind: awebo.Channel.Kind.Enum,
+    kind: proto.channel.Kind,
     name: []const u8,
 
     status: Status = .{},
@@ -131,7 +129,7 @@ pub const ChannelCreate = struct {
 
 pub const CallJoin = struct {
     host: Host.ClientOnly.Id,
-    cmd: awebo.protocol.CallJoin,
+    cmd: proto.client.CallJoin,
 };
 
 /// Used to report the status of a frist attempt to connnect

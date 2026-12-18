@@ -5,6 +5,7 @@ const std = @import("std");
 const dvui = @import("dvui");
 const Backend = @import("SDLBackend");
 const Core = @import("../../Core.zig");
+const video = @import("../../media/video.zig");
 
 texture: ?dvui.Texture,
 visible: bool,
@@ -18,61 +19,76 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
     const millis_per_frame = std.time.ms_per_s / 60;
 
     if (dvui.timerDoneOrNone(id)) {
-        const maybe_frame = switch (source) {
-            .screen => core.screen_capture.framePull(),
-            .camera => core.webcam_capture.framePull(),
+        const vc: *video.Capture = switch (source) {
+            .screen => &core.screen_capture.vc,
+            .camera => &core.webcam_capture.vc,
         };
-
-        if (maybe_frame) |new| {
-            defer new.release();
-
-            const img = new.getImage();
-            const width, const height, const planes = blk: switch (img) {
-                .videotoolbox, .vaapi => unreachable,
-                .yuv => |yuv| {
-                    const ww: usize = @intCast(yuv.width);
-                    const hh: usize = @intCast(yuv.height);
-                    const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
-                    var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
-                    @memcpy(planes[0 .. ww * hh], yuv.y);
-                    @memcpy(planes[ww * hh ..][0..half], yuv.cr);
-                    @memcpy(planes[ww * hh + half ..][0..half], yuv.cb);
-                    break :blk .{ ww, hh, planes.ptr };
-                },
-                .nv12 => |nv12| {
-                    const ww: usize = @intCast(nv12.width);
-                    const hh: usize = @intCast(nv12.height);
-                    const half: usize = ((hh + 1) / 2) * ((ww + 1) / 2);
-                    var planes = dvui.currentWindow().arena().alloc(u8, ww * hh + 2 * half) catch @panic("OOM");
-                    @memcpy(planes[0 .. ww * hh], nv12.y);
-                    @memcpy(planes[ww * hh ..], nv12.cbcr);
-                    for (0..half) |idx| {
-                        planes[ww * hh ..][idx] = nv12.cbcr[idx * 2 + 1];
-                        planes[ww * hh ..][idx + half] = nv12.cbcr[idx * 2];
-                    }
-                    break :blk .{ ww, hh, planes.ptr };
-                },
-                .bgra => |bgrx| {
-                    break :blk .{ bgrx.width, bgrx.height, bgrx.pixels };
-                },
-            };
-
-            var backend = dvui.currentWindow().backend;
-            if (sb.texture) |tex| {
-                try backend.textureUpdate(tex, @ptrCast(planes));
-            } else {
-                sb.texture = try backend.textureCreate(
-                    @ptrCast(planes),
-                    .{
-                        .width = @intCast(width),
-                        .height = @intCast(height),
-                        .interpolation = .nearest,
-                        .format = switch (img) {
-                            .bgra => .bgra_32,
-                            .nv12, .videotoolbox, .vaapi, .yuv => .fourcc_yv12,
+        if (vc.acquireFrontFrame()) |image| {
+            defer vc.releaseFrontFrame(core.io);
+            const mem_image = image.toMemory();
+            if (sb.texture == null) {
+                sb.texture = try .create(null, .{
+                    .width = vc.active.?.config.width,
+                    .height = vc.active.?.config.height,
+                    .interpolation = .linear,
+                    .format = switch (mem_image) {
+                        .yuv_planar => |yuv| switch (yuv.subsampling) {
+                            .@"420" => .yuv420p,
+                            .@"422" => .yuv422p,
+                            .@"444" => .yuv444p,
+                            .@"440" => @panic("missing support for yuv440p dvui textures"),
+                            .@"411" => @panic("missing support for yuv411p dvui textures"),
+                        },
+                        .yuv_packed => |yuv| switch (yuv.layout) {
+                            .yuyv422 => .yuyv422,
+                        },
+                        .nv12 => .nv12,
+                        .rgb => |rgb| switch (rgb.layout) {
+                            .bgra8888 => .bgra_32,
+                            .bgrx8888 => .bgrx_32,
+                            .rgbx8888 => .rgbx_32,
                         },
                     },
-                );
+                    .color_space = switch (mem_image.color()) {
+                        .yuv => |yuv_color| switch (yuv_color) {
+                            .bt601v => .bt601_limited,
+                            .bt601f => .bt601_full,
+                            .bt709v => .bt709_limited,
+                            .bt709f => .bt709_full,
+                            .bt2020v => @panic("missing support for BT.2020 dvui textures"),
+                            .bt2020f => @panic("missing support for BT.2020 dvui textures"),
+                        },
+                        .rgb => |rgb_color| switch (rgb_color) {
+                            .srgb => .srgb,
+                        },
+                    },
+                });
+            }
+            const tex = &sb.texture.?;
+            switch (mem_image) {
+                .yuv_planar => |yuv| {
+                    try tex.updatePlanar(&.{
+                        .{ .pixels = yuv.y, .stride = yuv.y_stride },
+                        .{ .pixels = yuv.cb, .stride = yuv.cb_stride },
+                        .{ .pixels = yuv.cr, .stride = yuv.cr_stride },
+                    });
+                },
+                .yuv_packed => |yuv| {
+                    try tex.updatePlanar(&.{
+                        .{ .pixels = yuv.data, .stride = yuv.stride },
+                    });
+                },
+                .nv12 => |nv12| {
+                    try tex.updatePlanar(&.{
+                        .{ .pixels = nv12.y, .stride = nv12.y_stride },
+                        .{ .pixels = nv12.cbcr, .stride = nv12.cbcr_stride },
+                    });
+                },
+                .rgb => |rgb| {
+                    try tex.updatePlanar(&.{
+                        .{ .pixels = rgb.pixels, .stride = rgb.stride },
+                    });
+                },
             }
         }
         const millis = @divFloor(dvui.frameTimeNS(), 1_000_000);

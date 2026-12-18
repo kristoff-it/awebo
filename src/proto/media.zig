@@ -1,15 +1,13 @@
-const context = @import("options").context;
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const awebo = @import("../../awebo.zig");
+const proto = @import("../proto.zig");
 
 pub const StreamId = packed struct(u32) {
-    client_id: awebo.protocol.client.Id,
+    client_id: proto.client.Id,
     kind: StreamKind,
 
-    pub const protocol = struct {};
     pub fn format(sid: StreamId, w: *Io.Writer) !void {
         try w.print("Stream({f}, {t})", .{ sid.client_id, sid.kind });
     }
@@ -30,20 +28,13 @@ pub const Format = struct {
         h264 = 0,
         hevc = 1,
         av1 = 2,
-        ffv1 = 3,
-
-        pub const protocol = struct {};
     };
-
-    pub const protocol = struct {};
 };
 
 pub const Config = struct {
     width: u16,
     height: u16,
     fps: u8,
-
-    pub const protocol = struct {};
 };
 
 /// Header attached to all UDP messages.
@@ -70,7 +61,7 @@ pub const Header = packed struct {
     sequence: u32,
 
     comptime {
-        std.debug.assert(@bitSizeOf(Header) == 64);
+        assert(@bitSizeOf(Header) == 64);
     }
 
     /// If there are not enough bytes to parse a Header,
@@ -124,7 +115,7 @@ pub const OpenPath = packed struct {
     }
 
     pub inline fn serialize(
-        client_id: awebo.protocol.client.Id,
+        client_id: proto.client.Id,
         nonce: u64,
     ) [@sizeOf(Header) + @sizeOf(OpenPath)]u8 {
         const header: Header = .{
@@ -175,41 +166,35 @@ pub const Voice = packed struct {
         };
     }
 
+    pub fn serializedLen(data_len: usize) usize {
+        return @sizeOf(Header) + @sizeOf(Voice) + data_len;
+    }
+
+    /// Asserts that `out.len` exactly equals `serializedLen(data.len)`.
     pub fn serialize(
         out: []u8,
         stream_type: StreamKind,
         sequence: u32,
         restart: u32,
         data: []const u8,
-    ) ![]const u8 {
-        const header: Header = .{
+    ) void {
+        write.packedStruct(Header, out[0..@sizeOf(Header)], .{
             .stream_id = .{
-                .client_id = undefined,
+                .client_id = @fromBackingInt(0),
                 .kind = stream_type,
             },
             .sequence = sequence,
-        };
-
-        const voice: Voice = .{
+        });
+        write.packedStruct(Voice, out[@sizeOf(Header)..][0..@sizeOf(Voice)], .{
             .restart = restart,
-        };
-
-        const end = @sizeOf(Header) + @sizeOf(Voice) + data.len;
-        assert(out.len >= end);
-
-        write.packedStruct(Header, out.ptr, header);
-        write.packedStruct(Voice, out.ptr + @sizeOf(Header), voice);
-        @memcpy(out.ptr + @sizeOf(Header) + @sizeOf(Voice), data);
-
-        return out[0..end];
+        });
+        @memcpy(out[@sizeOf(Header) + @sizeOf(Voice) ..], data);
     }
 };
 
 /// Represents a video packet from either the 'camera' or the 'screen' stream.
 /// Since video produces big frames, a video packet can be split into multiple
-/// chunks. Chunk sequence numbers start at the total number of chunks and
-/// are decremented until reaching 0. Chunk ID 0 is always the last UDP packet
-/// that makes up a Video packet.
+/// chunks.
 pub const Video = packed struct {
     keyframe: bool,
     chunk_id: u15,
