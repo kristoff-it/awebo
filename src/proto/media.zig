@@ -18,6 +18,10 @@ pub const StreamKind = enum(u2) {
     camera = 1,
     screen = 2,
     reserved = 3,
+    pub const Video = enum(u1) {
+        camera,
+        screen,
+    };
 };
 
 pub const Format = struct {

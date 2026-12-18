@@ -136,12 +136,12 @@ pub const CallUpdate = struct {
 
 pub const CallShareBegin = struct {
     origin: OriginId,
-    kind: proto.media.StreamKind,
+    kind: proto.media.StreamKind.Video,
     format: proto.media.Format,
 };
 
 pub const CallShareEnd = struct {
-    kind: enum(u8) { screen, camera },
+    kind: proto.media.StreamKind.Video,
 };
 
 pub const CallShareWatch = struct {

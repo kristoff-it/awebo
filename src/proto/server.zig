@@ -189,15 +189,13 @@ pub const CallersUpdate = struct {
             deafened: bool = false,
         },
         share_begin: struct {
-            kind: SessionKind,
+            kind: proto.media.StreamKind.Video,
             format: proto.media.Format,
         },
-        share_end: SessionKind,
+        share_end: proto.media.StreamKind.Video,
         share_start_watching: proto.media.StreamId,
         share_stop_watching: proto.media.StreamId,
     },
-
-    pub const SessionKind = enum(u8) { screen, camera };
 };
 
 pub const MediaConnectionDetails = struct {

@@ -1092,11 +1092,6 @@ const Client = struct {
             };
 
             switch (cmd.kind) {
-                else => {
-                    // client should not be attempting any other value
-                    client.deinit(io, gpa, state);
-                    return;
-                },
                 .screen => {
                     if (caller_state.share.screen != null) {
                         // Client is in a corrupted state.
@@ -1121,7 +1116,6 @@ const Client = struct {
                     .kind = switch (cmd.kind) {
                         .camera => .camera,
                         .screen => .screen,
-                        else => unreachable,
                     },
                     .format = cmd.format,
                 } },

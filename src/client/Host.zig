@@ -772,7 +772,7 @@ pub fn updateCallerAudio(host: *Host, opts: struct {
 
 pub fn updateCallerVideo(host: *Host, opts: struct {
     client: proto.client.Id,
-    kind: proto.server.CallersUpdate.SessionKind,
+    kind: proto.media.StreamKind.Video,
     format: ?proto.media.Format,
 }) void {
     const user_ptr = host.getUser(opts.client.user_id) orelse {
