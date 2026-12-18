@@ -301,40 +301,11 @@ pub fn setupGui(
     gui.root_module.addImport("miniaudio", miniaudio.module("miniaudio"));
     gui.root_module.addImport("c", t.mod);
 
-    if (b.systemIntegrationOption("ffmpeg", .{ .default = true })) {
-        gui.root_module.linkSystemLibrary("avutil", .{
-            .needed = true,
-            .preferred_link_mode = switch (target.result.os.tag) {
-                //error: failed to parse TBD file: UnexpectedToken
-                //note: while parsing /usr/local/lib/libavutil.dylib
-                .macos => .static,
-                else => .dynamic,
-            },
-        });
-        gui.root_module.linkSystemLibrary("avcodec", .{
-            .needed = true,
-            .preferred_link_mode = switch (target.result.os.tag) {
-                //error: failed to parse TBD file: UnexpectedToken
-                //note: while parsing /usr/local/lib/libavcodec.dylib
-                .macos => .static,
-                else => .dynamic,
-            },
-        });
-
-        switch (target.result.os.tag) {
-            else => {},
-            .linux => {
-                gui.root_module.linkSystemLibrary("swscale", .{
-                    .needed = true,
-                });
-            },
-            .macos => {
-                const ffmpeg = b.dependency("ffmpeg", .{
-                    .target = target,
-                    .optimize = dep_optimize,
-                });
-                t.addIncludePath(ffmpeg.path("."));
-            },
+    if (b.systemIntegrationOption("ffmpeg", .{})) {
+        gui.root_module.linkSystemLibrary("avutil", .{ .needed = true });
+        gui.root_module.linkSystemLibrary("avcodec", .{ .needed = true });
+        if (target.result.os.tag == .linux) {
+            gui.root_module.linkSystemLibrary("swscale", .{ .needed = true });
         }
     } else {
         const ffmpeg = b.dependency("ffmpeg", .{
@@ -342,7 +313,11 @@ pub fn setupGui(
             .optimize = dep_optimize,
         });
         t.addIncludePath(ffmpeg.path("."));
-        gui.root_module.linkLibrary(ffmpeg.artifact("ffmpeg"));
+        gui.root_module.linkLibrary(ffmpeg.artifact("avutil"));
+        gui.root_module.linkLibrary(ffmpeg.artifact("avcodec"));
+        if (target.result.os.tag == .linux) {
+            gui.root_module.linkLibrary(ffmpeg.artifact("swscale"));
+        }
     }
 
     switch (target.result.os.tag) {
