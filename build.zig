@@ -374,8 +374,9 @@ pub fn setupGui(
                 .files = &.{
                     "src/client/media/video/macos/frame.m",
                     "src/client/media/video/macos/encoder.m",
-                    "src/client/media/video/macos/screen-capture.m",
-                    "src/client/media/video/macos/webcam-capture.m",
+                    "src/client/media/video/macos/decoder.m",
+                    "src/client/media/Screen/macos/capture.m",
+                    "src/client/media/Webcam/macos/capture.m",
                 },
                 .flags = &[_][]const u8{
                     "-pthread",
@@ -545,11 +546,11 @@ pub fn setupTui(
             tui.root_module.linkFramework("Security", .{});
             tui.root_module.addCSourceFiles(.{
                 .files = &.{
-                    "src/client/media/macos/audio.m",
+                    // "src/client/media/macos/audio.m",
                     // "src/client/media/macos/video.m",
                     // "src/client/media/macos/video-format.m",
-                    "src/client/media/macos/screen-capture.m",
-                    "src/client/media/macos/webcam-capture.m",
+                    // "src/client/media/macos/screen-capture.m",
+                    // "src/client/media/macos/webcam-capture.m",
                 },
                 .flags = &[_][]const u8{
                     "-pthread",

@@ -260,9 +260,9 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
             const format = maybe_format.?;
 
             const maybe_tex: ?*dvui.Texture = tex: {
-                if (stream.decoder.ctx == null) {
-                    break :tex null;
-                }
+                // if (stream.decoder.ctx == null) {
+                //     break :tex null;
+                // }
                 const ui = stream.ui_data orelse {
                     std.log.debug("no texture yet", .{});
                     break :tex null;

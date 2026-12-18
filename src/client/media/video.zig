@@ -1,6 +1,7 @@
 pub const Capture = @import("video/Capture.zig");
 pub const Stream = @import("video/Stream.zig");
-pub const Decoder = @import("video/Decoder.zig");
+pub const FfmpegDecoder = @import("video/FfmpegDecoder.zig");
+pub const MacOsDecoder = @import("video/MacOsDecoder.zig");
 pub const FfmpegScaler = @import("video/FfmpegScaler.zig");
 
 pub const ColorRepr = union(enum) {
@@ -158,5 +159,22 @@ pub const CoreVideoPixelBuffer = struct {
     }
 };
 
+// Defined separately from proto.media.Format.Codec because local decoding
+// needs to support more formats, starting from mjpeg (see webcam capture).
+pub const Codec = enum {
+    h264,
+    hevc,
+    av1,
+    mjpeg,
+    pub fn fromProtoCodec(codec: proto.media.Format.Codec) Codec {
+        return switch (codec) {
+            .h264 => .h264,
+            .hevc => .hevc,
+            .av1 => .av1,
+        };
+    }
+};
+
 const std = @import("std");
 const builtin = @import("builtin");
+const proto = @import("../../proto.zig");

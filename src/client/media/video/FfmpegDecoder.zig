@@ -47,23 +47,9 @@ pub const Frame = struct {
     }
 };
 
-pub const Codec = enum {
-    h264,
-    hevc,
-    av1,
-    mjpeg,
-    pub fn fromProtoCodec(codec: proto.media.Format.Codec) Codec {
-        return switch (codec) {
-            .h264 => .h264,
-            .hevc => .hevc,
-            .av1 => .av1,
-        };
-    }
-};
-
 pub fn init(
     config: proto.media.Config,
-    codec: Codec,
+    codec: video.Codec,
 ) error{ OutOfMemory, NoSuitableCodec }!Decoder {
     var packet: *c.AVPacket = c.av_packet_alloc() orelse return error.OutOfMemory;
     errdefer c.av_packet_free(@ptrCast(&packet));
@@ -181,10 +167,31 @@ pub fn reset(d: *Decoder) void {
 
 pub fn decodeFrame(
     d: *Decoder,
+    pts: usize,
     dest_frame: *Frame,
     data: []const u8,
     extradata: []const u8,
-) !void {
+) error{ OutOfMemory, RetryableFailure, FatalFailure }!void {
+    _ = pts;
+    return d.decodeFrameInnner(dest_frame, data, extradata) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+
+        error.NoSuitableCodec,
+        => return error.FatalFailure,
+
+        error.SendPacketFailed,
+        error.ReceiveFrameFailed,
+        error.NeedMoreData,
+        error.EndOfStream,
+        => return error.RetryableFailure,
+    };
+}
+fn decodeFrameInner(
+    d: *Decoder,
+    dest_frame: *Frame,
+    data: []const u8,
+    extradata: []const u8,
+) error{ OutOfMemory, RetryableFailure, FatalFailure }!void {
     if (d.ctx == null) {
         try d.start(extradata);
     }

@@ -33,11 +33,12 @@ video_thread: Io.Future(void),
 /// texture used to render the current frame.
 ui_data: ?UiData,
 
-decoder: video.Decoder,
+decoder: Decoder,
+last_keyframe_pts: usize = 0,
 
 /// Triple buffering: with 3 frames, the frontend can use a frame while the decoder is decoding
 /// into one, while the frontend can still get a new front frame at any time (without tearing).
-frames: [3]video.Decoder.Frame,
+frames: [3]Decoder.Frame,
 frame_indices: std.atomic.Value(packed struct(u8) {
     /// Index into `frames` of the frame which is currently being drawn to the screen and which
     /// therefore must not be clobbered by the decoder.
@@ -53,6 +54,11 @@ frame_indices: std.atomic.Value(packed struct(u8) {
 }),
 
 const FrameIndex = enum(u2) { none = 3, _ };
+
+const Decoder = switch (builtin.target.os.tag) {
+    .macos => @import("MacOsDecoder.zig"),
+    else => @import("FfmpegDecoder.zig"),
+};
 
 pub fn create(core: *Core, profile: enum { screen, camera }, format: proto.media.Format) !*video.Stream {
     const vs = try core.gpa.create(video.Stream);
@@ -81,11 +87,11 @@ pub fn create(core: *Core, profile: enum { screen, camera }, format: proto.media
     vs.decoder = try .init(vs.format.config, .fromProtoCodec(vs.format.codec));
     errdefer vs.decoder.deinit();
 
-    var frame0: video.Decoder.Frame = try .create();
+    var frame0: Decoder.Frame = try .create();
     errdefer frame0.destroy();
-    var frame1: video.Decoder.Frame = try .create();
+    var frame1: Decoder.Frame = try .create();
     errdefer frame1.destroy();
-    var frame2: video.Decoder.Frame = try .create();
+    var frame2: Decoder.Frame = try .create();
     errdefer frame2.destroy();
     vs.frames = .{ frame0, frame1, frame2 };
 
@@ -138,7 +144,7 @@ pub fn getFrontFrame(vs: *video.Stream) ?Frame {
             .latest = prev.latest,
         };
     }
-    const frame: *video.Decoder.Frame = switch (prev.front) {
+    const frame: *Decoder.Frame = switch (prev.front) {
         .none => return null,
         _ => |i| &vs.frames[@backingInt(i)],
     };
@@ -203,13 +209,10 @@ fn videoThreadFallible(vs: *video.Stream) !void {
 
         const delta_ms: u32 = vs.decodeFrame(packet.payload, packet.keyframe) catch |err| switch (err) {
             error.OutOfMemory,
-            error.NoSuitableCodec,
+            error.FatalFailure,
             => |e| return e,
 
-            error.SendPacketFailed,
-            error.ReceiveFrameFailed,
-            error.NeedMoreData,
-            error.EndOfStream,
+            error.RetryableFailure,
             => |e| {
                 if (packet.partial) {
                     log.warn("failed to decode partial packet: {t}", .{e});
@@ -273,7 +276,10 @@ fn decodeFrame(vs: *video.Stream, framed_data: []const u8, keyframe: bool) !u32 
         unreachable; // i'm no mathematician but i don't think `{front,latest}` can be a superset of `{0,1,2}`
     };
 
-    try vs.decoder.decodeFrame(&vs.frames[@backingInt(frame_index)], data, extradata);
+    const pts = vs.last_keyframe_pts + delta;
+    if (keyframe) vs.last_keyframe_pts = pts;
+
+    try vs.decoder.decodeFrame(&vs.frames[@backingInt(frame_index)], pts, data, extradata);
 
     // Make the frame available by updating `frame_indices.latest`
     while (vs.frame_indices.cmpxchgWeak(prev_frame_indices, .{
