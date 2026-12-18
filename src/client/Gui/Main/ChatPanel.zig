@@ -4,10 +4,10 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const dvui = @import("dvui");
-const awebo = @import("../../../awebo.zig");
 const proto = @import("../../../proto.zig");
 const Core = @import("../../Core.zig");
 const Host = @import("../../Host.zig");
+const Message = @import("../../Message.zig");
 const awebby = @embedFile("appicon");
 const log = std.log.scoped(.chat_panel);
 
@@ -427,16 +427,16 @@ fn messageList(cp: *ChatPanel, core: *Core, h: *Host, channel_id: proto.channel.
 }
 
 const MessageIterator = struct {
-    rb_slices: [2][]const awebo.Message,
+    rb_slices: [2][]const Message,
 
     idx: usize = 0,
     state: union(enum) {
-        history: std.Deque(awebo.Message).Iterator,
+        history: std.Deque(Message).Iterator,
         ringbuf: struct { slice_idx: u1 = 0, idx: usize = 0 },
     },
 
     pub fn init(
-        rb_slices: [2][]const awebo.Message,
+        rb_slices: [2][]const Message,
     ) MessageIterator {
         return .{
             .state = .{ .ringbuf = .{} },
@@ -444,7 +444,7 @@ const MessageIterator = struct {
         };
     }
 
-    pub fn next(mi: *MessageIterator) ?awebo.Message {
+    pub fn next(mi: *MessageIterator) ?Message {
         state: switch (mi.state) {
             .history => |*hit| return hit.next() orelse {
                 mi.state = .{ .ringbuf = .{} };
@@ -464,7 +464,7 @@ const MessageIterator = struct {
         }
     }
 
-    pub fn peek(mi: *MessageIterator) ?awebo.Message {
+    pub fn peek(mi: *MessageIterator) ?Message {
         var temp = mi.*;
         return temp.next();
     }

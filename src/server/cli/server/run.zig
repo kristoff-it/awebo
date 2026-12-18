@@ -909,7 +909,7 @@ const Client = struct {
             .name = cc.name,
             .kind = switch (cc.kind) {
                 .chat => .{ .chat = .{} },
-                .voice => .{ .voice = .{} },
+                .voice => .voice,
             },
             .privacy = .private,
         };
@@ -1435,7 +1435,7 @@ const Client = struct {
         };
 
         log.debug("adding new message: {f}", .{new});
-        try channel.kind.chat.server.messages.pushNew(gpa, new);
+        try channel.kind.chat.messages.pushNew(gpa, new);
         cqs.insert_message.run(@src(), db, .{
             .uid = new.id,
             .origin = new.origin,
@@ -1499,12 +1499,12 @@ const Client = struct {
             .older => try chatHistoryGetInner(io, gpa, chg, client, qs.select_chat_history.run(@src(), db, .{
                 .channel = chg.chat_channel,
                 .below_uid = @fromBackingInt(@backingInt(chg.from_uid) +| 1),
-                .limit = awebo.Channel.window_size,
+                .limit = awebo.Message.Window.window_size,
             })),
             .newer => try chatHistoryGetInner(io, gpa, chg, client, qs.select_chat_present.run(@src(), db, .{
                 .channel = chg.chat_channel,
                 .above_uid = @fromBackingInt(@backingInt(chg.from_uid) -| 1),
-                .limit = awebo.Channel.window_size,
+                .limit = awebo.Message.Window.window_size,
             })),
         }
     }
@@ -1719,14 +1719,14 @@ var ___state: struct {
                         .privacy = r.get(.privacy),
                         .kind = switch (kind) {
                             .chat => .{ .chat = .{} },
-                            .voice => .{ .voice = .{} },
+                            .voice => .voice,
                         },
                     };
 
                     if (channel.kind == .chat) {
                         var msgs = cqs.select_channel_messages.run(@src(), db, .{
                             .channel = channel.id,
-                            .limit = awebo.Channel.window_size,
+                            .limit = awebo.Message.Window.window_size,
                         });
 
                         while (msgs.next()) |m| {
@@ -1741,7 +1741,7 @@ var ___state: struct {
                                 .author = m.get(.author),
                                 .text = try m.text(gpa, .body),
                             };
-                            try channel.kind.chat.server.messages.backfill(gpa, msg);
+                            try channel.kind.chat.messages.backfill(gpa, msg);
                             server_log.debug("loaded chat message: {f}", .{msg});
                         }
                     }

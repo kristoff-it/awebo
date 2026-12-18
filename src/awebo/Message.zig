@@ -1,6 +1,6 @@
-const Io = @import("std").Io;
-const proto = @import("../proto.zig");
 const Message = @This();
+
+pub const Window = @import("Message/Window.zig");
 
 id: proto.message.Id,
 origin: u64,
@@ -36,7 +36,6 @@ pub const Kind = enum(u8) {
     }
 };
 
-const std = @import("std");
 pub fn deinit(m: Message, gpa: std.mem.Allocator) void {
     gpa.free(m.text);
 }
@@ -46,3 +45,8 @@ pub fn format(msg: *const Message, w: *Io.Writer) !void {
         msg.id, msg.origin, msg.created, msg.author, msg.text,
     });
 }
+
+const std = @import("std");
+const Io = std.Io;
+
+const proto = @import("../proto.zig");

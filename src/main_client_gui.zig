@@ -5,10 +5,7 @@ const Allocator = std.mem.Allocator;
 const folders = @import("folders");
 const dvui = @import("dvui");
 const zeit = @import("zeit");
-const awebo = @import("awebo.zig");
 const Gui = @import("client/Gui.zig");
-const Host = awebo.Host;
-const Voice = awebo.VoiceChannel;
 const cli = @import("cli.zig");
 
 const log = std.log.scoped(.client);

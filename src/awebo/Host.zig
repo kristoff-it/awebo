@@ -57,7 +57,7 @@ pub fn computeDelta(
     for (host.channels.items.values()) |*ch| {
         const has_new_message = switch (ch.kind) {
             .voice => false,
-            .chat => |chat| if (chat.server.messages.latest()) |m|
+            .chat => |chat| if (chat.messages.latest()) |m|
                 m.id.uid().compare(.gt, client_max_uid)
             else
                 false,
@@ -68,7 +68,7 @@ pub fn computeDelta(
         const new_messages: []const proto.message.Update = new_messages: {
             if (!has_new_message) break :new_messages &.{};
 
-            const messages = &ch.kind.chat.server.messages;
+            const messages = &ch.kind.chat.messages;
             assert(messages.len > 0);
 
             const orig_tail = messages.tail;
@@ -77,7 +77,7 @@ pub fn computeDelta(
                 messages.tail = orig_tail;
                 messages.len = orig_len;
             }
-            while (messages.at(0).id.uid().compare(.lte, client_max_uid)) {
+            while (messages.oldest().?.id.uid().compare(.lte, client_max_uid)) {
                 messages.tail +%= 1;
                 messages.len -= 1;
             }

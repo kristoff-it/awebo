@@ -8,9 +8,9 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const zeit = @import("zeit");
 const cli = @import("../cli.zig");
-const awebo = @import("../awebo.zig");
 const proto = @import("../proto.zig");
 const Host = @import("Host.zig");
+const Message = @import("Message.zig");
 const network = @import("Core/network.zig");
 const persistence = @import("Core/persistence.zig");
 pub const ScreenCapture = @import("media/Screen.zig");
@@ -42,7 +42,7 @@ hosts_by_address: std.array_hash_map.Auto(void, void),
 hosts_by_id: std.array_hash_map.Auto(Host.Id, void),
 next_host_id: Host.Id,
 active_host: ?Host.Id,
-message_window: awebo.Channel.Chat.MessageWindow = .{},
+message_window: Message.Window = .{},
 
 /// Keys and values are owned by `arena` (but the hash map itself is allocated in `gpa`).
 cfg: std.StringHashMapUnmanaged([]const u8),
@@ -482,7 +482,7 @@ fn chatHistory(core: *Core, host_id: Host.Id, ch: proto.server.ChatHistory) void
     for (ch.history, 0..) |msg, idx| {
         log.debug("chatHistory channel ({}): saving history message {}", .{ ch.channel, msg });
 
-        if (idx != awebo.Channel.window_size - 1) {
+        if (idx != Message.Window.window_size - 1) {
             h.qs.upsert_message.run(@src(), h.db, .{
                 .uid = msg.id,
                 .origin = msg.origin,
@@ -501,7 +501,7 @@ fn chatHistory(core: *Core, host_id: Host.Id, ch: proto.server.ChatHistory) void
 
             log.debug("saving missing messages marker at uid = {}", .{msg.id});
 
-            const kind: awebo.Message.Kind = if (ch.history[0].id.uid().compare(.gt, ch.history[1].id.uid()))
+            const kind: Message.Kind = if (ch.history[0].id.uid().compare(.gt, ch.history[1].id.uid()))
                 .missing_messages_older
             else
                 .missing_messages_newer;
@@ -1127,6 +1127,5 @@ fn oom() noreturn {
 }
 
 test {
-    _ = awebo;
     _ = Audio;
 }
