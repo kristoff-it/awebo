@@ -12,9 +12,7 @@ const ffmpeg = @import("ffmpeg.zig");
 
 const c = @import("c");
 
-config: proto.media.Config,
-codec: *const c.AVCodec,
-ctx: ?*c.AVCodecContext,
+ctx: *c.AVCodecContext,
 packet: *c.AVPacket,
 
 /// `avframe.data[0..3]` are the plane pointers (Y, U, V for YUV formats).
@@ -64,6 +62,7 @@ pub const Codec = enum {
 pub fn init(
     config: proto.media.Config,
     codec: Codec,
+    extradata: []const u8,
 ) error{ OutOfMemory, NoSuitableCodec }!Decoder {
     var packet: *c.AVPacket = c.av_packet_alloc() orelse return error.OutOfMemory;
     errdefer c.av_packet_free(@ptrCast(&packet));
@@ -83,19 +82,9 @@ pub fn init(
         return error.NoSuitableCodec;
     };
 
-    return .{
-        .config = config,
-        .codec = avcodec,
-        .ctx = null,
-        .packet = packet,
-    };
-}
-
-fn start(d: *Decoder, extradata: []const u8) error{ OutOfMemory, NoSuitableCodec }!void {
-    assert(d.ctx == null);
-
-    var ctx: *c.AVCodecContext = c.avcodec_alloc_context3(d.codec) orelse
+    var ctx: *c.AVCodecContext = c.avcodec_alloc_context3(avcodec) orelse {
         return error.OutOfMemory;
+    };
     errdefer c.avcodec_free_context(@ptrCast(&ctx));
 
     // var hw_device_ctx: c.AVBufferRef = undefined;
@@ -111,9 +100,9 @@ fn start(d: *Decoder, extradata: []const u8) error{ OutOfMemory, NoSuitableCodec
     //     ctx.extra_hw_frames = 3;
     // }
 
-    ctx.width = d.config.width;
-    ctx.height = d.config.height;
-    ctx.framerate = .{ .num = d.config.fps, .den = 1 };
+    ctx.width = config.width;
+    ctx.height = config.height;
+    ctx.framerate = .{ .num = config.fps, .den = 1 };
 
     // `AV_CODEC_FLAG_OUTPUT_CORRUPT` tells the codec to deliver frames even when it knows them to
     // be broken. We want this because we will inevitably send the decoder corrupt packets in some
@@ -137,15 +126,18 @@ fn start(d: *Decoder, extradata: []const u8) error{ OutOfMemory, NoSuitableCodec
     ctx.thread_type = c.FF_THREAD_SLICE;
     ctx.thread_count = 8;
 
-    const wide_extradata = c.av_mallocz(extradata.len + c.AV_INPUT_BUFFER_PADDING_SIZE) orelse
+    const wide_extradata: [*]u8 = @ptrCast(c.av_mallocz(extradata.len + c.AV_INPUT_BUFFER_PADDING_SIZE) orelse {
         return error.OutOfMemory;
-    ctx.extradata = @ptrCast(wide_extradata);
+    });
+    errdefer c.av_free(wide_extradata);
+
+    @memcpy(wide_extradata[0..extradata.len], extradata);
+    ctx.extradata = wide_extradata;
     ctx.extradata_size = @intCast(extradata.len);
-    @memcpy(ctx.extradata, extradata);
 
     std.log.debug("open start", .{});
     {
-        const ret = c.avcodec_open2(ctx, d.codec, null);
+        const ret = c.avcodec_open2(ctx, avcodec, null);
         if (ret < 0) {
             log.debug(
                 "unable to open decoder: '{s}'",
@@ -154,7 +146,6 @@ fn start(d: *Decoder, extradata: []const u8) error{ OutOfMemory, NoSuitableCodec
             return error.NoSuitableCodec;
         }
     }
-
     // var pixel_format = codec_ctx.codec[0].pix_fmts;
     // log.debug("ffmpeg codec array @{*}", .{pixel_format});
     // while (pixel_format.* != c.AV_PIX_FMT_NONE) : (pixel_format += 1) {
@@ -162,44 +153,36 @@ fn start(d: *Decoder, extradata: []const u8) error{ OutOfMemory, NoSuitableCodec
     //     log.debug("ffmpeg codec support: {s}", .{c.av_get_pix_fmt_name(pixel_format.*)});
     // }
 
-    d.ctx = ctx;
+    return .{
+        .ctx = ctx,
+        .packet = packet,
+    };
 }
 
 pub fn deinit(d: *Decoder) void {
     c.av_packet_free(@ptrCast(&d.packet));
-    if (d.ctx != null) {
-        c.avcodec_free_context(&d.ctx); // also frees extradata
-    }
+    c.avcodec_free_context(@ptrCast(&d.ctx)); // also frees extradata
 }
 
 pub fn reset(d: *Decoder) void {
-    if (d.ctx != null) {
-        c.avcodec_free_context(&d.ctx); // also frees extradata
-        d.ctx = null;
-    }
+    c.avcodec_flush_buffers(d.ctx);
 }
 
 pub fn decodeFrame(
     d: *Decoder,
     dest_frame: *Frame,
     data: []const u8,
-    extradata: []const u8,
 ) !void {
-    if (d.ctx == null) {
-        try d.start(extradata);
-    }
-    const ctx = d.ctx.?;
-
     d.packet.data = @constCast(data.ptr);
     d.packet.size = @intCast(data.len);
 
     {
-        const ret = c.avcodec_send_packet(ctx, d.packet);
+        const ret = c.avcodec_send_packet(d.ctx, d.packet);
         if (ret < 0) return error.SendPacketFailed;
     }
 
     {
-        const ret = c.avcodec_receive_frame(ctx, dest_frame.avframe);
+        const ret = c.avcodec_receive_frame(d.ctx, dest_frame.avframe);
         if (ret < 0) {
             const averror_eagain = -@as(c_int, c.EAGAIN);
             if (ret == averror_eagain) return error.NeedMoreData;
@@ -210,8 +193,8 @@ pub fn decodeFrame(
 
     // I'm not sure if all codecs copy these fields over to the frame after populating them on the
     // codec context, so let's do it here just to be safe.
-    dest_frame.avframe.color_primaries = ctx.color_primaries;
-    dest_frame.avframe.color_trc = ctx.color_trc;
-    dest_frame.avframe.colorspace = ctx.colorspace;
-    dest_frame.avframe.color_range = ctx.color_range;
+    dest_frame.avframe.color_primaries = d.ctx.color_primaries;
+    dest_frame.avframe.color_trc = d.ctx.color_trc;
+    dest_frame.avframe.colorspace = d.ctx.colorspace;
+    dest_frame.avframe.color_range = d.ctx.color_range;
 }

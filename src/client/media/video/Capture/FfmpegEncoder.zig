@@ -13,7 +13,7 @@ pub fn init(
     OutOfMemory,
     NoSuitableCodec,
     EncoderInitFail,
-}!proto.media.Format.Codec {
+}!video.Capture.EncoderConfig {
     // disable logging from ffmpeg
     c.av_log_set_level(c.AV_LOG_FATAL);
 
@@ -110,7 +110,10 @@ pub fn init(
         errdefer c.av_packet_free(@ptrCast(&packet));
 
         encoder.* = .{ .ctx = ctx, .frame = frame, .packet = packet };
-        return candidate.format;
+        return .{
+            .codec = candidate.format,
+            .extradata = ctx.extradata[0..@intCast(ctx.extradata_size)],
+        };
     }
 
     return error.NoSuitableCodec;
@@ -164,9 +167,8 @@ pub fn encode(
     }
 
     const keyframe = e.packet.flags & c.AV_PKT_FLAG_KEY != 0;
-    const extradata = if (keyframe) e.ctx.extradata[0..@intCast(e.ctx.extradata_size)] else &.{};
     const data = e.packet.data[0..@intCast(e.packet.size)];
-    vc.processEncodedFrame(data, extradata, pts_ms);
+    vc.processEncodedFrame(data, keyframe, pts_ms);
 }
 
 const candidates: []const struct {

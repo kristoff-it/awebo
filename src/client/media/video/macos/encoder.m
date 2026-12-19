@@ -10,18 +10,21 @@ typedef struct {
 } Config;
 
 void aweboProcessEncodedFrame(void *userdata, const char *data, UInt32 data_len,
-                              const char *extradata, UInt32 extradata_len,
-                              UInt64 pts_ms);
+                              UInt64 pts_ms, bool keyframe);
 
 @interface EncoderManager : NSObject
 @property void *userdata;
 @property Config config;
+@property CFDataRef extradata;
+@property bool force_keyframe;
 @property(nonatomic, assign) VTCompressionSessionRef session;
 @end
 
 @implementation EncoderManager
 void *encoderManagerInit(void *userdata, const Config *config,
-                         CMVideoCodecType *codecOut) {
+                         CMVideoCodecType *codecOut,
+                         const void **extradataPtrOut,
+                         UInt32 *extradataLenOut) {
   CMVideoCodecType selectedCodec = kCMVideoCodecType_H264;
   // TODO: use HEVC if supported; temporarily disabled to have all clients use
   // h264 if (@available(macOS 10.13, *)) {
@@ -37,11 +40,11 @@ void *encoderManagerInit(void *userdata, const Config *config,
   VTCompressionSessionRef session;
   OSStatus status = VTCompressionSessionCreate(
       kCFAllocatorDefault, config->width, config->height, selectedCodec,
-      NULL,                     // encoderSpecification (nil = let VT choose)
-      NULL,                     // sourceImageBufferAttributes
-      NULL,                     // compressedDataAllocator
-      EncodedFrameCallback,     // output callback
-      (__bridge void *)manager, // refcon
+      NULL, // encoderSpecification (`NULL` = let VT choose)
+      NULL, // sourceImageBufferAttributes
+      NULL, // compressedDataAllocator
+      NULL, // callback (`NULL` because we use `VTCompressionSessionEncodeFrameWithOutputHandler`)
+      NULL, // refcon (`NULL` because callback is `NULL`)
       &session);
 
   if (status != noErr) {
@@ -102,6 +105,47 @@ void *encoderManagerInit(void *userdata, const Config *config,
     return NULL;
   }
 
+  // We need to retrieve the extradata for this stream. Unfortunately, this VideoToolkit compression
+  // API literally does not give us access to that information until we encode a frame (at which
+  // point we can retrieve it from the sample buffer). ffmpeg (libavcodec) solves this problem by
+  // creating a second encoder with an identical configuration, sending it a dummy frame, and using
+  // that sample buffer's extradata; this relies on the assumption that the extradata will be the
+  // same between the two sessions, which is a reasonable assumption, but one we would ideally not
+  // make. Therefore, we use a slightly safer (and slightly more efficient!) strategy here: we send
+  // our *main* encoder a dummy frame and use *its* extradata.
+  {
+    CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
+    CVPixelBufferRef tmp_pix_buf;
+    status = CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &tmp_pix_buf);
+    if (status != noErr) {
+      NSLog(@"CVPixelBufferPoolCreatePixelBuffer failed: %d", (int)status);
+      return NULL;
+    }
+    VTCompressionSessionEncodeFrameWithOutputHandler(
+        session, tmp_pix_buf, CMTimeMake(0, 1000), kCMTimeInvalid, NULL, NULL,
+        ^(OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sampleBuffer) {
+          if (status != noErr) {
+            NSLog(@"Encode error: %d", (int)status);
+          } else {
+            CFDataRef frameExtradata = GetSampleBufferExtradata(sampleBuffer);
+            manager.extradata = CFDataCreateCopy(NULL, frameExtradata);
+          }
+        });
+    VTCompressionSessionCompleteFrames(session, kCMTimeIndefinite);
+  }
+  // The dummy frame we just encoded will have been made a keyframe, so the next frame (which will
+  // be our first "real" frame) is not guaranteed to be a keyframe. To ensure that it is anyway, set
+  // our `force_keyframe` flag now to request the next frame be encoded as a keyframe.
+  manager.force_keyframe = true;
+
+  if (manager.extradata == NULL) {
+    NSLog(@"failed to retrieve extradata");
+    return NULL;
+  }
+
+  *extradataPtrOut = CFDataGetBytePtr(manager.extradata);
+  *extradataLenOut = CFDataGetLength(manager.extradata);
+
   manager.userdata = userdata;
   manager.config = *config;
   manager.session = session;
@@ -118,32 +162,34 @@ void encoderManagerFrame(void *ptr, CVPixelBufferRef pixelBuffer,
                          UInt64 pts_ms) {
   EncoderManager *manager = (__bridge EncoderManager *)ptr;
 
-  VTEncodeInfoFlags flags;
-  OSStatus status = VTCompressionSessionEncodeFrame(
+  CFDictionaryRef frameProperties = NULL; // NULL = defaults
+  if (manager.force_keyframe) {
+    manager.force_keyframe = false;
+    const void *keys[1] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
+    const void *values[1] = {kCFBooleanTrue};
+    frameProperties = CFDictionaryCreate(NULL, keys, values, 1, NULL, NULL);
+  }
+  OSStatus status = VTCompressionSessionEncodeFrameWithOutputHandler(
       manager.session, pixelBuffer, CMTimeMake(pts_ms, 1000),
-      CMTimeMake(1, manager.config.fps),
-      NULL, // frameProperties (nil = defaults)
-      NULL, // sourceFrameRefCon
-      &flags);
+      CMTimeMake(1, manager.config.fps), frameProperties,
+      NULL,  // infoFlagsOut
+      ^(OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sampleBuffer) {
+        if (status != noErr) {
+          NSLog(@"Encode error: %d", (int)status);
+        } else {
+          ProcessEncodedFrame(sampleBuffer, manager.userdata);
+        }
+      });
 
   if (status != noErr) {
     NSLog(@"VTCompressionSessionEncodeFrame failed: %d", (int)status);
   }
 }
 
-static void EncodedFrameCallback(void *outputCallbackRefCon,
-                                 void *sourceFrameRefCon, OSStatus status,
-                                 VTEncodeInfoFlags infoFlags,
-                                 CMSampleBufferRef sampleBuffer) {
-  EncoderManager *manager = (__bridge EncoderManager *)outputCallbackRefCon;
+static void ProcessEncodedFrame(CMSampleBufferRef sampleBuffer, void *userdata) {
+  if (!sampleBuffer) return;
 
-  if (status != noErr || !sampleBuffer) {
-    NSLog(@"Encode error: %d", (int)status);
-    return;
-  }
-
-  BOOL isKeyFrame = NO;
-  NSData *extradata = NULL;
+  bool keyframe = false;
 
   CFArrayRef attachments =
       CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
@@ -151,8 +197,7 @@ static void EncodedFrameCallback(void *outputCallbackRefCon,
     CFDictionaryRef attachment = CFArrayGetValueAtIndex(attachments, 0);
     CFBooleanRef notSync =
         CFDictionaryGetValue(attachment, kCMSampleAttachmentKey_NotSync);
-    isKeyFrame = (notSync == NULL || !CFBooleanGetValue(notSync));
-    extradata = GetExtraData(sampleBuffer);
+    keyframe = (notSync == NULL || !CFBooleanGetValue(notSync));
   }
 
   CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
@@ -160,39 +205,25 @@ static void EncodedFrameCallback(void *outputCallbackRefCon,
   char *dataPointer = NULL;
   CMBlockBufferGetDataPointer(block, 0, NULL, &totalLength, &dataPointer);
 
-  // NSLog(@"%@ frame encoded, size: %zu bytes", isKeyFrame ? @" Key" : @"
-  // Delta", totalLength);
-
   CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
   UInt64 pts_ms = pts.value * 1000 / pts.timescale;
-  if (isKeyFrame) {
-    aweboProcessEncodedFrame(manager.userdata, dataPointer, totalLength,
-                             extradata.bytes, extradata.length, pts_ms);
-  } else {
-    aweboProcessEncodedFrame(manager.userdata, dataPointer, totalLength, NULL,
-                             0, pts_ms);
-  }
+  aweboProcessEncodedFrame(userdata, dataPointer, totalLength, pts_ms, keyframe);
 }
 
-static NSData *GetExtraData(CMSampleBufferRef sampleBuffer) {
+static CFDataRef GetSampleBufferExtradata(CMSampleBufferRef sampleBuffer) {
+  if (!sampleBuffer) return NULL;
+
   CMFormatDescriptionRef format =
       CMSampleBufferGetFormatDescription(sampleBuffer);
 
-  if (!format)
-    return nil;
+  if (!format) return NULL;
 
   CFDictionaryRef atoms = CMFormatDescriptionGetExtension(
       format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
 
-  if (!atoms)
-    return nil;
+  if (!atoms) return NULL;
 
-  CFDataRef avcC = CFDictionaryGetValue(atoms, CFSTR("avcC"));
-
-  if (!avcC)
-    return nil;
-
-  return [(__bridge NSData *)avcC copy];
+  return CFDictionaryGetValue(atoms, CFSTR("avcC"));
 }
 
 void encoderManagerDumpCodecs(void) {

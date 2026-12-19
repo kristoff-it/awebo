@@ -69,12 +69,18 @@ pub fn discoverDevicesAndListen(wc: *WebcamCapture, core: *Core) void {
     };
 }
 
-pub fn startCapture(wc: *WebcamCapture, core: *Core) !proto.media.Format {
+pub fn startCapture(wc: *WebcamCapture, core: *Core) !struct {
+    format: proto.media.Format,
+    extradata: []const u8,
+} {
     const device = if (wc.selected) |s| wc.devices.getPtr(s) else null;
     const config: proto.media.Config = .{ .fps = 30, .width = 1280, .height = 720 };
-    const codec = try wc.vc.start(config);
+    const codec_config = try wc.vc.start(config);
     try wc.os.startCapture(core, device, &wc.vc);
-    return .{ .config = config, .codec = codec };
+    return .{
+        .format = .{ .config = config, .codec = codec_config.codec },
+        .extradata = codec_config.extradata,
+    };
 }
 
 pub fn stopCapture(wc: *WebcamCapture, core: *Core) void {

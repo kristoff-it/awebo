@@ -54,7 +54,12 @@ frame_indices: std.atomic.Value(packed struct(u8) {
 
 const FrameIndex = enum(u2) { none = 3, _ };
 
-pub fn create(core: *Core, profile: enum { screen, camera }, format: proto.media.Format) !*video.Stream {
+pub fn create(
+    core: *Core,
+    profile: enum { screen, camera },
+    format: proto.media.Format,
+    extradata: []const u8,
+) !*video.Stream {
     const vs = try core.gpa.create(video.Stream);
     errdefer core.gpa.destroy(vs);
 
@@ -78,7 +83,7 @@ pub fn create(core: *Core, profile: enum { screen, camera }, format: proto.media
     });
     errdefer vs.packet_buffer.deinit(core.gpa);
 
-    vs.decoder = try .init(vs.format.config, .fromProtoCodec(vs.format.codec));
+    vs.decoder = try .init(vs.format.config, .fromProtoCodec(vs.format.codec), extradata);
     errdefer vs.decoder.deinit();
 
     var frame0: video.Decoder.Frame = try .create();
@@ -159,10 +164,6 @@ fn videoThread(vs: *video.Stream) void {
             // clean exit
             log.debug("video thread exited cleanly", .{});
         },
-        else => {
-            log.err("video thread exited with error {t}", .{err});
-            if (@errorReturnTrace()) |et| std.debug.dumpErrorReturnTrace(et);
-        },
     };
 }
 fn videoThreadFallible(vs: *video.Stream) !void {
@@ -201,11 +202,7 @@ fn videoThreadFallible(vs: *video.Stream) !void {
             continue;
         }
 
-        const delta_ms: u32 = vs.decodeFrame(packet.payload, packet.keyframe) catch |err| switch (err) {
-            error.OutOfMemory,
-            error.NoSuitableCodec,
-            => |e| return e,
-
+        const delta_ms: u32 = vs.decodeFrame(packet.payload) catch |err| switch (err) {
             error.SendPacketFailed,
             error.ReceiveFrameFailed,
             error.NeedMoreData,
@@ -248,20 +245,9 @@ fn videoThreadFallible(vs: *video.Stream) !void {
         try Io.Timeout.sleep(.{ .deadline = frame_pts.withClock(.awake) }, io);
     }
 }
-fn decodeFrame(vs: *video.Stream, framed_data: []const u8, keyframe: bool) !u32 {
+fn decodeFrame(vs: *video.Stream, framed_data: []const u8) !u32 {
     const delta: u32 = proto.media.read.int(u32, framed_data[0..@sizeOf(u32)]);
-    const extradata_size = proto.media.read.int(u16, framed_data[@sizeOf(u32)..][0..@sizeOf(u16)]);
-    const extradata = framed_data[@sizeOf(u32) + @sizeOf(u16) ..][0..extradata_size];
-    const data = framed_data[@sizeOf(u32) + @sizeOf(u16) + extradata_size ..];
-
-    if (!keyframe) {
-        assert(extradata.len == 0);
-    }
-
-    // std.log.debug("keyframe: {} extradata_size: {}", .{ keyframe, extradata_size });
-    // if (extradata_size > 0) std.log.debug("decoding frame - extradata: [{x}]", .{
-    //     framed_data[@sizeOf(u32) + @sizeOf(u16) ..][0..extradata_size],
-    // });
+    const data = framed_data[@sizeOf(u32)..];
 
     var prev_frame_indices = vs.frame_indices.load(.acquire);
     const frame_index: FrameIndex = frame: {
@@ -273,7 +259,7 @@ fn decodeFrame(vs: *video.Stream, framed_data: []const u8, keyframe: bool) !u32 
         unreachable; // i'm no mathematician but i don't think `{front,latest}` can be a superset of `{0,1,2}`
     };
 
-    try vs.decoder.decodeFrame(&vs.frames[@backingInt(frame_index)], data, extradata);
+    try vs.decoder.decodeFrame(&vs.frames[@backingInt(frame_index)], data);
 
     // Make the frame available by updating `frame_indices.latest`
     while (vs.frame_indices.cmpxchgWeak(prev_frame_indices, .{

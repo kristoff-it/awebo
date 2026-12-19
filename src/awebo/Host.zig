@@ -142,8 +142,16 @@ pub fn computeDelta(
             .muted = if (state) |s| s.muted else false,
             .muted_server = if (state) |s| s.muted_server else false,
             .deafened = if (state) |s| s.deafened else false,
-            .sharing_screen = if (state) |s| s.share.screen else null,
-            .sharing_camera = if (state) |s| s.share.camera else null,
+            .sharing_screen = format: {
+                const s = state orelse break :format null;
+                const share = s.share.get(.screen) orelse break :format null;
+                break :format share.format;
+            },
+            .sharing_camera = format: {
+                const s = state orelse break :format null;
+                const share = s.share.get(.camera) orelse break :format null;
+                break :format share.format;
+            },
         });
         if (state) |s| {
             try stream_viewers.ensureUnusedCapacity(arena, s.watching.count());

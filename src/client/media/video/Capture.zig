@@ -19,6 +19,11 @@ const Encoder = switch (builtin.target.os.tag) {
     else => @import("Capture/FfmpegEncoder.zig"),
 };
 
+pub const EncoderConfig = struct {
+    codec: proto.media.Format.Codec,
+    extradata: []const u8,
+};
+
 pub const Kind = enum {
     camera,
     screen,
@@ -49,7 +54,7 @@ pub fn start(vc: *VideoCapture, config: proto.media.Config) error{
     OutOfMemory,
     NoSuitableCodec,
     EncoderInitFail,
-}!proto.media.Format.Codec {
+}!EncoderConfig {
     assert(vc.active == null);
 
     vc.active = .{
@@ -164,8 +169,7 @@ pub fn encodeFrame(vc: *VideoCapture, pts_ms: u64) void {
 pub fn processEncodedFrame(
     vc: *VideoCapture,
     frame_data: []const u8,
-    /// non-empty iff this is a keyframe
-    frame_extradata: []const u8,
+    keyframe: bool,
     pts_ms: u64,
 ) void {
     const media = proto.media;
@@ -177,7 +181,7 @@ pub fn processEncodedFrame(
         const keyframe_pts_ms = vc.active.?.last_keyframe_ms orelse break :delta 0;
         break :delta @intCast(pts_ms - keyframe_pts_ms);
     };
-    if (frame_extradata.len > 0) { // keyframe
+    if (keyframe) {
         vc.active.?.last_keyframe_ms = pts_ms;
     }
 
@@ -185,15 +189,13 @@ pub fn processEncodedFrame(
     const video_size = @sizeOf(media.Video);
     const framing_size: u16 = header_size + video_size;
     const delta_size = @sizeOf(@TypeOf(delta));
-    const extradata_size_size = @sizeOf(u16);
     const full_chunk_data = 1280 - framing_size;
-    const total_size = delta_size + extradata_size_size + frame_extradata.len + frame_data.len;
+    const total_size = delta_size + frame_data.len;
     const last_chunk_data: u16 = switch (total_size % full_chunk_data) {
         0 => full_chunk_data,
         else => |n| @intCast(n),
     };
     const total_chunks = std.math.divCeil(usize, total_size, full_chunk_data) catch unreachable;
-    const keyframe = frame_extradata.len > 0;
 
     {
         const packet_buf = (vc.packets.beginWrite(gpa, .{
@@ -209,11 +211,10 @@ pub fn processEncodedFrame(
 
         vc.active.?.sequence += 1;
 
-        // std.log.debug("packet {} total size {} framed size {} extradata: [{x}]", .{
+        // std.log.debug("packet {} total size {} framed size {}", .{
         //     vc.active.?.sequence,
         //     total_size,
         //     (total_chunks * framing_size) + total_size,
-        //     frame_extradata,
         // });
 
         const header: media.Header = .{
@@ -235,10 +236,6 @@ pub fn processEncodedFrame(
             if (chunk_index == 0) {
                 media.write.int(u32, chunk[offset_in_chunk..][0..delta_size], delta);
                 offset_in_chunk += delta_size;
-                media.write.int(u16, chunk[offset_in_chunk..][0..extradata_size_size], @intCast(frame_extradata.len));
-                offset_in_chunk += extradata_size_size;
-                @memcpy(chunk[offset_in_chunk..][0..frame_extradata.len], frame_extradata);
-                offset_in_chunk += @intCast(frame_extradata.len);
             }
             const chunk_data_len = chunk.len - offset_in_chunk;
             @memcpy(chunk[offset_in_chunk..], frame_data[offset..][0..chunk_data_len]);

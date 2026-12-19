@@ -21,6 +21,12 @@ pub const StreamKind = enum(u2) {
     pub const Video = enum(u1) {
         camera,
         screen,
+        pub fn toStreamKind(vsk: StreamKind.Video) StreamKind {
+            return switch (vsk) {
+                .camera => .camera,
+                .screen => .screen,
+            };
+        }
     };
 };
 

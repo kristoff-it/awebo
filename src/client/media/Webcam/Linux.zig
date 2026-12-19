@@ -206,7 +206,7 @@ fn captureThreadFallible(
             .width = @intCast(src.width),
             .height = @intCast(src.height),
             .fps = @intCast(src.fps),
-        }, .mjpeg) catch |err| switch (err) {
+        }, .mjpeg, &.{}) catch |err| switch (err) {
             else => |e| return e,
             error.NoSuitableCodec => return error.Failed,
         };
@@ -487,7 +487,7 @@ fn captureThreadFallible(
             } } },
             c.V4L2_PIX_FMT_MJPEG => image: {
                 const data = b.bytes.ptr[0..buffer_info.length];
-                decoder.decodeFrame(&decoder_frame, data, &.{}) catch |err| {
+                decoder.decodeFrame(&decoder_frame, data) catch |err| {
                     log.err("failed to decode frame: {t}", .{err});
                     continue;
                 };

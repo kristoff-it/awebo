@@ -540,7 +540,7 @@ fn processUdpPacket(
         },
         .screen => {
             const sender_state = room.get(sender).?;
-            if (sender_state.share.screen == null) {
+            if (sender_state.share.get(.screen) == null) {
                 server_log.debug(
                     "client without screen sharing session is sending media packets, ignoring",
                     .{},
@@ -559,7 +559,7 @@ fn processUdpPacket(
         },
         .camera => {
             const sender_state = room.get(sender).?;
-            if (sender_state.share.camera == null) {
+            if (sender_state.share.get(.camera) == null) {
                 server_log.debug(
                     "client without camera sharing session is sending media packets, ignoring",
                     .{},
@@ -984,7 +984,7 @@ const Client = struct {
                 .muted_server = false,
                 .deafened = cmd.deafened,
                 .watching = .empty,
-                .share = .{ .screen = null, .camera = null },
+                .share = .initFill(null),
             });
         }
 
@@ -1091,24 +1091,16 @@ const Client = struct {
                 return;
             };
 
-            switch (cmd.kind) {
-                .screen => {
-                    if (caller_state.share.screen != null) {
-                        // Client is in a corrupted state.
-                        client.deinit(io, gpa, state);
-                        return;
-                    }
-                    caller_state.share.screen = cmd.format;
-                },
-                .camera => {
-                    if (caller_state.share.camera != null) {
-                        // Client is in a corrupted state.
-                        client.deinit(io, gpa, state);
-                        return;
-                    }
-                    caller_state.share.camera = cmd.format;
-                },
+            const share_ptr = caller_state.share.getPtr(cmd.kind);
+            if (share_ptr.* != null) {
+                // Client tried to start a share which is already active.
+                client.deinit(io, gpa, state);
+                return;
             }
+            share_ptr.* = .{
+                .format = cmd.format,
+                .extradata = try gpa.dupe(u8, cmd.extradata),
+            };
 
             state.tcpBroadcast(io, gpa, &.{.{ .callers_update = .{
                 .id = client.authenticated.?,
@@ -1163,94 +1155,65 @@ const Client = struct {
                 return;
             };
 
-            switch (cmd.stream.kind) {
+            const video_kind: proto.media.StreamKind.Video = switch (cmd.stream.kind) {
                 .voice, .reserved => {
                     // Invalid values, client is in a corrupted state.
                     client.deinit(io, gpa, state);
                     return;
                 },
-                .camera => {
-                    switch (cmd.action) {
-                        .join => {
-                            if (caller_state.watching.contains(cmd.stream)) {
-                                log.debug("client trying to join a stream that it's already watching'", .{});
-                                client.deinit(io, gpa, state);
-                                return;
-                            }
+                .screen => .screen,
+                .camera => .camera,
+            };
 
-                            const streamer_client = state.clients.tcp_index.get(cmd.stream.client_id) orelse {
-                                log.debug("client trying to join a stream of a disconnected user", .{});
-                                return;
-                            };
+            const streamer_client = state.clients.tcp_index.get(cmd.stream.client_id) orelse {
+                log.debug("client trying to join/leave a stream of a disconnected user", .{});
+                return;
+            };
 
-                            const streamer_state = room.getPtr(streamer_client) orelse {
-                                log.debug("client tried to watch a stream for a user that is not in the call", .{});
-                                return;
-                            };
+            const streamer_state = room.getPtr(streamer_client) orelse {
+                log.debug("client tried to join/leave a stream for a user that is not in the call", .{});
+                return;
+            };
 
-                            if (streamer_state.share.camera == null) {
-                                log.debug("client tried to watch a stream that doesn't exist'", .{});
-                                return;
-                            }
+            const share = streamer_state.share.get(video_kind) orelse {
+                log.debug("client tried to join/leave a stream that doesn't exist'", .{});
+                return;
+            };
 
-                            try caller_state.watching.put(gpa, cmd.stream, {});
-                        },
-                        .leave => {
-                            if (!caller_state.watching.contains(cmd.stream)) {
-                                log.debug("client trying to leave a stream that it's not watching'", .{});
-                                client.deinit(io, gpa, state);
-                                return;
-                            }
-
-                            const streamer_client = state.clients.tcp_index.get(cmd.stream.client_id) orelse {
-                                log.debug("client trying to leave a stream of a disconnected user", .{});
-                                return;
-                            };
-
-                            const streamer_state = room.getPtr(streamer_client) orelse {
-                                log.debug("client tried to leave a stream for a user that is not in the call", .{});
-                                return;
-                            };
-
-                            if (streamer_state.share.screen == null) {
-                                log.debug("client tried to leave a stream that doesn't exist'", .{});
-                                return;
-                            }
-
-                            assert(caller_state.watching.swapRemove(cmd.stream));
-                        },
+            switch (cmd.action) {
+                .join => {
+                    if (caller_state.watching.contains(cmd.stream)) {
+                        log.debug("client trying to join a stream that it's already watching'", .{});
+                        client.deinit(io, gpa, state);
+                        return;
                     }
+                    try caller_state.watching.put(gpa, cmd.stream, {});
+                    try client.queueTcpPackets(io, gpa, &.{.{ .callers_update = .{
+                        .id = client.authenticated.?,
+                        .action = .{ .share_self_start_watching = .{
+                            .stream_id = cmd.stream,
+                            .format = share.format,
+                            .extradata = share.extradata,
+                        } },
+                    } }});
+                    state.tcpBroadcastExcluding(io, gpa, client.authenticated.?, &.{.{ .callers_update = .{
+                        .id = client.authenticated.?,
+                        .action = .{ .share_start_watching = cmd.stream },
+                    } }});
                 },
-                .screen => {
-                    switch (cmd.action) {
-                        .join => {
-                            if (caller_state.watching.contains(cmd.stream)) {
-                                log.debug("client trying to join a stream that it's already watching'", .{});
-                                client.deinit(io, gpa, state);
-                                return;
-                            }
-
-                            try caller_state.watching.put(gpa, cmd.stream, {});
-                        },
-                        .leave => {
-                            if (!caller_state.watching.contains(cmd.stream)) {
-                                log.debug("client trying to leave a stream that it's not watching'", .{});
-                                client.deinit(io, gpa, state);
-                                return;
-                            }
-
-                            assert(caller_state.watching.swapRemove(cmd.stream));
-                        },
+                .leave => {
+                    if (!caller_state.watching.contains(cmd.stream)) {
+                        log.debug("client trying to leave a stream that it's not watching'", .{});
+                        client.deinit(io, gpa, state);
+                        return;
                     }
+                    assert(caller_state.watching.swapRemove(cmd.stream));
+                    state.tcpBroadcast(io, gpa, &.{.{ .callers_update = .{
+                        .id = client.authenticated.?,
+                        .action = .{ .share_stop_watching = cmd.stream },
+                    } }});
                 },
             }
-            state.tcpBroadcast(io, gpa, &.{.{ .callers_update = .{
-                .id = client.authenticated.?,
-                .action = switch (cmd.action) {
-                    .join => .{ .share_start_watching = cmd.stream },
-                    .leave => .{ .share_stop_watching = cmd.stream },
-                },
-            } }});
         }
     }
 
@@ -1294,27 +1257,17 @@ const Client = struct {
                 return;
             };
 
-            switch (cmd.kind) {
-                .screen => {
-                    if (caller_state.share.screen == null) return; // noop
-                    caller_state.share.screen = null;
-                    for (room.values()) |*viewer_state| {
-                        _ = viewer_state.watching.swapRemove(.{
-                            .client_id = client.authenticated.?,
-                            .kind = .screen,
-                        });
-                    }
-                },
-                .camera => {
-                    if (caller_state.share.camera == null) return; // noop
-                    caller_state.share.camera = null;
-                    for (room.values()) |*viewer_state| {
-                        _ = viewer_state.watching.swapRemove(.{
-                            .client_id = client.authenticated.?,
-                            .kind = .camera,
-                        });
-                    }
-                },
+            {
+                const share_ptr = caller_state.share.getPtr(cmd.kind);
+                const old_share = share_ptr.* orelse return;
+                gpa.free(old_share.extradata);
+                share_ptr.* = null;
+            }
+            for (room.values()) |*viewer_state| {
+                _ = viewer_state.watching.swapRemove(.{
+                    .client_id = client.authenticated.?,
+                    .kind = cmd.kind.toStreamKind(),
+                });
             }
 
             state.tcpBroadcast(io, gpa, &.{.{ .callers_update = .{
@@ -1634,10 +1587,10 @@ var ___state: struct {
                 muted_server: bool,
                 deafened: bool,
                 watching: std.array_hash_map.Auto(proto.media.StreamId, void),
-                share: struct {
-                    screen: ?proto.media.Format,
-                    camera: ?proto.media.Format,
-                },
+                share: std.enums.EnumArray(
+                    proto.media.StreamKind.Video,
+                    ?struct { format: proto.media.Format, extradata: []const u8 },
+                ),
             }),
         ) = .{},
 
@@ -1793,6 +1746,10 @@ var ___state: struct {
         {
             var kv = room.fetchSwapRemove(client).?;
             kv.value.watching.deinit(gpa);
+            for (&kv.value.share.values) |*maybe_share| {
+                const share = &(maybe_share.* orelse continue);
+                gpa.free(share.extradata);
+            }
             for (room.values()) |*cs| {
                 _ = cs.watching.swapRemove(.{
                     .client_id = client.authenticated.?,
@@ -1825,6 +1782,16 @@ var ___state: struct {
     }
 
     fn tcpBroadcast(state: *State, io: Io, gpa: Allocator, packets: []const proto.server.Packet) void {
+        return tcpBroadcastExcluding(state, io, gpa, null, packets);
+    }
+
+    fn tcpBroadcastExcluding(
+        state: *State,
+        io: Io,
+        gpa: Allocator,
+        maybe_exclude_client: ?proto.client.Id,
+        packets: []const proto.server.Packet,
+    ) void {
         const count = state.clients.tcp_index.count();
         if (count == 0) return;
 
@@ -1844,6 +1811,12 @@ var ___state: struct {
             maybe_cur = cur.next;
             i += 1;
         }) {
+            const skip: bool = skip: {
+                const exclude_client = maybe_exclude_client orelse break :skip false;
+                const client_id = cur.authenticated orelse break :skip false;
+                break :skip client_id == exclude_client;
+            };
+            if (skip) continue;
             const duped = gpa.dupe(u8, aw.written()) catch |err| switch (err) {
                 error.OutOfMemory => oom(),
             };

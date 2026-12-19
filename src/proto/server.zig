@@ -195,6 +195,16 @@ pub const CallersUpdate = struct {
         share_end: proto.media.StreamKind.Video,
         share_start_watching: proto.media.StreamId,
         share_stop_watching: proto.media.StreamId,
+        /// Like `share_start_watching`, except `id` is the client being sent this message, so this
+        /// packet is an acknowledgement of their request.
+        share_self_start_watching: struct {
+            stream_id: proto.media.StreamId,
+            format: proto.media.Format,
+            extradata: []const u8,
+            pub const proto_slice_lens = .{
+                .extradata = u32,
+            };
+        },
     },
 };
 

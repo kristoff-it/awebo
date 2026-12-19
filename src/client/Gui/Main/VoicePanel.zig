@@ -104,7 +104,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         for (
             @as([2]?proto.media.Format, .{ caller.sharing_screen, caller.sharing_camera }),
             @as([2]?*Core.video.Stream, .{ ac_caller.screen, ac_caller.camera }),
-            @as([2]proto.media.StreamKind, .{ .screen, .camera }),
+            @as([2]proto.media.StreamKind.Video, .{ .screen, .camera }),
         ) |maybe_format, maybe_stream, kind| {
             const format = maybe_format orelse {
                 std.debug.assert(maybe_stream == null);
@@ -121,7 +121,6 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
 
                 const user_display = h.getUserDisplay(caller.client_id.user_id).?;
                 switch (kind) {
-                    else => unreachable,
                     .screen => {
                         dvui.label(@src(), "{s} screenshare ({}x{}@{}, {t})", .{
                             user_display.name,
@@ -143,7 +142,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                 }
 
                 if (dvui.button(@src(), "Watch", .{}, .{ .id_extra = (caller.client_id.toInt() << 1) + @backingInt(kind) })) {
-                    try ac.shareSessionJoin(core, caller.client_id, kind, format);
+                    try ac.shareSessionJoin(core, caller.client_id, kind);
                 }
 
                 continue;
@@ -254,15 +253,12 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         for (
             @as([2]?proto.media.Format, .{ caller.sharing_screen, caller.sharing_camera }),
             @as([2]?*Core.video.Stream, .{ ac_caller.screen, ac_caller.camera }),
-            @as([2]proto.media.StreamKind, .{ .screen, .camera }),
+            @as([2]proto.media.StreamKind.Video, .{ .screen, .camera }),
         ) |maybe_format, maybe_stream, kind| {
             const stream = maybe_stream orelse continue;
             const format = maybe_format.?;
 
             const maybe_tex: ?*dvui.Texture = tex: {
-                if (stream.decoder.ctx == null) {
-                    break :tex null;
-                }
                 const ui = stream.ui_data orelse {
                     std.log.debug("no texture yet", .{});
                     break :tex null;

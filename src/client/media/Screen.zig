@@ -54,15 +54,21 @@ pub fn startCapture(
     core: *Core,
     config: proto.media.Config,
     display_index: ?u32,
-) !proto.media.Format {
-    const codec = try sc.vc.start(config);
+) !struct {
+    format: proto.media.Format,
+    extradata: []const u8,
+} {
+    const codec_config = try sc.vc.start(config);
     if (supports_os_picker) {
         assert(display_index == null);
         sc.os.startCapture(core, &sc.vc);
     } else {
         sc.os.startCapture(core, &sc.vc, display_index.?);
     }
-    return .{ .config = config, .codec = codec };
+    return .{
+        .format = .{ .config = config, .codec = codec_config.codec },
+        .extradata = codec_config.extradata,
+    };
 }
 
 pub fn stopCapture(sc: *ScreenCapture, core: *Core) void {

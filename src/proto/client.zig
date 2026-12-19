@@ -138,6 +138,10 @@ pub const CallShareBegin = struct {
     origin: OriginId,
     kind: proto.media.StreamKind.Video,
     format: proto.media.Format,
+    extradata: []const u8,
+    pub const proto_slice_lens = .{
+        .extradata = u32,
+    };
 };
 
 pub const CallShareEnd = struct {

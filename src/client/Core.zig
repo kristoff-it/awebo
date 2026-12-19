@@ -528,7 +528,11 @@ fn callersUpdate(core: *Core, host_id: Host.Id, cu: proto.server.CallersUpdate) 
 
     if (core.active_call) |*ac| {
         if (ac.host_id == host_id) {
-            ac.callersUpdate(core, cu);
+            ac.callersUpdate(core, cu) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => @panic("concurrency unavailable"),
+                error.OutOfMemory => @panic("OOM"),
+                error.NoSuitableCodec => @panic("no suitable codec for stream"),
+            };
         }
     }
 
@@ -562,6 +566,12 @@ fn callersUpdate(core: *Core, host_id: Host.Id, cu: proto.server.CallersUpdate) 
         .share_start_watching => |stream| h.startWatchingStream(core.gpa, .{
             .viewer = cu.id,
             .stream = stream,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => oom(),
+        },
+        .share_self_start_watching => |start| h.startWatchingStream(core.gpa, .{
+            .viewer = cu.id,
+            .stream = start.stream_id,
         }) catch |err| switch (err) {
             error.OutOfMemory => oom(),
         },
@@ -733,14 +743,15 @@ pub const ActiveCall = struct {
         display_index: ?u32,
     ) !void {
         assert(ac.screen == .off);
-        const format = try core.screen_capture.startCapture(core, config, display_index);
+        const stream_info = try core.screen_capture.startCapture(core, config, display_index);
 
         const host = core.getHost(ac.host_id).?;
 
         try core.sendToHost(host, .{ .call_share_begin = .{
             .origin = now(core),
-            .format = format,
             .kind = .screen,
+            .format = stream_info.format,
+            .extradata = stream_info.extradata,
         } });
 
         ac.screen = .requesting_permission;
@@ -774,13 +785,14 @@ pub const ActiveCall = struct {
 
     pub fn cameraShareBegin(ac: *ActiveCall, core: *Core) !void {
         assert(ac.camera == .off);
-        const format = try core.webcam_capture.startCapture(core);
+        const stream_info = try core.webcam_capture.startCapture(core);
 
         const host = core.getHost(ac.host_id).?;
         try core.sendToHost(host, .{ .call_share_begin = .{
             .origin = now(core),
-            .format = format,
             .kind = .camera,
+            .format = stream_info.format,
+            .extradata = stream_info.extradata,
         } });
         ac.camera = .requesting_permission;
     }
@@ -815,27 +827,13 @@ pub const ActiveCall = struct {
         ac: *ActiveCall,
         core: *Core,
         id: proto.client.Id,
-        kind: proto.media.StreamKind,
-        format: proto.media.Format,
+        kind: proto.media.StreamKind.Video,
     ) !void {
-        const streamer = ac.callers.getPtr(id).?;
-
-        switch (kind) {
-            else => unreachable,
-            .screen => {
-                assert(streamer.screen == null);
-                streamer.screen = try .create(core, .screen, format);
-            },
-            .camera => {
-                assert(streamer.camera == null);
-                streamer.camera = try .create(core, .camera, format);
-            },
-        }
-
+        assert(ac.callers.contains(id));
         const host = core.getHost(ac.host_id).?;
         try core.sendToHost(host, .{ .call_share_watch = .{
             .origin = now(core),
-            .stream = .{ .client_id = id, .kind = kind },
+            .stream = .{ .client_id = id, .kind = kind.toStreamKind() },
             .action = .join,
         } });
     }
@@ -844,11 +842,10 @@ pub const ActiveCall = struct {
         ac: *ActiveCall,
         core: *Core,
         id: proto.client.Id,
-        kind: proto.media.StreamKind,
+        kind: proto.media.StreamKind.Video,
     ) !void {
         const caller = ac.callers.getPtr(id).?;
         switch (kind) {
-            else => unreachable,
             .screen => {
                 caller.screen.?.destroy(core.gpa);
                 caller.screen = null;
@@ -861,7 +858,7 @@ pub const ActiveCall = struct {
         const host = core.getHost(ac.host_id).?;
         try core.sendToHost(host, .{ .call_share_watch = .{
             .origin = now(core),
-            .stream = .{ .client_id = id, .kind = kind },
+            .stream = .{ .client_id = id, .kind = kind.toStreamKind() },
             .action = .leave,
         } });
     }
@@ -870,7 +867,7 @@ pub const ActiveCall = struct {
         ac: *ActiveCall,
         core: *Core,
         cu: proto.server.CallersUpdate,
-    ) void {
+    ) !void {
         const host = core.getHost(ac.host_id).?;
         switch (cu.action) {
             .join => {
@@ -917,6 +914,41 @@ pub const ActiveCall = struct {
             },
             .share_start_watching => {},
             .share_stop_watching => {},
+            .share_self_start_watching => |start_watching| {
+                const self_client_id: proto.client.Id = .{
+                    .user_id = host.self_user_id,
+                    .slot = host.connection.active.client_slot,
+                };
+                if (cu.id != self_client_id) {
+                    log.warn("server sent 'share_self_start_watching' packet for different client", .{});
+                    return;
+                }
+                const streamer = ac.callers.getPtr(start_watching.stream_id.client_id) orelse return;
+                switch (start_watching.stream_id.kind) {
+                    .voice, .reserved => |kind| {
+                        log.warn("server sent 'share_self_start_watching' packet with invalid stream kind '{t}'", .{kind});
+                        return;
+                    },
+                    .screen => {
+                        assert(streamer.screen == null);
+                        streamer.screen = try .create(
+                            core,
+                            .screen,
+                            start_watching.format,
+                            start_watching.extradata,
+                        );
+                    },
+                    .camera => {
+                        assert(streamer.camera == null);
+                        streamer.camera = try .create(
+                            core,
+                            .camera,
+                            start_watching.format,
+                            start_watching.extradata,
+                        );
+                    },
+                }
+            },
         }
     }
 

@@ -8,8 +8,10 @@ pub fn init(
     vc: *video.Capture,
     config: proto.media.Config,
     color_repr: video.ColorRepr,
-) error{EncoderInitFail}!proto.media.Format.Codec {
+) error{EncoderInitFail}!video.Capture.EncoderConfig {
     var codec: c.CMVideoCodecType = undefined;
+    var extradata_ptr: [*]const u8 = undefined;
+    var extradata_len: u32 = undefined;
     const manager = Manager.init(encoder, &.{
         .width = config.width,
         .height = config.height,
@@ -26,7 +28,7 @@ pub fn init(
                 else => @panic("requested unimplemented non-BT.601 YUV color repr from VideoToolbox encoder"),
             },
         },
-    }, &codec) orelse {
+    }, &codec, &extradata_ptr, &extradata_len) orelse {
         return error.EncoderInitFail;
     };
     errdefer manager.deinit();
@@ -36,10 +38,13 @@ pub fn init(
         .manager = manager,
     };
 
-    return switch (codec) {
-        c.kCMVideoCodecType_H264 => .h264,
-        c.kCMVideoCodecType_HEVC => .hevc,
-        else => std.debug.panic("unhandled codec from videotoolbox encoder: {d}", .{codec}),
+    return .{
+        .codec = switch (codec) {
+            c.kCMVideoCodecType_H264 => .h264,
+            c.kCMVideoCodecType_HEVC => .hevc,
+            else => std.debug.panic("unhandled codec from videotoolbox encoder: {d}", .{codec}),
+        },
+        .extradata = extradata_ptr[0..extradata_len],
     };
 }
 
@@ -70,7 +75,7 @@ const Manager = opaque {
         },
     };
 
-    extern fn encoderManagerInit(*Encoder, *const Config, *c.CMVideoCodecType) ?*Manager;
+    extern fn encoderManagerInit(*Encoder, *const Config, *c.CMVideoCodecType, *[*]const u8, *u32) ?*Manager;
     const init = encoderManagerInit;
 
     extern fn encoderManagerDeinit(*Manager) void;
@@ -84,13 +89,11 @@ export fn aweboProcessEncodedFrame(
     encoder: *Encoder,
     data_ptr: [*]const u8,
     data_len: u32,
-    extradata_ptr: [*]const u8,
-    extradata_len: u32,
     pts_ms: u64,
+    keyframe: bool,
 ) void {
     const data = data_ptr[0..data_len];
-    const extradata = extradata_ptr[0..extradata_len];
-    encoder.vc.processEncodedFrame(data, extradata, pts_ms);
+    encoder.vc.processEncodedFrame(data, keyframe, pts_ms);
 }
 
 const Core = @import("../../../Core.zig");
