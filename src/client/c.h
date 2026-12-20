@@ -8,17 +8,18 @@
 #define RANDOM_PREFIX speex
 #include "speex_resampler.h"
 
+#include <errno.h>
+
+#ifdef __APPLE__
+#include <CoreAudio/CoreAudio.h>
+#include <CoreMedia/CoreMedia.h>
+#else
 // ffmpeg
 #include "libavcodec/avcodec.h"
 #include "libavutil/avutil.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 #include "libswscale/swscale.h"
-#include <errno.h>
-
-#ifdef __APPLE__
-#include <CoreAudio/CoreAudio.h>
-#include <CoreMedia/CoreMedia.h>
 #endif
 
 #ifdef __linux__

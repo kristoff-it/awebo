@@ -301,22 +301,24 @@ pub fn setupGui(
     gui.root_module.addImport("miniaudio", miniaudio.module("miniaudio"));
     gui.root_module.addImport("c", t.mod);
 
-    if (b.systemIntegrationOption("ffmpeg", .{})) {
-        gui.root_module.linkSystemLibrary("avutil", .{ .needed = true });
-        gui.root_module.linkSystemLibrary("avcodec", .{ .needed = true });
-        if (target.result.os.tag == .linux) {
-            gui.root_module.linkSystemLibrary("swscale", .{ .needed = true });
-        }
-    } else {
-        const ffmpeg = b.dependency("ffmpeg", .{
-            .target = target,
-            .optimize = dep_optimize,
-        });
-        t.addIncludePath(ffmpeg.path("."));
-        gui.root_module.linkLibrary(ffmpeg.artifact("avutil"));
-        gui.root_module.linkLibrary(ffmpeg.artifact("avcodec"));
-        if (target.result.os.tag == .linux) {
-            gui.root_module.linkLibrary(ffmpeg.artifact("swscale"));
+    if (target.result.os.tag != .macos) {
+        if (b.systemIntegrationOption("ffmpeg", .{})) {
+            gui.root_module.linkSystemLibrary("avutil", .{ .needed = true });
+            gui.root_module.linkSystemLibrary("avcodec", .{ .needed = true });
+            if (target.result.os.tag == .linux) {
+                gui.root_module.linkSystemLibrary("swscale", .{ .needed = true });
+            }
+        } else {
+            const ffmpeg = b.dependency("ffmpeg", .{
+                .target = target,
+                .optimize = dep_optimize,
+            });
+            t.addIncludePath(ffmpeg.path("."));
+            gui.root_module.linkLibrary(ffmpeg.artifact("avutil"));
+            gui.root_module.linkLibrary(ffmpeg.artifact("avcodec"));
+            if (target.result.os.tag == .linux) {
+                gui.root_module.linkLibrary(ffmpeg.artifact("swscale"));
+            }
         }
     }
 
