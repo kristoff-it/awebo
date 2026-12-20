@@ -10,7 +10,10 @@ const awebo = @import("../../../awebo.zig");
 const proto = @import("../../../proto.zig");
 const Database = awebo.Database;
 const Query = Database.Query;
-const Host = awebo.Host;
+const Host = @import("../../Host.zig");
+const Message = @import("../../Message.zig");
+const Channel = @import("../../Channel.zig");
+const User = @import("../../User.zig");
 const cli = @import("../../../cli.zig");
 
 const server_log = std.log.scoped(.server);
@@ -867,7 +870,7 @@ const Client = struct {
         });
     }
 
-    fn bufferIndex(deque: *const std.Deque(awebo.Message), index: usize) usize {
+    fn bufferIndex(deque: *const std.Deque(Message), index: usize) usize {
         // This function is written in this way to avoid overflow and
         // expensive division.
         const head_len = deque.buffer.len - deque.head;
@@ -903,7 +906,7 @@ const Client = struct {
             .privacy = .private,
         });
 
-        const channel: awebo.Channel = .{
+        const channel: Channel = .{
             .id = channel_id,
             .update_uid = uid,
             .name = cc.name,
@@ -1031,7 +1034,7 @@ const Client = struct {
                 return;
             };
             const caller_state = room.getPtr(client) orelse {
-                log.debug("client sent an update while in a call but there was no corresponding awebo.Caller!", .{});
+                log.debug("client sent an update while in a call but there was no corresponding Caller!", .{});
                 return;
             };
 
@@ -1087,7 +1090,7 @@ const Client = struct {
             };
 
             const caller_state = room.getPtr(client) orelse {
-                log.debug("client sent a abegin share request while in a call but there was no corresponding awebo.Caller!", .{});
+                log.debug("client sent a abegin share request while in a call but there was no corresponding Caller!", .{});
                 return;
             };
 
@@ -1151,7 +1154,7 @@ const Client = struct {
             };
 
             const caller_state = room.getPtr(client) orelse {
-                log.debug("client sent a share watch request while in a call but there was no corresponding awebo.Caller!", .{});
+                log.debug("client sent a share watch request while in a call but there was no corresponding Caller!", .{});
                 return;
             };
 
@@ -1253,7 +1256,7 @@ const Client = struct {
             };
 
             const caller_state = room.getPtr(client) orelse {
-                log.debug("client sent a abegin share request while in a call but there was no corresponding awebo.Caller!", .{});
+                log.debug("client sent a abegin share request while in a call but there was no corresponding Caller!", .{});
                 return;
             };
 
@@ -1371,7 +1374,7 @@ const Client = struct {
             return;
         };
 
-        const new: awebo.Message = .{
+        const new: Message = .{
             .id = state.id.new(proto.message.Id),
             .origin = cms.origin,
             .created = .now(io, state.host.epoch),
@@ -1446,12 +1449,12 @@ const Client = struct {
             .older => try chatHistoryGetInner(io, gpa, chg, client, qs.select_chat_history.run(@src(), db, .{
                 .channel = chg.chat_channel,
                 .below_uid = @fromBackingInt(@backingInt(chg.from_uid) +| 1),
-                .limit = awebo.Message.Window.window_size,
+                .limit = Message.Window.window_size,
             })),
             .newer => try chatHistoryGetInner(io, gpa, chg, client, qs.select_chat_present.run(@src(), db, .{
                 .channel = chg.chat_channel,
                 .above_uid = @fromBackingInt(@backingInt(chg.from_uid) -| 1),
-                .limit = awebo.Message.Window.window_size,
+                .limit = Message.Window.window_size,
             })),
         }
     }
@@ -1633,10 +1636,10 @@ var ___state: struct {
             break :blk settings;
         };
 
-        const host: awebo.Host = host: {
+        const host: Host = host: {
             const users = blk: {
                 var rs = cqs.select_users.run(@src(), db, .{});
-                var users: awebo.Host.Users = .{};
+                var users: Host.Users = .{};
 
                 while (rs.next()) |r| {
                     try users.set(gpa, .{
@@ -1656,10 +1659,10 @@ var ___state: struct {
             const channels = blk: {
                 var rs = cqs.select_channels.run(@src(), db, .{});
 
-                var channels: awebo.Host.Channels = .{};
+                var channels: Host.Channels = .{};
                 while (rs.next()) |r| {
                     const kind = r.get(.kind);
-                    var channel: awebo.Channel = .{
+                    var channel: Channel = .{
                         .id = r.get(.id),
                         .name = try r.text(gpa, .name),
                         .update_uid = r.get(.update_uid),
@@ -1673,13 +1676,13 @@ var ___state: struct {
                     if (channel.kind == .chat) {
                         var msgs = cqs.select_channel_messages.run(@src(), db, .{
                             .channel = channel.id,
-                            .limit = awebo.Message.Window.window_size,
+                            .limit = Message.Window.window_size,
                         });
 
                         while (msgs.next()) |m| {
                             const m_kind = m.get(.kind);
                             assert(m_kind != .missing_messages_older and m_kind != .missing_messages_newer);
-                            const msg: awebo.Message = .{
+                            const msg: Message = .{
                                 .id = m.get(.uid),
                                 .origin = m.get(.origin),
                                 .created = m.get(.created),
@@ -1928,7 +1931,7 @@ fn getUserByLogin(
     gpa: Allocator,
     username: []const u8,
     password: []const u8,
-) error{ NotFound, Password }!awebo.User {
+) error{ NotFound, Password }!User {
     const maybe_pswd_row = qs.select_password.run(@src(), db, .{ .handle = username });
     const pswd_row = maybe_pswd_row orelse {
         std.crypto.pwhash.argon2.strVerify("bananarama123", password, .{ .allocator = gpa }, io) catch {};
@@ -1963,7 +1966,7 @@ fn getUserByLogin(
 }
 
 fn serverPermission(
-    user: *const awebo.User,
+    user: *const User,
     key: awebo.permissions.Server.Enum,
 ) bool {
     const user_id = user.id;

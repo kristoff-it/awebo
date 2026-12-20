@@ -10,7 +10,7 @@ kind: Kind,
 author: proto.user.Id,
 text: []const u8,
 
-pub const Kind = @import("../awebo.zig").Message.Kind;
+pub const Kind = @import("../awebo.zig").MessageKind;
 
 pub fn deinit(m: Message, gpa: std.mem.Allocator) void {
     gpa.free(m.text);

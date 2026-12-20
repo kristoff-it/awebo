@@ -6,11 +6,34 @@ const proto = @import("proto.zig");
 
 pub const permissions = @import("awebo/permissions.zig");
 pub const Database = @import("awebo/Database.zig");
-pub const Channel = @import("awebo/Channel.zig");
-pub const Host = @import("awebo/Host.zig");
-pub const Message = @import("awebo/Message.zig");
-pub const User = @import("awebo/User.zig");
 pub const Invite = @import("awebo/Invite.zig");
+
+/// Like `proto.message.Kind`, but with some additional tags only used locally
+/// by the client.
+pub const MessageKind = enum(u8) {
+    chat = @backingInt(proto.message.Kind.chat),
+    system = @backingInt(proto.message.Kind.system),
+
+    /// Client-only. Indicates that messages with uid < this one are missing from the history.
+    missing_messages_older,
+    /// Client-only. Indicates that messages with uid > this one are missing from the history.
+    missing_messages_newer,
+
+    pub fn fromProto(mk: proto.message.Kind) MessageKind {
+        return @bitCast(mk);
+    }
+    pub fn toProto(mk: MessageKind) ?proto.message.Kind {
+        return switch (mk) {
+            .chat,
+            .system,
+            => @bitCast(mk),
+
+            .missing_messages_older,
+            .missing_messages_newer,
+            => null,
+        };
+    }
+};
 
 pub const IdGenerator = struct {
     last: proto.Uid,
@@ -86,7 +109,7 @@ pub const network_utils = struct {
         const computation_ns = period_ns * 2 / 10; // estimate: 20% of period needed
         const constraint_ns = period_ns * 3 / 10; // must finish within 30% of period
 
-        switch (builtin.os.tag) {
+        switch (builtin.target.os.tag) {
             else => @compileError("TODO: add support for new OS"),
             .linux => for (@as([]const std.os.linux.sched_attr, &.{ .{
                 .policy = @bitCast(std.os.linux.SCHED{ .mode = .DEADLINE }),
@@ -365,7 +388,7 @@ pub const network_utils = struct {
             .NODEV => return error.NoDevice,
             .OPNOTSUPP => return error.OperationUnsupported,
             else => |err| {
-                if (builtin.mode == .debug) {
+                if (builtin.optimize == .debug) {
                     std.debug.print("unexpected errno: {d}\n", .{@backingInt(err)});
                     std.debug.dumpCurrentStackTrace(.{});
                 }
