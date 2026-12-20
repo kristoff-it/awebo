@@ -43,7 +43,8 @@ void *encoderManagerInit(void *userdata, const Config *config,
       NULL, // encoderSpecification (`NULL` = let VT choose)
       NULL, // sourceImageBufferAttributes
       NULL, // compressedDataAllocator
-      NULL, // callback (`NULL` because we use `VTCompressionSessionEncodeFrameWithOutputHandler`)
+      NULL, // callback (`NULL` because we use
+            // `VTCompressionSessionEncodeFrameWithOutputHandler`)
       NULL, // refcon (`NULL` because callback is `NULL`)
       &session);
 
@@ -58,8 +59,7 @@ void *encoderManagerInit(void *userdata, const Config *config,
   VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime,
                        kCFBooleanTrue);
 
-  VTSessionSetProperty(session,
-                       kVTCompressionPropertyKey_AverageBitRate,
+  VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate,
                        (__bridge CFTypeRef) @(config->bit_rate));
 
   VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval,
@@ -105,14 +105,16 @@ void *encoderManagerInit(void *userdata, const Config *config,
     return NULL;
   }
 
-  // We need to retrieve the extradata for this stream. Unfortunately, this VideoToolkit compression
-  // API literally does not give us access to that information until we encode a frame (at which
-  // point we can retrieve it from the sample buffer). ffmpeg (libavcodec) solves this problem by
-  // creating a second encoder with an identical configuration, sending it a dummy frame, and using
-  // that sample buffer's extradata; this relies on the assumption that the extradata will be the
-  // same between the two sessions, which is a reasonable assumption, but one we would ideally not
-  // make. Therefore, we use a slightly safer (and slightly more efficient!) strategy here: we send
-  // our *main* encoder a dummy frame and use *its* extradata.
+  // We need to retrieve the extradata for this stream. Unfortunately, this
+  // VideoToolkit compression API literally does not give us access to that
+  // information until we encode a frame (at which point we can retrieve it from
+  // the sample buffer). ffmpeg (libavcodec) solves this problem by creating a
+  // second encoder with an identical configuration, sending it a dummy frame,
+  // and using that sample buffer's extradata; this relies on the assumption
+  // that the extradata will be the same between the two sessions, which is a
+  // reasonable assumption, but one we would ideally not make. Therefore, we use
+  // a slightly safer (and slightly more efficient!) strategy here: we send our
+  // *main* encoder a dummy frame and use *its* extradata.
   {
     CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
     CVPixelBufferRef tmp_pix_buf;
@@ -123,7 +125,8 @@ void *encoderManagerInit(void *userdata, const Config *config,
     }
     VTCompressionSessionEncodeFrameWithOutputHandler(
         session, tmp_pix_buf, CMTimeMake(0, 1000), kCMTimeInvalid, NULL, NULL,
-        ^(OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sampleBuffer) {
+        ^(OSStatus status, VTEncodeInfoFlags flags,
+          CMSampleBufferRef sampleBuffer) {
           if (status != noErr) {
             NSLog(@"Encode error: %d", (int)status);
           } else {
@@ -133,9 +136,10 @@ void *encoderManagerInit(void *userdata, const Config *config,
         });
     VTCompressionSessionCompleteFrames(session, kCMTimeIndefinite);
   }
-  // The dummy frame we just encoded will have been made a keyframe, so the next frame (which will
-  // be our first "real" frame) is not guaranteed to be a keyframe. To ensure that it is anyway, set
-  // our `force_keyframe` flag now to request the next frame be encoded as a keyframe.
+  // The dummy frame we just encoded will have been made a keyframe, so the next
+  // frame (which will be our first "real" frame) is not guaranteed to be a
+  // keyframe. To ensure that it is anyway, set our `force_keyframe` flag now to
+  // request the next frame be encoded as a keyframe.
   manager.force_keyframe = true;
 
   if (manager.extradata == NULL) {
@@ -174,8 +178,9 @@ void encoderManagerFrame(void *ptr, CVPixelBufferRef pixelBuffer,
   OSStatus status = VTCompressionSessionEncodeFrameWithOutputHandler(
       manager.session, pixelBuffer, CMTimeMake(pts_ms, 1000),
       CMTimeMake(1, manager.config.fps), frameProperties,
-      NULL,  // infoFlagsOut
-      ^(OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sampleBuffer) {
+      NULL, // infoFlagsOut
+      ^(OSStatus status, VTEncodeInfoFlags flags,
+        CMSampleBufferRef sampleBuffer) {
         if (status != noErr) {
           NSLog(@"Encode error: %d", (int)status);
         } else {
@@ -188,8 +193,10 @@ void encoderManagerFrame(void *ptr, CVPixelBufferRef pixelBuffer,
   }
 }
 
-static void ProcessEncodedFrame(CMSampleBufferRef sampleBuffer, void *userdata) {
-  if (!sampleBuffer) return;
+static void ProcessEncodedFrame(CMSampleBufferRef sampleBuffer,
+                                void *userdata) {
+  if (!sampleBuffer)
+    return;
 
   bool keyframe = false;
 
@@ -209,21 +216,25 @@ static void ProcessEncodedFrame(CMSampleBufferRef sampleBuffer, void *userdata) 
 
   CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
   UInt64 pts_ms = pts.value * 1000 / pts.timescale;
-  aweboProcessEncodedFrame(userdata, dataPointer, totalLength, pts_ms, keyframe);
+  aweboProcessEncodedFrame(userdata, dataPointer, totalLength, pts_ms,
+                           keyframe);
 }
 
 static CFDataRef GetSampleBufferExtradata(CMSampleBufferRef sampleBuffer) {
-  if (!sampleBuffer) return NULL;
+  if (!sampleBuffer)
+    return NULL;
 
   CMFormatDescriptionRef format =
       CMSampleBufferGetFormatDescription(sampleBuffer);
 
-  if (!format) return NULL;
+  if (!format)
+    return NULL;
 
   CFDictionaryRef atoms = CMFormatDescriptionGetExtension(
       format, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
 
-  if (!atoms) return NULL;
+  if (!atoms)
+    return NULL;
 
   return CFDictionaryGetValue(atoms, CFSTR("avcC"));
 }

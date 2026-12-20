@@ -38,33 +38,34 @@ void *decoderManagerInit(UInt32 width, UInt32 height, void *extradata_ptr,
         NULL, extradata_ptr, extradata_len,
         kCFAllocatorNull); // stop CoreFoundation from trying to free our memory
 
-    if (!extradata) return NULL;
+    if (!extradata)
+      return NULL;
 
     const void *atoms_keys[1] = {CFSTR("avcC")};
     const void *atoms_values[1] = {extradata};
-    CFDictionaryRef atoms = CFDictionaryCreate(NULL, atoms_keys, atoms_values, 1,
-                                               &kCFTypeDictionaryKeyCallBacks,
-                                               &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef atoms = CFDictionaryCreate(
+        NULL, atoms_keys, atoms_values, 1, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
     if (!atoms) {
       CFRelease(extradata);
       return NULL;
     }
 
-    const void *ext_keys[1] = {kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms};
+    const void *ext_keys[1] = {
+        kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms};
     const void *ext_values[1] = {atoms};
-    CFDictionaryRef extensions = CFDictionaryCreate(NULL, ext_keys, ext_values, 1,
-                                                    &kCFTypeDictionaryKeyCallBacks,
-                                                    &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef extensions = CFDictionaryCreate(
+        NULL, ext_keys, ext_values, 1, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
     if (!extensions) {
       CFRelease(atoms);
       CFRelease(extradata);
       return NULL;
     }
 
-    OSStatus status = CMVideoFormatDescriptionCreate(NULL,
-                                                     kCMVideoCodecType_H264,
-                                                     width, height, extensions,
-                                                     &formatDescription);
+    OSStatus status =
+        CMVideoFormatDescriptionCreate(NULL, kCMVideoCodecType_H264, width,
+                                       height, extensions, &formatDescription);
 
     CFRelease(extensions);
     CFRelease(atoms);
@@ -160,7 +161,8 @@ CVPixelBufferRef decoderManagerFrame(void *ptr, UInt8 *data, size_t data_len) {
 
   if (status != noErr) {
     NSLog(@"failed to decode frame: %d", (int)status);
-    if (pixelBuffer != NULL) CFRelease(pixelBuffer);
+    if (pixelBuffer != NULL)
+      CFRelease(pixelBuffer);
     return NULL;
   }
   if (pixelBuffer == NULL) {

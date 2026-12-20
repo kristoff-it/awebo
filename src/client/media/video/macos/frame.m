@@ -28,8 +28,8 @@ InMemoryImage frameGetImage(CVPixelBufferRef pixelBuffer) {
     size_t crStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 2);
     uint8_t *crPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 2);
 
-    return (InMemoryImage){0, yPlane,  cbPlane,  crPlane,
-                              yStride, cbStride, crStride};
+    return (InMemoryImage){0,       yPlane,   cbPlane, crPlane,
+                           yStride, cbStride, crStride};
   }
   case kCVPixelFormatType_420YpCbCr8PlanarFullRange: {
     // --- Plane 0: Luma (Y) ---
@@ -44,8 +44,8 @@ InMemoryImage frameGetImage(CVPixelBufferRef pixelBuffer) {
     size_t crStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 2);
     uint8_t *crPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 2);
 
-    return (InMemoryImage){1, yPlane,  cbPlane,  crPlane,
-                              yStride, cbStride, crStride};
+    return (InMemoryImage){1,       yPlane,   cbPlane, crPlane,
+                           yStride, cbStride, crStride};
   }
   case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: {
     // --- Plane 0: Luma (Y) ---
@@ -56,8 +56,7 @@ InMemoryImage frameGetImage(CVPixelBufferRef pixelBuffer) {
     size_t cbcrStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
     uint8_t *cbcrPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
 
-    return (InMemoryImage){2, yPlane,  cbcrPlane,  NULL,
-                              yStride, cbcrStride, 0};
+    return (InMemoryImage){2, yPlane, cbcrPlane, NULL, yStride, cbcrStride, 0};
   }
   case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: {
     // --- Plane 0: Luma (Y) ---
@@ -68,8 +67,7 @@ InMemoryImage frameGetImage(CVPixelBufferRef pixelBuffer) {
     size_t cbcrStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
     uint8_t *cbcrPlane = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
 
-    return (InMemoryImage){3, yPlane,  cbcrPlane,  NULL,
-                              yStride, cbcrStride, 0};
+    return (InMemoryImage){3, yPlane, cbcrPlane, NULL, yStride, cbcrStride, 0};
   }
 
   case kCVPixelFormatType_32BGRA: {
@@ -77,8 +75,7 @@ InMemoryImage frameGetImage(CVPixelBufferRef pixelBuffer) {
     void *baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer);
     uint8_t *pixels = (uint8_t *)baseAddress;
 
-    return (InMemoryImage){4, pixels,      NULL, NULL,
-                              bytesPerRow, 0,    0};
+    return (InMemoryImage){4, pixels, NULL, NULL, bytesPerRow, 0, 0};
   }
 
   default:
