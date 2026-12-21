@@ -368,7 +368,12 @@ pub fn runHostMediaManager(
     defer log.debug("{s} exited", .{@src().fn_name});
 
     const server = Io.net.IpAddress.parse(hc.address, 1992) catch unreachable;
-    const addr = Io.net.IpAddress.parse("0.0.0.0", 0) catch unreachable;
+
+    const addr: Io.net.IpAddress = switch (server) {
+        .ip4 => .{ .ip4 = .unspecified(0) },
+        .ip6 => .{ .ip6 = .unspecified(0) },
+    };
+
     const sock: Io.net.Socket = addr.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch |err| {
         std.process.fatal("unable to bing socket: {t}", .{err});
     };
@@ -392,11 +397,12 @@ pub fn runHostMediaManager(
     // When deleting make sure to remove the OS check a few lines above.
     defer if (builtin.target.os.tag == .windows) sock.close(io);
 
+    const open_path = proto.media.OpenPath.serialize(client_id, nonce);
+    sock.send(io, &server, &open_path) catch return;
+
     select.concurrent(.receive, runHostMediaReceiver, .{ core, sock, &server }) catch return;
     select.concurrent(.send, runHostMediaSender, .{ core, sock, &server }) catch return;
 
-    const bytes = proto.media.OpenPath.serialize(client_id, nonce);
-    sock.send(io, &server, &bytes) catch return;
     _ = select.await() catch return;
 }
 
