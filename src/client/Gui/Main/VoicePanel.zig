@@ -49,6 +49,8 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         return;
     }
 
+    if (ac.status.get() != .connected) return;
+
     const webcam_label = if (ac.camera == .off) "Webcam ON" else "Webcam OFF";
     if (dvui.button(@src(), webcam_label, .{}, .{})) {
         switch (ac.camera) {
