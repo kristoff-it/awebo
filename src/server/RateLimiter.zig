@@ -42,7 +42,7 @@ pub fn takeToken(rl: *RateLimiter, io: Io, cfg: Config) error{RateLimit}!void {
     return error.RateLimit;
 }
 
-test {
+test RateLimiter {
     const io = std.testing.io;
 
     // The capacity is 5 tokens, refill rate is 2 tokens/sec

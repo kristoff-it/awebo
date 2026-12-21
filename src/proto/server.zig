@@ -184,9 +184,9 @@ pub const CallersUpdate = struct {
             voice_new: proto.channel.Id,
         },
         audio: struct {
-            muted: bool = false,
-            muted_server: bool = false,
-            deafened: bool = false,
+            muted: bool,
+            muted_server: bool,
+            deafened: bool,
         },
         share_begin: struct {
             kind: proto.media.StreamKind.Video,
