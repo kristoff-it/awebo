@@ -324,6 +324,22 @@ fn runHostReceive(
                 // These should not occur after authentication.
                 return error.InvalidPacket;
             },
+            .ping => |ping| {
+                // Just send the pong immediately instead of going through `Core`.
+                var aw: Io.Writer.Allocating = .init(core.gpa);
+                defer aw.deinit();
+                proto.client.Packet.write(.{ .pong = .{
+                    .nonce = ping.nonce,
+                } }, &aw.writer) catch |err| switch (err) {
+                    error.WriteFailed => return error.OutOfMemory,
+                    error.SliceTooBig => unreachable, // no slices in this packet
+                };
+                const pong_slice = try aw.toOwnedSlice();
+                hc.tcp.queue.putOne(core.io, pong_slice) catch |err| switch (err) {
+                    error.Closed => unreachable, // we never close this queue
+                    else => |e| return e,
+                };
+            },
             else => try core.putEvent(.{ .net_packet = .{
                 .host_id = host_id,
                 .packet = packet,

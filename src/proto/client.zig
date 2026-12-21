@@ -21,6 +21,9 @@ pub const Packet = union(enum(u8)) {
     channel_create: ChannelCreate = 'C',
     search_messages: SearchMessages = 'F',
 
+    // Response to `proto.server.Packet.ping`.
+    pong: struct { nonce: u64 } = 'p',
+
     pub const Tag = @typeInfo(Packet).@"union".tag_type.?;
 
     pub fn write(packet: Packet, w: *Io.Writer) (Io.Writer.Error || error{SliceTooBig})!void {

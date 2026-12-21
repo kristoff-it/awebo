@@ -11,6 +11,10 @@ pub const Packet = union(enum(u8)) {
     client_request_reply: ClientRequestReply = 'R',
     search_messages_reply: SearchMessagesReply = 'F',
 
+    /// Sent by the server periodically to ensure the client is still responding. The client should
+    /// respond with `proto.client.Packet.pong`.
+    ping: struct { nonce: u64 } = 'p',
+
     // "Event" packets (as opposed to replies)
     host_sync: HostSync = 'S',
     callers_update: CallersUpdate = 'V',

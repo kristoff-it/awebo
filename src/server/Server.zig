@@ -416,6 +416,7 @@ fn tcpConnectionHandlerInner(
     var client: Client = .{
         .id = client_id,
         .rate_limiter = .init(io, .user_action),
+        .last_pong_nonce = .init(0),
         .tcp_write_buf_mutex = .init,
         .tcp_write_buf_cond = .init,
         .tcp_write_buf = .empty,
@@ -436,12 +437,14 @@ fn tcpConnectionHandlerInner(
 
     const Select = Io.Select(union(enum) {
         tcp: (Client.TcpReadLoopError || Client.TcpWriteLoopError)!noreturn,
+        ping: (Io.Cancelable || error{ClientUnresponsive})!noreturn,
     });
-    var select_buf: [2]Select.Union = undefined;
+    var select_buf: [3]Select.Union = undefined;
     var select: Select = .init(io, &select_buf);
     defer select.cancelDiscard();
     try select.concurrent(.tcp, Client.tcpReadLoop, .{ &client, server, &tcp_reader.interface });
     try select.concurrent(.tcp, Client.tcpWriteLoop, .{ &client, server, &tcp_writer.interface });
+    try select.concurrent(.ping, Client.pingLoop, .{ &client, server });
 
     switch (try select.await()) {
         .tcp => |result| result catch |err| switch (err) {
@@ -472,6 +475,13 @@ fn tcpConnectionHandlerInner(
                 return;
             },
             else => |e| return e,
+        },
+        .ping => |result| result catch |err| switch (err) {
+            else => |e| return e,
+            error.ClientUnresponsive => {
+                log.warn("disconnecting unresponsive client {}", .{client_id});
+                return;
+            },
         },
     }
 }

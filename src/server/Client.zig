@@ -3,6 +3,8 @@ const Client = @This();
 id: proto.client.Id,
 rate_limiter: RateLimiter,
 
+last_pong_nonce: std.atomic.Value(u64),
+
 tcp_write_buf_mutex: Io.Mutex,
 tcp_write_buf_cond: Io.Condition,
 tcp_write_buf: std.ArrayList(u8),
@@ -100,6 +102,9 @@ pub fn tcpReadLoop(
             },
             .invite_info => @panic("TODO: invite_info"),
             .sign_up => @panic("TODO: sign_up"),
+
+            .pong => |*pong| client.last_pong_nonce.store(pong.nonce, .monotonic),
+
             // zig fmt: off
             .call_join          => |*p| try client.handlePacketCallJoin        (server, p),
             .call_update        => |*p| try client.handlePacketCallUpdate      (server, p),
@@ -142,6 +147,29 @@ pub fn tcpWriteLoop(
         try writer.writeAll(owned_buf.items);
         try writer.flush();
         owned_buf.clearRetainingCapacity();
+    }
+}
+
+pub fn pingLoop(
+    client: *Client,
+    server: *Server,
+) (Io.Cancelable || error{ClientUnresponsive})!noreturn {
+    const io = server.io;
+
+    while (true) {
+        var nonce: u64 = undefined;
+        io.random(@ptrCast(&nonce));
+        {
+            try server.mutex.lock(io);
+            server.mutex.unlock(io);
+            try server.sendTcpPacket(.{ .client = client }, .{ .ping = .{
+                .nonce = nonce,
+            } });
+        }
+        try io.sleep(.fromSeconds(10), .awake);
+        if (client.last_pong_nonce.load(.monotonic) != nonce) {
+            return error.ClientUnresponsive;
+        }
     }
 }
 

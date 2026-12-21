@@ -276,6 +276,7 @@ pub fn run(core: *Core) Io.Cancelable!void {
                 switch (np.packet) {
                     .authenticate_reply => unreachable, // handled by the network thread
                     .invite_info_reply => unreachable, // handled by the network thread
+                    .ping => unreachable, // handled by the network thread
 
                     .host_sync => |*hs| hostSync(core, np.host_id, hs),
                     .chat_typing => |ct| chatTyping(core, np.host_id, ct),
