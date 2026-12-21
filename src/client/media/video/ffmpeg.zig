@@ -40,7 +40,14 @@ pub fn imageToAvFrame(src: video.Image, dst: *c.AVFrame, hw_frames_ctx: ?*c.AVBu
                 dst.format = switch (rgb.layout) {
                     .bgra8888 => c.AV_PIX_FMT_BGRA,
                     .bgrx8888 => c.AV_PIX_FMT_BGR0,
+                    .rgba8888 => c.AV_PIX_FMT_RGBA,
                     .rgbx8888 => c.AV_PIX_FMT_RGB0,
+                    .abgr8888 => c.AV_PIX_FMT_ABGR,
+                    .xbgr8888 => c.AV_PIX_FMT_0BGR,
+                    .argb8888 => c.AV_PIX_FMT_ARGB,
+                    .xrgb8888 => c.AV_PIX_FMT_0RGB,
+                    .bgr888 => c.AV_PIX_FMT_BGR24,
+                    .rgb888 => c.AV_PIX_FMT_RGB24,
                 };
                 populateColorInfo(.{ .rgb = rgb.color }, .{
                     .range = &dst.color_range,
@@ -123,7 +130,15 @@ pub fn imageFromAvFrame(src: *const c.AVFrame) video.Image {
 
         c.AV_PIX_FMT_BGRA => rgbFromAvFrame(src, .bgra8888),
         c.AV_PIX_FMT_BGR0 => rgbFromAvFrame(src, .bgrx8888),
+        c.AV_PIX_FMT_RGBA => rgbFromAvFrame(src, .rgba8888),
         c.AV_PIX_FMT_RGB0 => rgbFromAvFrame(src, .rgbx8888),
+        c.AV_PIX_FMT_ABGR => rgbFromAvFrame(src, .abgr8888),
+        c.AV_PIX_FMT_0BGR => rgbFromAvFrame(src, .xbgr8888),
+        c.AV_PIX_FMT_ARGB => rgbFromAvFrame(src, .argb8888),
+        c.AV_PIX_FMT_0RGB => rgbFromAvFrame(src, .xrgb8888),
+
+        c.AV_PIX_FMT_BGR24 => rgbFromAvFrame(src, .bgr888),
+        c.AV_PIX_FMT_RGB24 => rgbFromAvFrame(src, .rgb888),
     };
 }
 fn yuvPlanarFromAvFrame(

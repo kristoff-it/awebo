@@ -230,12 +230,19 @@ fn captureSessionLoop(
     // support either `.argb8888` or `.xrgb8888`. Note that those are written from least-significant
     // bit to most-significant bit of a little-endian u32, so in terms of *byte* order, they're
     // actually BGRA and BGRx respectively.
-    const shm_format: wl.Shm.Format, const shm_rgb_layout: video.Image.InMemory.Rgb.Layout = for (i.shm_formats.items) |shm_format| {
+    const shm_format: wl.Shm.Format, const shm_rgb_layout: video.Image.InMemory.Rgb.Layout, const bytes_per_pixel: u8 = for (i.shm_formats.items) |shm_format| {
         break switch (shm_format) {
             else => continue,
-            .xrgb8888 => .{ shm_format, .bgrx8888 },
-            .argb8888 => .{ shm_format, .bgra8888 },
-            .xbgr8888 => .{ shm_format, .rgbx8888 },
+            .argb8888 => .{ shm_format, .bgra8888, 4 },
+            .xrgb8888 => .{ shm_format, .bgrx8888, 4 },
+            .abgr8888 => .{ shm_format, .rgba8888, 4 },
+            .xbgr8888 => .{ shm_format, .rgbx8888, 4 },
+            .rgba8888 => .{ shm_format, .abgr8888, 4 },
+            .rgbx8888 => .{ shm_format, .xbgr8888, 4 },
+            .bgra8888 => .{ shm_format, .argb8888, 4 },
+            .bgrx8888 => .{ shm_format, .xrgb8888, 4 },
+            .rgb888 => .{ shm_format, .bgr888, 3 },
+            .bgr888 => .{ shm_format, .rgb888, 3 },
         };
     } else @panic("pixel format not supported");
 
@@ -245,7 +252,7 @@ fn captureSessionLoop(
     const shm_rgb_color: video.ColorRepr.Rgb = .srgb;
 
     // Either way, this is the number of bytes we need:
-    const buf_size = i.buf_width * i.buf_height * 4 * 3;
+    const buf_size = i.buf_width * i.buf_height * bytes_per_pixel * 3;
 
     // We need to create a shared memory fd (memfd) to hold the data:
     const fd = try std.posix.memfd_create("awebo-wayland-screencap", 0);
@@ -272,7 +279,7 @@ fn captureSessionLoop(
         0,
         @intCast(i.buf_width),
         @intCast(i.buf_height),
-        @intCast(i.buf_width * 4), // stride
+        @intCast(i.buf_width * bytes_per_pixel), // stride
         shm_format,
     );
     defer shm_buf1.destroy();
@@ -281,7 +288,7 @@ fn captureSessionLoop(
         @intCast(@divExact(buf_size, 3)),
         @intCast(i.buf_width),
         @intCast(i.buf_height),
-        @intCast(i.buf_width * 4), // stride
+        @intCast(i.buf_width * bytes_per_pixel), // stride
         shm_format,
     );
     defer shm_buf2.destroy();
@@ -290,7 +297,7 @@ fn captureSessionLoop(
         @intCast(@divExact(buf_size, 3) * 2),
         @intCast(i.buf_width),
         @intCast(i.buf_height),
-        @intCast(i.buf_width * 4), // stride
+        @intCast(i.buf_width * bytes_per_pixel), // stride
         shm_format,
     );
     defer shm_buf3.destroy();
@@ -376,7 +383,7 @@ fn captureSessionLoop(
             const src_image: video.Image = .{ .in_memory = .{ .rgb = .{
                 .layout = shm_rgb_layout,
                 .pixels = i.frames[@backingInt(wip_frame_index)].wl_buffer_bytes,
-                .stride = i.buf_width * 4,
+                .stride = i.buf_width * bytes_per_pixel,
                 .color = shm_rgb_color,
             } } };
 

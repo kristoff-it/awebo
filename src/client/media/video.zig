@@ -55,12 +55,26 @@ pub const Image = union(enum) {
             color: ColorRepr.Rgb,
 
             pub const Layout = enum {
-                /// 4 byte array format {B,G,R,x}; also equivalent to 32-bit little-endian x:R:G:B
-                bgrx8888,
                 /// 4 byte array format {B,G,R,A}; also equivalent to 32-bit little-endian A:R:G:B
                 bgra8888,
+                /// 4 byte array format {B,G,R,x}; also equivalent to 32-bit little-endian x:R:G:B
+                bgrx8888,
+                /// 4 byte array format {R,G,B,A}; also equivalent to 32-bit little-endian A:B:G:R
+                rgba8888,
                 /// 4 byte array format {R,G,B,x}; also equivalent to 32-bit little-endian x:B:G:R
                 rgbx8888,
+                /// 4 byte array format {A,B,G,R}; also equivalent to 32-bit little-endian R:G:B:A
+                abgr8888,
+                /// 4 byte array format {x,B,G,R}; also equivalent to 32-bit little-endian R:G:B:x
+                xbgr8888,
+                /// 4 byte array format {A,R,G,B}; also equivalent to 32-bit little-endian B:G:R:A
+                argb8888,
+                /// 4 byte array format {x,R,G,B}; also equivalent to 32-bit little-endian B:G:R:x
+                xrgb8888,
+                /// 3 byte array format {B,G,R}.
+                bgr888,
+                /// 3 byte array format {R,G,B}.
+                rgb888,
             };
         };
 

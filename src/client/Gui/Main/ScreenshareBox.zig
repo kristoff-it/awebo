@@ -46,7 +46,14 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
                         .rgb => |rgb| switch (rgb.layout) {
                             .bgra8888 => .bgra_32,
                             .bgrx8888 => .bgrx_32,
+                            .rgba8888 => .rgba_32,
                             .rgbx8888 => .rgbx_32,
+                            .abgr8888 => .abgr_32,
+                            .xbgr8888 => .xbgr_32,
+                            .argb8888 => .argb_32,
+                            .xrgb8888 => .xrgb_32,
+                            .bgr888 => .bgr_24,
+                            .rgb888 => .rgb_24,
                         },
                     },
                     .color_space = switch (mem_image.color()) {
