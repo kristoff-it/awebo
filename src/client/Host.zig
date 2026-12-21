@@ -425,8 +425,24 @@ pub fn sync(host: *Host, gpa: Allocator, delta: *const proto.server.HostSync) Al
             }
             try host.addOrUpdateChannel(gpa, update_meta);
         }
-        for (update.messages) |*update_message| {
-            host.addOrUpdateMessage(update.id, update_message);
+        if (update.messages.len == @import("Message.zig").Window.window_size) {
+            host.qs.upsert_message.run(@src(), host.db, .{
+                .uid = update.messages[0].id,
+                .origin = update.messages[0].origin,
+                .created = update.messages[0].created,
+                .update_uid = update.messages[0].update_uid,
+                .channel = update.id,
+                .kind = .missing_messages_older,
+                .author = update.messages[0].author,
+                .body = update.messages[0].text,
+            });
+            for (update.messages[1..]) |*update_message| {
+                host.addOrUpdateMessage(update.id, update_message);
+            }
+        } else {
+            for (update.messages) |*update_message| {
+                host.addOrUpdateMessage(update.id, update_message);
+            }
         }
     }
 
