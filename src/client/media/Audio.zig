@@ -93,6 +93,7 @@ capture_encoder: *opus.Encoder,
 capture_sequence: u32,
 capture_restart: u32,
 capture_packets: PacketQueue,
+capture_client_id: proto.client.Id,
 
 /// Same as input, but for the playback device
 playback_selected: ?usize = null,
@@ -290,6 +291,7 @@ pub fn init(audio: *Audio, gpa: Allocator, capture_buf: []f32, playback_bufs: [2
         .capture_sequence = 0,
         .capture_restart = 1,
         .capture_packets = .empty,
+        .capture_client_id = @fromBackingInt(0),
         .playback_stream = .init(playback_bufs),
         .playback_decoder = playback_decoder,
         .devices = .empty,
@@ -378,9 +380,11 @@ pub fn restart(audio: *Audio) void {
 
 pub fn callBegin(
     audio: *Audio,
+    self_client_id: proto.client.Id,
 ) void {
     assert(audio.capture_permission == .granted); // see ensureCapturePermission()
     log.debug("callBegin", .{});
+    audio.capture_client_id = self_client_id;
     _ = audio.os.callBegin(audio);
 }
 
@@ -478,6 +482,7 @@ pub fn capturePush(audio: *Audio, frames: [*]const f32, frame_count: u32) callco
             audio.capture_sequence += 1;
             proto.media.Voice.serialize(
                 packet_buf,
+                audio.capture_client_id,
                 .voice,
                 audio.capture_sequence,
                 audio.capture_restart,

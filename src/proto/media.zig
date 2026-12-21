@@ -183,6 +183,7 @@ pub const Voice = packed struct {
     /// Asserts that `out.len` exactly equals `serializedLen(data.len)`.
     pub fn serialize(
         out: []u8,
+        client_id: proto.client.Id,
         stream_type: StreamKind,
         sequence: u32,
         restart: u32,
@@ -190,7 +191,7 @@ pub const Voice = packed struct {
     ) void {
         write.packedStruct(Header, out[0..@sizeOf(Header)], .{
             .stream_id = .{
-                .client_id = @fromBackingInt(0),
+                .client_id = client_id,
                 .kind = stream_type,
             },
             .sequence = sequence,

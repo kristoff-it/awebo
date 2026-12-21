@@ -643,11 +643,11 @@ fn mediaConnectionDetails(
 
     // Activate audio streams, which we know will not fail for missing
     // microphone permissions because callJoin esures it.
-    core.audio.callBegin();
     const self_client_id: proto.client.Id = .{
         .user_id = host.self_user_id,
         .slot = host.connection.active.client_slot,
     };
+    core.audio.callBegin(self_client_id);
     ac.manager_future = io.concurrent(network.runHostMediaManager, .{
         core,
         host.connection.active.conn,

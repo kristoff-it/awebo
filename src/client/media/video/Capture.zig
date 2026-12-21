@@ -8,6 +8,7 @@ frame_indices: std.atomic.Value(FrameIndices),
 frames: [3]video.Image,
 
 active: ?struct {
+    client_id: proto.client.Id,
     config: proto.media.Config,
     encoder: Encoder,
     last_keyframe_ms: ?u64,
@@ -58,6 +59,7 @@ pub fn start(vc: *VideoCapture, config: proto.media.Config) error{
     assert(vc.active == null);
 
     vc.active = .{
+        .client_id = vc.core.active_call.?.caller_id.?,
         .config = config,
         .encoder = undefined,
         .last_keyframe_ms = 0,
@@ -218,7 +220,10 @@ pub fn processEncodedFrame(
         // });
 
         const header: media.Header = .{
-            .stream_id = .{ .client_id = .invalid, .kind = vc.kind.streamKind() },
+            .stream_id = .{
+                .client_id = vc.active.?.client_id,
+                .kind = vc.kind.streamKind(),
+            },
             .sequence = vc.active.?.sequence,
         };
 
