@@ -11,9 +11,9 @@ pub const Config = struct {
     capacity: f32,
     refill_rate_per_second: f32,
 
-    pub const connect: Config = .{ .capacity = 5, .refill_rate_per_second = 0.2 };
-    pub const tcp_message: Config = .{ .capacity = 5, .refill_rate_per_second = 1 };
-    pub const user_action: Config = .{ .capacity = 3, .refill_rate_per_second = 1 };
+    pub const connect: Config = .{ .capacity = 10, .refill_rate_per_second = 2 };
+    pub const tcp_message: Config = .{ .capacity = 50, .refill_rate_per_second = 10 };
+    pub const user_action: Config = .{ .capacity = 20, .refill_rate_per_second = 10 };
 };
 
 pub fn init(io: Io, cfg: Config) RateLimiter {
