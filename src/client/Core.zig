@@ -1149,6 +1149,7 @@ pub fn sendToHost(core: *Core, host: *Host, packet: proto.client.Packet) Io.Canc
     const slice = aw.toOwnedSlice() catch |err| switch (err) {
         error.OutOfMemory => oom(),
     };
+    log.debug("queueing {d} bytes to send to server", .{slice.len});
     host.connection.active.conn.tcp.queue.putOne(core.io, slice) catch |err| switch (err) {
         error.Closed => unreachable, // we never close this queue
         else => |e| return e,

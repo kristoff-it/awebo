@@ -995,12 +995,12 @@ fn processUdpPacket(
     const io = server.io;
 
     if (packet.flags.trunc or packet.flags.errqueue) {
-        log.debug("dropping bad udp packet: {any}", .{packet.flags});
+        media_log.debug("dropping bad udp packet: {any}", .{packet.flags});
         return null;
     }
 
     const header, const body = proto.media.Header.parse(packet.data) orelse {
-        log.debug("not enough bytes to parse Header, ignoring", .{});
+        media_log.debug("not enough bytes to parse Header, ignoring", .{});
         return null;
     };
 
@@ -1008,46 +1008,46 @@ fn processUdpPacket(
     defer server.mutex.unlock(io);
 
     const client = server.getClient(header.stream_id.client_id) orelse {
-        log.debug("ignoring udp packet for unknown client", .{});
+        media_log.debug("ignoring udp packet for unknown client", .{});
         return null;
     };
 
     // OpenStream packet
     if (header.sequence == 0) {
         if (@backingInt(header.stream_id.kind) != 0) {
-            log.debug("dropping bad OpenStream packet", .{});
+            media_log.debug("dropping bad OpenStream packet", .{});
             return null;
         }
 
         const open_stream = proto.media.OpenPath.parse(body) orelse {
-            log.debug("bad OpenStream packet, ignoring", .{});
+            media_log.debug("bad OpenStream packet, ignoring", .{});
             return null;
         };
 
-        log.debug("new udp client: {f} {any}", .{ packet.from, open_stream });
+        media_log.debug("new udp client: {f} {any}", .{ packet.from, open_stream });
 
         const channel_id: proto.channel.Id = switch (client.media_connection) {
             .inactive, .active => {
-                log.debug("ignoring OpenStream for client without outstanding media connection request", .{});
+                media_log.debug("ignoring OpenStream for client without outstanding media connection request", .{});
                 return null;
             },
             .starting => |starting| channel: {
                 if (open_stream.nonce != starting.nonce) {
-                    log.debug("ignoring OpenStream with incorrect nonce", .{});
+                    media_log.debug("ignoring OpenStream with incorrect nonce", .{});
                     return null;
                 }
                 break :channel starting.channel;
             },
         };
         const channel = server.getChannel(channel_id) orelse {
-            log.debug("ignoring OpenStream for channel which no longer exists", .{});
+            media_log.debug("ignoring OpenStream for channel which no longer exists", .{});
             client.media_connection = .inactive;
             return null;
         };
         const voice_channel = switch (channel.per_kind) {
             .voice => |*voice| voice,
             .chat => {
-                log.debug("ignoring OpenStream for channel which is no longer a voice channel", .{});
+                media_log.debug("ignoring OpenStream for channel which is no longer a voice channel", .{});
                 client.media_connection = .inactive;
                 return null;
             },
@@ -1093,30 +1093,30 @@ fn processUdpPacket(
 
     const active_call = switch (client.media_connection) {
         .inactive, .starting => {
-            log.debug("ignoring udp packet for client without active media connection request", .{});
+            media_log.debug("ignoring udp packet for client without active media connection request", .{});
             return null;
         },
         .active => |*active| active,
     };
 
     if (!packet.from.eql(&active_call.udp_address)) {
-        log.debug("ignoring udp packet for client with a different remote address", .{});
+        media_log.debug("ignoring udp packet for client with a different remote address", .{});
         return null;
     }
 
     if ((header.sequence >> 31) > 0) {
-        log.debug("ignoring udp packet with sequence greater than 1<<31", .{});
+        media_log.debug("ignoring udp packet with sequence greater than 1<<31", .{});
         return null;
     }
 
     switch (header.stream_id.kind) {
         .reserved => {
-            log.debug("ignoring udp packet with bad stream kind", .{});
+            media_log.debug("ignoring udp packet with bad stream kind", .{});
             return null;
         },
         .voice => {
             const voice, _ = proto.media.Voice.parse(body) orelse return null;
-            log.debug("Voice({f} seq: {} restart: {})", .{
+            if (false) media_log.debug("Voice({f} seq: {} restart: {})", .{
                 header.stream_id.client_id,
                 header.sequence,
                 voice.restart,
@@ -1124,11 +1124,11 @@ fn processUdpPacket(
         },
         .screen => {
             if (active_call.video_share.get(.screen) == null) {
-                log.debug("ignoring udp packet for inactive screen share", .{});
+                media_log.debug("ignoring udp packet for inactive screen share", .{});
                 return null;
             }
             const video, _ = proto.media.Video.parse(body) orelse return null;
-            log.debug("Screen({f} seq: {} chunk: [{}/{}]{s})", .{
+            if (false) media_log.debug("Screen({f} seq: {} chunk: [{}/{}]{s})", .{
                 header.stream_id.client_id,
                 header.sequence,
                 video.chunk_id,
@@ -1138,11 +1138,11 @@ fn processUdpPacket(
         },
         .camera => {
             if (active_call.video_share.get(.camera) == null) {
-                log.debug("ignoring udp packet for inactive camera share", .{});
+                media_log.debug("ignoring udp packet for inactive camera share", .{});
                 return null;
             }
             const video, _ = proto.media.Video.parse(body) orelse return null;
-            log.debug("Camera({f} seq: {} chunk: [{}/{}]{s})", .{
+            if (false) media_log.debug("Camera({f} seq: {} chunk: [{}/{}]{s})", .{
                 header.stream_id.client_id,
                 header.sequence,
                 video.chunk_id,
@@ -1312,6 +1312,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const log = std.log.scoped(.server);
+const media_log = std.log.scoped(.media);
 
 const Client = @import("Client.zig");
 const Message = @import("Message.zig");

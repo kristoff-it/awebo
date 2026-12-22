@@ -178,9 +178,9 @@ pub const CallersUpdate = struct {
     action: union(enum(u8)) {
         join: struct {
             voice: proto.channel.Id,
-            muted: bool = false,
-            muted_server: bool = false,
-            deafened: bool = false,
+            muted: bool,
+            muted_server: bool,
+            deafened: bool,
         },
         leave,
         channel_move: struct {

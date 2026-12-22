@@ -311,7 +311,9 @@ fn runHostReceive(
         // the `.net_packet` event to `core`. Otherwise, `core` could make the arena available for
         // reuse before we've actually updated it.
         const packet: proto.server.Packet = packet: {
+            log.debug("waiting for available packet buffer", .{});
             const arena_state_ptr = try core.nextPacketBuffer();
+            log.debug("waiting to receive packet", .{});
 
             var packet_arena = arena_state_ptr.promote(core.gpa);
             defer arena_state_ptr.* = packet_arena.state;
@@ -320,7 +322,7 @@ fn runHostReceive(
 
             break :packet try .read(packet_arena.allocator(), reader);
         };
-        log.debug("saw '{t}' packet", .{packet});
+        log.debug("received '{t}' packet", .{packet});
         switch (packet) {
             .authenticate_reply, .invite_info_reply => {
                 // These should not occur after authentication.
@@ -339,7 +341,8 @@ fn runHostReceive(
                     error.SliceTooBig => unreachable, // no slices in this packet
                 };
                 const pong_slice = try aw.toOwnedSlice();
-                hc.tcp.queue.putOne(core.io, pong_slice) catch |err| switch (err) {
+                log.debug("queueing {d} bytes to send to server", .{pong_slice.len});
+                hc.tcp.queue.putOne(io, pong_slice) catch |err| switch (err) {
                     error.Closed => unreachable, // we never close this queue
                     else => |e| return e,
                 };
@@ -365,8 +368,13 @@ fn runHostSend(
     const writer = &hc.tcp.writer_state.interface;
     while (true) {
         var msgbuf: [64][]const u8 = undefined;
+        log.debug("waiting for messages", .{});
         const messages = msgbuf[0..try hc.tcp.queue.get(io, &msgbuf, 1)];
-        log.debug("tcp write got {} messages to send", .{messages.len});
+        {
+            var n_bytes: u64 = 0;
+            for (messages) |msg| n_bytes += msg.len;
+            log.debug("sending {d} messages ({d} bytes) to server", .{ messages.len, n_bytes });
+        }
         try writer.writeVecAll(messages);
         for (messages) |msg| gpa.free(msg);
         try writer.flush();

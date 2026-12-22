@@ -55,6 +55,9 @@ pub fn tcpReadLoop(
     const gpa = server.gpa;
     const io = server.io;
 
+    net_log.info("starting packet read loop for client {f}", .{client.id});
+    defer net_log.info("terminating packet read loop for client {f}", .{client.id});
+
     var packet_arena: std.heap.ArenaAllocator = .init(gpa);
     defer packet_arena.deinit();
 
@@ -72,6 +75,7 @@ pub fn tcpReadLoop(
 
         const packet: proto.client.Packet = try .read(packet_arena.allocator(), reader);
 
+        net_log.debug("received '{t}' packet from client {f}", .{ packet, client.id });
         try server.mutex.lock(io);
         defer server.mutex.unlock(io);
 
@@ -103,7 +107,10 @@ pub fn tcpReadLoop(
             .invite_info => @panic("TODO: invite_info"),
             .sign_up => @panic("TODO: sign_up"),
 
-            .pong => |*pong| client.last_pong_nonce.store(pong.nonce, .monotonic),
+            .pong => |*pong| {
+                net_log.debug("received pong (nonce={d}) from client {f}", .{ pong.nonce, client.id });
+                client.last_pong_nonce.store(pong.nonce, .monotonic);
+            },
 
             // zig fmt: off
             .call_join          => |*p| try client.handlePacketCallJoin        (server, p),
@@ -129,8 +136,13 @@ pub fn tcpWriteLoop(
 ) TcpWriteLoopError!noreturn {
     const gpa = server.gpa;
     const io = server.io;
+
+    net_log.info("starting packet write loop for client {f}", .{client.id});
+    defer net_log.info("terminating packet write loop for client {f}", .{client.id});
+
     var owned_buf: std.ArrayList(u8) = .empty;
     defer owned_buf.deinit(gpa);
+
     while (true) {
         assert(owned_buf.items.len == 0);
         {
@@ -144,6 +156,7 @@ pub fn tcpWriteLoop(
             std.mem.swap(std.ArrayList(u8), &client.tcp_write_buf, &owned_buf);
         }
         assert(owned_buf.items.len > 0);
+        net_log.debug("sending {d} bytes to client {f}", .{ owned_buf.items.len, client.id });
         try writer.writeAll(owned_buf.items);
         try writer.flush();
         owned_buf.clearRetainingCapacity();
@@ -156,6 +169,9 @@ pub fn pingLoop(
 ) (Io.Cancelable || error{ClientUnresponsive})!noreturn {
     const io = server.io;
 
+    net_log.info("starting ping loop for client {f}", .{client.id});
+    defer net_log.info("terminating ping loop for client {f}", .{client.id});
+
     while (true) {
         var nonce: u64 = undefined;
         io.random(@ptrCast(&nonce));
@@ -166,10 +182,13 @@ pub fn pingLoop(
                 .nonce = nonce,
             } });
         }
+        net_log.debug("sent ping (nonce={d}) to client {f}", .{ nonce, client.id });
         try io.sleep(.fromSeconds(10), .awake);
         if (client.last_pong_nonce.load(.monotonic) != nonce) {
+            net_log.err("client {f} did not return ping (nonce={d})", .{ client.id, nonce });
             return error.ClientUnresponsive;
         }
+        net_log.debug("ping (nonce={d}) returned on time", .{nonce});
     }
 }
 
@@ -182,13 +201,16 @@ pub fn tcpWrite(
     const io = server.io;
     try client.tcp_write_buf_mutex.lock(io);
     defer client.tcp_write_buf_mutex.unlock(io);
-    client.tcp_write_buf.appendSlice(gpa, bytes) catch |err| switch (err) {
+    if (client.tcp_write_buf.appendSlice(gpa, bytes)) {
+        net_log.debug("buffered {d} bytes for client {f}", .{ bytes.len, client.id });
+    } else |err| switch (err) {
         error.OutOfMemory => {
+            net_log.err("out of memory trying to buffer {d} bytes for client {f}", .{ bytes.len, client.id });
             // This flag communicates the OOM to `tcpWriteLoop` so that it exits.
             client.tcp_write_buf_oom = true;
             // Even in this case we need to signal the condition, so don't `return` here!
         },
-    };
+    }
     // Wake up `tcpWriteLoop`!
     client.tcp_write_buf_cond.signal(io);
 }
@@ -721,6 +743,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const log = std.log.scoped(.client);
+const net_log = std.log.scoped(.network);
 
 const RateLimiter = @import("RateLimiter.zig");
 const Message = @import("Message.zig");
