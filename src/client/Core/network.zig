@@ -300,6 +300,8 @@ fn runHostReceive(
     hc: *HostConnection,
     host_id: Host.Id,
 ) !void {
+    const io = core.io;
+
     log.debug("{s} started", .{@src().fn_name});
     defer log.debug("{s} exited", .{@src().fn_name});
 
@@ -325,6 +327,8 @@ fn runHostReceive(
                 return error.InvalidPacket;
             },
             .ping => |ping| {
+                defer core.net_packet_buffers.available.post(io); // we're going to process this packet immediately
+                log.debug("received ping (nonce={d}), returning pong", .{ping.nonce});
                 // Just send the pong immediately instead of going through `Core`.
                 var aw: Io.Writer.Allocating = .init(core.gpa);
                 defer aw.deinit();
