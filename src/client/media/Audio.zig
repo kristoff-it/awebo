@@ -128,7 +128,7 @@ pub const Device = struct {
 /// Heap allocation ensures a stable pointer for the OS audio callback.
 pub const Caller = struct {
     core: *Core,
-    speaking_last_ns: u64 = 0,
+    speaking_last_ns: u64,
     decoder: *opus.Decoder,
     packets: JitterBuffer,
     voice: Stream(f32, 1),
@@ -139,6 +139,7 @@ pub const Caller = struct {
         log.debug("caller create = {*}", .{caller});
         caller.* = .{
             .core = core,
+            .speaking_last_ns = 0,
             .decoder = try .create(),
             .packets = .init(),
             .voice = .init(.{try gpa.alloc(
@@ -163,7 +164,7 @@ pub const Caller = struct {
         gpa.destroy(c);
     }
 
-    /// Called during normal call operation to detatch a caller from the
+    /// Called during normal call operation to detach a caller from the
     /// audio stream and eventually destroy it. This is necessary because
     /// the audio thread might still be accessing state of this caller and
     /// and immediate destroy would cause the audio thread to read garbage.
@@ -172,8 +173,8 @@ pub const Caller = struct {
     /// which is not optimal.
     ///
     /// Once the call is over, call `destroy` directly instead.
-    pub fn detatchAndDestroy(c: *Caller, audio: *Audio) void {
-        c.os.detatchAndDestroy(audio);
+    pub fn detachAndDestroy(c: *Caller, audio: *Audio) void {
+        c.os.detachAndDestroy(audio);
     }
 
     /// Called by the OS audio thread to get new audio data
@@ -549,7 +550,7 @@ const DummyInterface = struct {
             _ = dc;
         }
 
-        pub fn detatchAndDestroy(dc: *OsCaller) void {
+        pub fn detachAndDestroy(dc: *OsCaller) void {
             _ = dc;
         }
     };

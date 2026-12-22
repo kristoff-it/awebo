@@ -29,7 +29,7 @@ pub const OsCaller = struct {
         _ = mac;
     }
 
-    pub fn detatchAndDestroy(mac: *OsCaller, audio: *Audio) void {
+    pub fn detachAndDestroy(mac: *OsCaller, audio: *Audio) void {
         audio.os.callSourceRemove(mac);
     }
 

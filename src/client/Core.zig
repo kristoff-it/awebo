@@ -49,7 +49,7 @@ cfg: std.StringHashMapUnmanaged([]const u8),
 
 net_packet_buffers: NetPacketBuffers,
 
-active_call: ?ActiveCall = null,
+active_call: ActiveCall,
 
 audio: Audio,
 screen_capture: ScreenCapture = undefined,
@@ -166,6 +166,7 @@ pub fn init(
             .available = .{ .permits = NetPacketBuffers.capacity },
             .next_index = .init(0),
         },
+        .active_call = .none,
         .outgoing_media_packet_ready = .unset,
         .search_messages = .{
             .mutex = .init,
@@ -246,12 +247,7 @@ pub fn run(core: *Core) Io.Cancelable!void {
     // Done loading, we can now show the main application screen.
     core.loaded.store(true, .unordered);
 
-    defer {
-        if (core.active_call) |*ac| {
-            ac.disconnectAndDeinit(core);
-            core.active_call = null;
-        }
-    }
+    defer core.leaveAnyActiveCall();
 
     while (true) {
         const event = core.command_queue.getOne(io) catch return;
@@ -259,16 +255,27 @@ pub fn run(core: *Core) Io.Cancelable!void {
             .caller_speaking => |cs| {
                 var locked = lockState(core);
                 defer locked.unlock();
-                const ac = &(core.active_call orelse continue);
-                const caller_id = cs.caller orelse ac.caller_id orelse continue;
-                const caller = ac.callers.get(caller_id) orelse continue;
-                caller.audio.speaking_last_ns = cs.time_ns;
+                switch (core.active_call) {
+                    .none => {},
+                    .connecting => {},
+                    .connected => |*ac| {
+                        if (cs.caller) |caller_id| {
+                            const audio_stream = ac.voice_streams.get(caller_id) orelse continue;
+                            audio_stream.speaking_last_ns = cs.time_ns;
+                        } else {
+                            ac.self_speaking_last_ns = cs.time_ns;
+                        }
+                    },
+                }
             },
             .host_update => |hu| {
                 var locked = lockState(core);
                 defer locked.unlock();
                 const host = core.getHost(hu.host_id) orelse continue;
                 host.connection = hu.new_status;
+                if (hu.new_status != .active) {
+                    core.leaveAnyActiveCall();
+                }
             },
             .net_packet => |np| {
                 defer core.net_packet_buffers.available.post(io);
@@ -324,24 +331,187 @@ pub fn run(core: *Core) Io.Cancelable!void {
                 }
             },
             .capture_failed => |kind| {
-                if (core.active_call) |*ac| {
-                    switch (kind) {
-                        .screen => {
-                            if (ac.screen != .off) ac.screenshareEnd(core) catch oom();
-                            core.error_messages.append(
-                                gpa,
-                                "screen share was interrupted because of an error (see logs for more info)",
-                            ) catch oom();
-                        },
+                var locked = lockState(core);
+                defer locked.unlock();
+                switch (core.active_call) {
+                    .none, .connecting => {},
+                    .connected => |*ac| switch (kind) {
                         .camera => {
-                            if (ac.camera != .off) ac.cameraShareEnd(core) catch oom();
+                            const host = core.getHost(ac.host_id).?;
+                            if (ac.sharing_camera != .off) {
+                                core.webcam_capture.stopCapture(core);
+                                ac.sharing_camera = .off;
+                                try core.sendToHost(host, .{ .call_share_end = .{
+                                    .kind = .camera,
+                                } });
+                            }
                             core.error_messages.append(
                                 gpa,
                                 "camera share was interrupted because of an error (see logs for more info)",
                             ) catch oom();
                         },
-                    }
+                        .screen => {
+                            const host = core.getHost(ac.host_id).?;
+                            if (ac.sharing_screen != .off) {
+                                core.screen_capture.stopCapture(core);
+                                ac.sharing_screen = .off;
+                                try core.sendToHost(host, .{ .call_share_end = .{
+                                    .kind = .screen,
+                                } });
+                            }
+                            core.error_messages.append(
+                                gpa,
+                                "screen share was interrupted because of an error (see logs for more info)",
+                            ) catch oom();
+                        },
+                    },
                 }
+            },
+            .screen_share_begin => |screen_share| {
+                var locked = lockState(core);
+                defer locked.unlock();
+                const ac = switch (core.active_call) {
+                    .none, .connecting => continue,
+                    .connected => |*ac| ac,
+                };
+                switch (ac.sharing_screen) {
+                    .requesting_permission, .sharing => continue,
+                    .off => {},
+                }
+                const host = core.getHost(ac.host_id).?;
+                const stream_info = core.screen_capture.startCapture(
+                    core,
+                    screen_share.config,
+                    screen_share.display_index,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => @panic("out of memory"),
+                    error.NoSuitableCodec, error.EncoderInitFail => |e| {
+                        log.err("failed to start screen share: {t}", .{e});
+                        core.error_messages.append(
+                            gpa,
+                            "screen share was interrupted due to an error (see logs for more info)",
+                        ) catch |inner_err| switch (inner_err) {
+                            error.OutOfMemory => @panic("out of memory"),
+                        };
+                        continue;
+                    },
+                };
+                try core.sendToHost(host, .{ .call_share_begin = .{
+                    .origin = now(core),
+                    .kind = .screen,
+                    .format = stream_info.format,
+                    .extradata = stream_info.extradata,
+                } });
+                ac.sharing_screen = .requesting_permission;
+            },
+            .screen_share_end => {
+                var locked = lockState(core);
+                defer locked.unlock();
+                const ac = switch (core.active_call) {
+                    .none, .connecting => continue,
+                    .connected => |*ac| ac,
+                };
+                switch (ac.sharing_screen) {
+                    .off => continue,
+                    .requesting_permission, .sharing => {},
+                }
+                core.screen_capture.stopCapture(core);
+                ac.sharing_screen = .off;
+                const host = core.getHost(ac.host_id).?;
+                try core.sendToHost(host, .{ .call_share_end = .{
+                    .kind = .screen,
+                } });
+            },
+            .camera_share_begin => {
+                var locked = lockState(core);
+                defer locked.unlock();
+                const ac = switch (core.active_call) {
+                    .none, .connecting => continue,
+                    .connected => |*ac| ac,
+                };
+                switch (ac.sharing_camera) {
+                    .requesting_permission, .sharing => continue,
+                    .off => {},
+                }
+                const host = core.getHost(ac.host_id).?;
+                const stream_info = core.webcam_capture.startCapture(core) catch |err| switch (err) {
+                    error.OutOfMemory => @panic("out of memory"),
+                    error.ConcurrencyUnavailable => @panic("concurrency unavailable"),
+                    error.NoSuitableCodec, error.EncoderInitFail => |e| {
+                        log.err("failed to start screen share: {t}", .{e});
+                        core.error_messages.append(
+                            gpa,
+                            "screen share was interrupted due to an error (see logs for more info)",
+                        ) catch |inner_err| switch (inner_err) {
+                            error.OutOfMemory => @panic("out of memory"),
+                        };
+                        continue;
+                    },
+                };
+                try core.sendToHost(host, .{ .call_share_begin = .{
+                    .origin = now(core),
+                    .kind = .camera,
+                    .format = stream_info.format,
+                    .extradata = stream_info.extradata,
+                } });
+                ac.sharing_camera = .requesting_permission;
+            },
+            .camera_share_end => {
+                var locked = lockState(core);
+                defer locked.unlock();
+                const ac = switch (core.active_call) {
+                    .none, .connecting => continue,
+                    .connected => |*ac| ac,
+                };
+                switch (ac.sharing_camera) {
+                    .off => continue,
+                    .requesting_permission, .sharing => {},
+                }
+                core.webcam_capture.stopCapture(core);
+                ac.sharing_camera = .off;
+                const host = core.getHost(ac.host_id).?;
+                try core.sendToHost(host, .{ .call_share_end = .{
+                    .kind = .camera,
+                } });
+            },
+            .share_session_join => |stream_id| {
+                var locked = lockState(core);
+                defer locked.unlock();
+                const ac = switch (core.active_call) {
+                    .none, .connecting => continue,
+                    .connected => |*ac| ac,
+                };
+                if (ac.video_streams.contains(stream_id)) continue;
+                const host = core.getHost(ac.host_id).?;
+                const caller_info = host.getClientVoiceCall(stream_id.client_id) orelse continue;
+                if (caller_info.channel != ac.channel_id) continue;
+                switch (stream_id.kind) {
+                    .reserved => unreachable,
+                    .voice => unreachable,
+                    .camera => if (!caller_info.sharing_camera) continue,
+                    .screen => if (!caller_info.sharing_screen) continue,
+                }
+                try core.sendToHost(host, .{ .call_share_watch = .{
+                    .origin = core.now(),
+                    .stream = stream_id,
+                    .action = .join,
+                } });
+            },
+            .share_session_leave => |stream_id| {
+                var locked = lockState(core);
+                defer locked.unlock();
+                const ac = switch (core.active_call) {
+                    .none, .connecting => continue,
+                    .connected => |*ac| ac,
+                };
+                const kv = ac.video_streams.fetchSwapRemove(stream_id) orelse continue;
+                kv.value.destroy(gpa);
+                const host = core.getHost(ac.host_id).?;
+                try core.sendToHost(host, .{ .call_share_watch = .{
+                    .origin = core.now(),
+                    .stream = stream_id,
+                    .action = .leave,
+                } });
             },
         }
 
@@ -357,6 +527,12 @@ pub const Event = union(enum) {
     caller_speaking: CallerSpeaking,
     net_packet: NetPacket,
     capture_failed: enum { screen, camera },
+    screen_share_begin: ScreenShareBegin,
+    screen_share_end,
+    camera_share_begin,
+    camera_share_end,
+    share_session_join: proto.media.StreamId,
+    share_session_leave: proto.media.StreamId,
 
     pub const NetPacket = struct {
         host_id: Host.Id,
@@ -367,6 +543,11 @@ pub const Event = union(enum) {
     pub const CallerSpeaking = struct {
         time_ns: u64,
         caller: ?proto.client.Id, // null means ourselves
+    };
+
+    pub const ScreenShareBegin = struct {
+        config: proto.media.Config,
+        display_index: ?u32,
     };
 };
 
@@ -527,15 +708,20 @@ fn callersUpdate(core: *Core, host_id: Host.Id, cu: proto.server.CallersUpdate) 
 
     const h = core.getHost(host_id) orelse return;
 
-    if (core.active_call) |*ac| {
-        if (ac.host_id == host_id) {
-            ac.callersUpdate(core, cu) catch |err| switch (err) {
-                error.ConcurrencyUnavailable => @panic("concurrency unavailable"),
-                error.OutOfMemory => @panic("OOM"),
-                error.NoSuitableCodec => @panic("no suitable codec for stream"),
-            };
-        }
-    }
+    core.updateActiveCall(host_id, &cu) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => @panic("concurrency unavailable"),
+        error.NoSuitableCodec => @panic("no suitable codec for stream"),
+        error.OutOfMemory => @panic("out of memory"),
+        error.Unexpected => @panic("unexpected"),
+
+        error.OpusBadArg,
+        error.OpusBufferTooSmall,
+        error.OpusInternalError,
+        error.OpusInvalidPacket,
+        error.OpusUnimplemented,
+        error.OpusInvalidState,
+        => @panic("unexpected opus error"),
+    };
 
     switch (cu.action) {
         .join => |join| h.addToCall(.{
@@ -568,13 +754,13 @@ fn callersUpdate(core: *Core, host_id: Host.Id, cu: proto.server.CallersUpdate) 
             .viewer = cu.id,
             .stream = stream,
         }) catch |err| switch (err) {
-            error.OutOfMemory => oom(),
+            error.OutOfMemory => @panic("out of memory"),
         },
         .share_self_start_watching => |start| h.startWatchingStream(core.gpa, .{
             .viewer = cu.id,
             .stream = start.stream_id,
         }) catch |err| switch (err) {
-            error.OutOfMemory => oom(),
+            error.OutOfMemory => @panic("out of memory"),
         },
         .share_stop_watching => |stream| h.stopWatchingStream(.{
             .viewer = cu.id,
@@ -594,67 +780,49 @@ fn mediaConnectionDetails(
     var locked = lockState(core);
     defer locked.unlock();
 
-    // Only trust the server if we have expressed the intent to join a call.
-    // The intent is represented by having a non-null core.active_call.
-    const ac = &(core.active_call orelse {
-        log.debug(
-            "ignoring media connection info as we don't want to be in a call anymore",
-            .{},
-        );
-        return;
-    });
+    switch (core.active_call) {
+        .none => {
+            log.debug("ignoring media connection info because we are not trying to join a call", .{});
+            return;
+        },
+        .connected => {
+            log.debug("ignoring media connection info because we are already in a call", .{});
+            return;
+        },
+        .connecting => |*connecting| {
+            if (host_id != connecting.host_id or mcd.voice != connecting.channel_id) {
+                log.debug("ignoring media connecting info for different voice channel", .{});
+                return;
+            }
+            if (connecting.media_manager != null) {
+                log.debug("ignoring media connection info because we already have a media manager", .{});
+                return;
+            }
 
-    // Only trust the server if the call is in the host and channel we want to join.
-    if (ac.host_id != host_id or ac.voice_id != mcd.voice) {
-        log.debug(
-            "ignoring info for channel we don't care about",
-            .{},
-        );
-        return;
-    }
-
-    // Ignore the message if the user has already decided to quit the call.
-    if (ac.status.updateCompare(core, @src(), .intent, .connecting) != .intent) {
-        log.debug(
-            "ignoring media connection info, already connected or quit",
-            .{},
-        );
-    }
-
-    // Reaching this point means:
-    // - We have an active intent to be in a call.
-    // - The right server has given us MCD for the right channel.
-    // - The active_call has successfully transitioned state to 'connecting'.
-
-    const host = core.getHost(host_id) orelse return;
-    var it = host.iterateCallers(ac.voice_id);
-    while (it.next(host)) |caller| {
-        const gop = ac.callers.getOrPut(core.gpa, caller.client_id) catch oom();
-        if (!gop.found_existing) {
-            gop.value_ptr.* = .{
-                .audio = Audio.Caller.create(core.gpa, core) catch oom(),
-                .screen = null,
+            const host = core.getHost(connecting.host_id) orelse return;
+            const host_connection = switch (host.connection) {
+                .active => |*active| active.conn,
+                else => return,
             };
-        }
+            const self_client_id: proto.client.Id = .{
+                .user_id = host.self_user_id,
+                .slot = host.connection.active.client_slot,
+            };
+
+            core.screen_capture.vc.packets.reset();
+            core.webcam_capture.vc.packets.reset();
+            core.audio.capture_packets.reset();
+
+            connecting.media_manager = io.concurrent(network.runHostMediaManager, .{
+                core,
+                host_connection,
+                self_client_id,
+                mcd.nonce,
+            }) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => @panic("no concurrency"),
+            };
+        },
     }
-
-    core.screen_capture.vc.packets.reset();
-    core.webcam_capture.vc.packets.reset();
-    core.audio.capture_packets.reset();
-
-    // Activate audio streams, which we know will not fail for missing
-    // microphone permissions because callJoin esures it.
-    const self_client_id: proto.client.Id = .{
-        .user_id = host.self_user_id,
-        .slot = host.connection.active.client_slot,
-    };
-    core.audio.callBegin(self_client_id);
-    ac.manager_future = io.concurrent(network.runHostMediaManager, .{
-        core,
-        host.connection.active.conn,
-        self_client_id,
-        mcd.nonce,
-    }) catch @panic("no concurrency");
 }
 
 pub const Locked = struct {
@@ -692,286 +860,201 @@ pub const UpdateDevicesEvent = union(enum) {
     },
 };
 
-pub const ActiveCall = struct {
-    host_id: Host.Id,
-    voice_id: proto.channel.Id,
-    caller_id: ?proto.client.Id,
-    status: Status,
-    manager_future: ?Io.Future(void),
-    callers: std.array_hash_map.Auto(proto.client.Id, Caller),
+pub const ActiveCall = union(enum) {
+    none,
+    connecting: struct {
+        host_id: Host.Id,
+        channel_id: proto.channel.Id,
+        media_manager: ?Io.Future(void),
+    },
+    connected: struct {
+        host_id: Host.Id,
+        channel_id: proto.channel.Id,
 
-    /// The user has pressed the mute button and expressed the intent of
-    /// staying muted. The server might apply server-side mute but, once
-    /// that ends, this variable is the source of truth for whether to
-    /// unmute the audio interface or not.
-    ///
-    /// Lastly, the audio interface also has a muted state but that
-    /// represents the state of the audio device, not the user intent. For
-    /// example when we are affected by server side mute the audio
-    /// interface will be set to muted as well, but this variable will be
-    /// still set to `unmuted`, which should result in the audio device
-    /// becoming unmuted once server mute ends.
-    muted: Audio.DeviceMuteState,
-    screen: ShareStatus,
-    camera: ShareStatus,
+        sharing_camera: ShareStatus,
+        sharing_screen: ShareStatus,
 
-    pub const Caller = struct {
-        audio: *Audio.Caller,
-        screen: ?*video.Stream = null,
-        camera: ?*video.Stream = null,
-    };
+        self_speaking_last_ns: u64,
+        voice_streams: std.array_hash_map.Auto(proto.client.Id, *Audio.Caller),
+        video_streams: std.array_hash_map.Auto(proto.media.StreamId, *video.Stream),
+
+        media_manager: Io.Future(void),
+    },
 
     pub const ShareStatus = enum {
         off,
         requesting_permission,
         sharing,
     };
-
-    pub const Status = ui.AtomicEnum(true, .intent, &.{
-        .connecting,
-        .connected,
-        .disconnected,
-    }, &.{.quit});
-
-    pub fn getVoice(ac: *const ActiveCall, core: *Core) *Host.Channel.Voice {
-        return core.getHost(ac.host_id).?.shared.voices.get(ac.voice_id).?;
-    }
-
-    pub fn screenshareBegin(
-        ac: *ActiveCall,
-        core: *Core,
-        config: proto.media.Config,
-        display_index: ?u32,
-    ) !void {
-        assert(ac.screen == .off);
-        const stream_info = try core.screen_capture.startCapture(core, config, display_index);
-
-        const host = core.getHost(ac.host_id).?;
-
-        try core.sendToHost(host, .{ .call_share_begin = .{
-            .origin = now(core),
-            .kind = .screen,
-            .format = stream_info.format,
-            .extradata = stream_info.extradata,
-        } });
-
-        ac.screen = .requesting_permission;
-    }
-
-    pub fn screenCaptureServerReply(ac: *ActiveCall, core: *Core, ok: bool) void {
-        if (true) @panic("todo");
-        if (ac.screen != .requesting_permission) {
-            // We are not trying to start a screenshare, ignore.
-            return;
-        }
-
-        if (ok) {
-            ac.screen = .sharing;
-            core.screen_capture.send.store(true, .unordered);
-        } else {
-            @panic("TODO");
-        }
-    }
-
-    pub fn screenshareEnd(ac: *ActiveCall, core: *Core) !void {
-        assert(ac.screen != .off);
-        core.screen_capture.stopCapture(core);
-        ac.screen = .off;
-
-        const host = core.getHost(ac.host_id).?;
-        try core.sendToHost(host, .{ .call_share_end = .{
-            .kind = .screen,
-        } });
-    }
-
-    pub fn cameraShareBegin(ac: *ActiveCall, core: *Core) !void {
-        assert(ac.camera == .off);
-        const stream_info = try core.webcam_capture.startCapture(core);
-
-        const host = core.getHost(ac.host_id).?;
-        try core.sendToHost(host, .{ .call_share_begin = .{
-            .origin = now(core),
-            .kind = .camera,
-            .format = stream_info.format,
-            .extradata = stream_info.extradata,
-        } });
-        ac.camera = .requesting_permission;
-    }
-
-    pub fn cameraShareServerReply(ac: *ActiveCall, core: *Core, ok: bool) void {
-        if (true) @panic("todo");
-        if (ac.camera != .requesting_permission) {
-            // We are not trying to start a camera share, ignore.
-            return;
-        }
-
-        if (ok) {
-            ac.camera = .sharing;
-            core.webcam_capture.send.store(true, .unordered);
-        } else {
-            @panic("TODO");
-        }
-    }
-
-    pub fn cameraShareEnd(ac: *ActiveCall, core: *Core) !void {
-        assert(ac.camera != .off);
-        core.webcam_capture.stopCapture(core);
-        ac.camera = .off;
-
-        const host = core.getHost(ac.host_id).?;
-        try core.sendToHost(host, .{ .call_share_end = .{
-            .kind = .camera,
-        } });
-    }
-
-    pub fn shareSessionJoin(
-        ac: *ActiveCall,
-        core: *Core,
-        id: proto.client.Id,
-        kind: proto.media.StreamKind.Video,
-    ) !void {
-        assert(ac.callers.contains(id));
-        const host = core.getHost(ac.host_id).?;
-        try core.sendToHost(host, .{ .call_share_watch = .{
-            .origin = now(core),
-            .stream = .{ .client_id = id, .kind = kind.toStreamKind() },
-            .action = .join,
-        } });
-    }
-
-    pub fn shareSessionLeave(
-        ac: *ActiveCall,
-        core: *Core,
-        id: proto.client.Id,
-        kind: proto.media.StreamKind.Video,
-    ) !void {
-        const caller = ac.callers.getPtr(id).?;
-        switch (kind) {
-            .screen => {
-                caller.screen.?.destroy(core.gpa);
-                caller.screen = null;
-            },
-            .camera => {
-                caller.camera.?.destroy(core.gpa);
-                caller.camera = null;
-            },
-        }
-        const host = core.getHost(ac.host_id).?;
-        try core.sendToHost(host, .{ .call_share_watch = .{
-            .origin = now(core),
-            .stream = .{ .client_id = id, .kind = kind.toStreamKind() },
-            .action = .leave,
-        } });
-    }
-
-    pub fn callersUpdate(
-        ac: *ActiveCall,
-        core: *Core,
-        cu: proto.server.CallersUpdate,
-    ) !void {
-        const host = core.getHost(ac.host_id).?;
-        switch (cu.action) {
-            .join => {
-                // if we see ourselves join, we know we're in
-                const self_client_id: proto.client.Id = .{
-                    .user_id = host.self_user_id,
-                    .slot = host.connection.active.client_slot,
-                };
-                if (cu.id == self_client_id) {
-                    ac.caller_id = cu.id;
-                    _ = ac.status.updateCompare(core, @src(), .connecting, .connected);
-                }
-
-                const entry = ac.callers.getOrPut(core.gpa, cu.id) catch oom();
-                assert(!entry.found_existing);
-                entry.value_ptr.* = .{
-                    .audio = Audio.Caller.create(core.gpa, core) catch oom(),
-                };
-            },
-            .channel_move => @panic("TODO"),
-            .share_begin => {},
-            .share_end => |kind| {
-                log.debug("share end user: {f}", .{cu.id});
-                if (ac.callers.getPtr(cu.id)) |caller| {
-                    switch (kind) {
-                        .screen => if (caller.screen) |s| {
-                            s.destroy(core.gpa);
-                            caller.screen = null;
-                        },
-                        .camera => if (caller.camera) |c| {
-                            c.destroy(core.gpa);
-                            caller.camera = null;
-                        },
-                    }
-                }
-            },
-            .audio => {}, // TODO
-            .leave => {
-                if (ac.callers.fetchSwapRemove(cu.id)) |entry| {
-                    entry.value.audio.detatchAndDestroy(&core.audio);
-                    if (entry.value.screen) |vs| vs.destroy(core.gpa);
-                    if (entry.value.camera) |vs| vs.destroy(core.gpa);
-                }
-            },
-            .share_start_watching => {},
-            .share_stop_watching => {},
-            .share_self_start_watching => |start_watching| {
-                const self_client_id: proto.client.Id = .{
-                    .user_id = host.self_user_id,
-                    .slot = host.connection.active.client_slot,
-                };
-                if (cu.id != self_client_id) {
-                    log.warn("server sent 'share_self_start_watching' packet for different client", .{});
-                    return;
-                }
-                const streamer = ac.callers.getPtr(start_watching.stream_id.client_id) orelse return;
-                switch (start_watching.stream_id.kind) {
-                    .voice, .reserved => |kind| {
-                        log.warn("server sent 'share_self_start_watching' packet with invalid stream kind '{t}'", .{kind});
-                        return;
-                    },
-                    .screen => {
-                        assert(streamer.screen == null);
-                        streamer.screen = try .create(
-                            core,
-                            .screen,
-                            start_watching.format,
-                            start_watching.extradata,
-                        );
-                    },
-                    .camera => {
-                        assert(streamer.camera == null);
-                        streamer.camera = try .create(
-                            core,
-                            .camera,
-                            start_watching.format,
-                            start_watching.extradata,
-                        );
-                    },
-                }
-            },
-        }
-    }
-
-    pub fn disconnectAndDeinit(ac: *ActiveCall, core: *Core) void {
-        const io = core.io;
-        core.audio.callEnd();
-
-        if (ac.screen != .off) core.screen_capture.stopCapture(core);
-        if (ac.camera != .off) core.webcam_capture.stopCapture(core);
-
-        log.debug("stopped capturing, cleaning up futures", .{});
-        log.debug("push future done", .{});
-        if (ac.manager_future) |*manager_future| manager_future.cancel(io);
-        log.debug("manager future done", .{});
-        for (ac.callers.values()) |caller| {
-            caller.audio.destroy();
-            if (caller.screen) |vs| vs.destroy(core.gpa);
-            if (caller.camera) |vs| vs.destroy(core.gpa);
-        }
-        ac.callers.deinit(core.gpa);
-    }
 };
+fn leaveAnyActiveCall(core: *Core) void {
+    const io = core.io;
+    const gpa = core.gpa;
+    switch (core.active_call) {
+        .none => {},
+        .connecting => |*connecting| {
+            if (connecting.media_manager) |*media_manager| {
+                media_manager.cancel(io);
+            }
+            core.active_call = .none;
+        },
+        .connected => |*ac| {
+            ac.media_manager.cancel(io);
+            core.audio.callEnd();
+            if (ac.sharing_camera != .off) core.webcam_capture.stopCapture(core);
+            if (ac.sharing_screen != .off) core.screen_capture.stopCapture(core);
+            for (ac.voice_streams.values()) |audio_stream| audio_stream.destroy();
+            for (ac.video_streams.values()) |video_stream| video_stream.destroy(gpa);
+            ac.voice_streams.deinit(gpa);
+            ac.video_streams.deinit(gpa);
+            core.active_call = .none;
+        },
+    }
+}
+fn updateActiveCall(core: *Core, host_id: Host.Id, packet: *const proto.server.CallersUpdate) !void {
+    const gpa = core.gpa;
+
+    const active_call = switch (core.active_call) {
+        .none => return,
+
+        // If we see ourselves join a call we are trying to connect to, that means we got our wish
+        // and should update `core.active_call`!
+        .connecting => |connecting| {
+            const host = core.getHost(connecting.host_id) orelse return;
+            const self_client_id: proto.client.Id = .{
+                .user_id = host.self_user_id,
+                .slot = switch (host.connection) {
+                    .active => |active| active.client_slot,
+                    else => @fromBackingInt(0), // TODO
+                },
+            };
+            if (host_id == connecting.host_id and
+                packet.id == self_client_id and
+                connecting.media_manager != null and
+                packet.action == .join and
+                packet.action.join.voice == connecting.channel_id)
+            {
+                // Activate audio capture, which we know will not fail for missing
+                // microphone permissions because callJoin esures it.
+                core.audio.callBegin(self_client_id);
+
+                const channel_id = connecting.channel_id;
+
+                core.active_call = .{ .connected = .{
+                    .host_id = connecting.host_id,
+                    .channel_id = channel_id,
+                    .sharing_camera = .off,
+                    .sharing_screen = .off,
+                    .self_speaking_last_ns = 0,
+                    .voice_streams = .empty,
+                    .video_streams = .empty,
+                    .media_manager = connecting.media_manager.?,
+                } };
+
+                // Set up our voice streams for everyone already in the call.
+                const voice_streams = &core.active_call.connected.voice_streams;
+                var it = host.iterateCallers(channel_id);
+                while (it.next(host)) |caller| {
+                    const gop = try voice_streams.getOrPut(gpa, caller.client_id);
+                    assert(!gop.found_existing); // `Host` should not contain duplicate clients
+                    errdefer _ = voice_streams.pop().?;
+                    gop.value_ptr.* = try .create(gpa, core);
+                }
+            }
+            return;
+        },
+
+        // If this event relates to a call we are currently in, we may need to update some of the
+        // active call state (e.g. stop watching a video stream that has stopped).
+        .connected => |*ac| ac,
+    };
+
+    const host = core.getHost(host_id) orelse return;
+    const self_client_id: proto.client.Id = .{
+        .user_id = host.self_user_id,
+        .slot = switch (host.connection) {
+            .active => |active| active.client_slot,
+            else => @fromBackingInt(0), // TODO
+        },
+    };
+
+    switch (packet.action) {
+        .share_begin => {},
+        .audio => {},
+        .share_start_watching => {},
+        .share_stop_watching => {},
+
+        // If the server allows us to watch a video stream, we need to begin streaming it.
+        .share_self_start_watching => |start_watching| {
+            if (packet.id != self_client_id) {
+                log.warn("server sent 'share_self_start_watching' packet for different client", .{});
+                return;
+            }
+            const kind: proto.media.StreamKind.Video = switch (start_watching.stream_id.kind) {
+                .camera => .camera,
+                .screen => .screen,
+                .voice, .reserved => |kind| {
+                    log.warn("server sent 'share_self_start_watching' packet with invalid stream kind '{t}'", .{kind});
+                    return;
+                },
+            };
+            const gop = try active_call.video_streams.getOrPut(gpa, start_watching.stream_id);
+            if (!gop.found_existing) {
+                errdefer _ = active_call.video_streams.pop().?;
+                gop.value_ptr.* = try .create(
+                    core,
+                    kind,
+                    start_watching.format,
+                    start_watching.extradata,
+                );
+            }
+        },
+
+        // If a new voice stream is available, we need to begin streaming it.
+        .join => |join| if (join.voice == active_call.channel_id and packet.id != self_client_id) {
+            const gop = try active_call.voice_streams.getOrPut(gpa, packet.id);
+            if (!gop.found_existing) {
+                errdefer _ = active_call.voice_streams.pop().?;
+                gop.value_ptr.* = try .create(gpa, core);
+            }
+        },
+
+        // If an audio or video stream ends, we need to stop streaming it.
+        .share_end => |kind| {
+            if (active_call.video_streams.fetchSwapRemove(.{
+                .client_id = packet.id,
+                .kind = kind.toStreamKind(),
+            })) |kv| {
+                kv.value.destroy(gpa);
+            }
+        },
+        .leave => if (packet.id == self_client_id) {
+            // We were removed!
+            core.leaveAnyActiveCall();
+        } else {
+            // Stop listening to voice stream
+            if (active_call.voice_streams.fetchSwapRemove(packet.id)) |kv| {
+                kv.value.detachAndDestroy(&core.audio);
+            }
+            // Stop watching camera stream
+            if (active_call.video_streams.fetchSwapRemove(.{
+                .client_id = packet.id,
+                .kind = .camera,
+            })) |kv| {
+                kv.value.destroy(gpa);
+            }
+            // Stop watching screen stream
+            if (active_call.video_streams.fetchSwapRemove(.{
+                .client_id = packet.id,
+                .kind = .screen,
+            })) |kv| {
+                kv.value.destroy(gpa);
+            }
+        },
+
+        .channel_move => @panic("TODO"), // this is like 'leave' and 'join' combined
+    }
+}
 
 pub fn chatHistoryGet(
     core: *Core,
@@ -1071,7 +1154,7 @@ pub fn callJoin(
 
     log.debug("call join: '{}'", .{voice_id});
 
-    if (core.active_call) |*ac| ac.disconnectAndDeinit(core);
+    core.leaveAnyActiveCall();
 
     try core.sendToHost(host, .{ .call_join = .{
         .voice = voice_id,
@@ -1080,30 +1163,26 @@ pub fn callJoin(
         .deafened = core.audio.playback_mute_state == .muted,
     } });
 
-    assert(core.active_call == null);
-    core.active_call = .{
+    assert(core.active_call == .none);
+    core.active_call = .{ .connecting = .{
         .host_id = host_id,
-        .voice_id = voice_id,
-        .caller_id = null,
-        .status = .{},
-        .manager_future = null,
-        .callers = .empty,
-        .muted = .unmuted,
-        .screen = .off,
-        .camera = .off,
-    };
+        .channel_id = voice_id,
+        .media_manager = null,
+    } };
     return .granted;
 }
 
 pub fn callSetMute(core: *Core, new_state: Audio.DeviceMuteState) Io.Cancelable!void {
-    const ac = &(core.active_call orelse return);
+    const host_id: Host.Id = switch (core.active_call) {
+        .none, .connecting => return,
+        .connected => |*ac| ac.host_id,
+    };
     const transition = core.audio.setCaptureMute(new_state) catch {
         log.debug("unable to toggle capture mute state", .{});
         return;
     };
-    ac.muted = new_state;
     if (transition) {
-        const host = core.getHost(ac.host_id) orelse return;
+        const host = core.getHost(host_id) orelse return;
         try core.sendToHost(host, .{ .call_update = .{
             .muted = new_state == .muted,
             .deafened = false,
@@ -1113,13 +1192,16 @@ pub fn callSetMute(core: *Core, new_state: Audio.DeviceMuteState) Io.Cancelable!
 }
 
 pub fn callLeave(core: *Core) !void {
-    const ac = &(core.active_call orelse return);
-    const host_id = ac.host_id;
-    ac.disconnectAndDeinit(core);
-    core.active_call = null;
-
-    const host = core.getHost(host_id) orelse return;
-    try core.sendToHost(host, .call_leave);
+    const host_id: Host.Id = switch (core.active_call) {
+        .none => return,
+        .connecting => |*ac| ac.host_id,
+        .connected => |*ac| ac.host_id,
+    };
+    if (core.getHost(host_id)) |host| {
+        try core.sendToHost(host, .call_leave);
+    }
+    core.leaveAnyActiveCall();
+    assert(core.active_call == .none);
 }
 
 pub fn now(core: *Core) u64 {

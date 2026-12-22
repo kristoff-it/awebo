@@ -39,43 +39,47 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
     defer box.deinit();
 
     const h = core.getHost(core.active_host.?).?;
-    const ac = &(core.active_call orelse {
-        dvui.labelNoFmt(@src(), "Join this voice channel to see video controls.", .{}, .{});
-        return;
-    });
-
-    if (h.active_channel.? != ac.voice_id) {
+    const ac = switch (core.active_call) {
+        .none => {
+            dvui.labelNoFmt(@src(), "Join this voice channel to see video controls.", .{}, .{});
+            return;
+        },
+        .connecting => |*connecting| {
+            if (h.active_channel.? != connecting.channel_id) {
+                dvui.labelNoFmt(@src(), "Join this voice channel to see video controls.", .{}, .{});
+            }
+            return;
+        },
+        .connected => |*c| c,
+    };
+    if (h.active_channel.? != ac.channel_id) {
         dvui.labelNoFmt(@src(), "Join this voice channel to see video controls.", .{}, .{});
         return;
     }
 
-    if (ac.status.get() != .connected) return;
-
-    const webcam_label = if (ac.camera == .off) "Webcam ON" else "Webcam OFF";
+    const webcam_label = if (ac.sharing_camera == .off) "Webcam ON" else "Webcam OFF";
     if (dvui.button(@src(), webcam_label, .{}, .{})) {
-        switch (ac.camera) {
-            .off => try ac.cameraShareBegin(core),
-            .requesting_permission, .sharing => try ac.cameraShareEnd(core),
+        switch (ac.sharing_camera) {
+            .off => try core.putEvent(.camera_share_begin),
+            .requesting_permission, .sharing => try core.putEvent(.camera_share_end),
         }
     }
 
-    const screenshare_label = if (ac.screen == .off) "Screenshare ON" else "Screenshare OFF";
+    const screenshare_label = if (ac.sharing_screen == .off) "Screenshare ON" else "Screenshare OFF";
     if (dvui.button(@src(), screenshare_label, .{}, .{})) {
-        switch (ac.screen) {
-            .off => {
-                vp.show_screenshare_window = true;
-            },
-            .requesting_permission, .sharing => try ac.screenshareEnd(core),
+        switch (ac.sharing_screen) {
+            .off => vp.show_screenshare_window = true,
+            .requesting_permission, .sharing => try core.putEvent(.screen_share_end),
         }
     }
 
     if (vp.show_screenshare_window) {
-        vp.configureScreensharePopup(ac, core);
+        try vp.configureScreensharePopup(core);
     }
 
     var any_stream = false;
 
-    if (ac.screen != .off and !vp.subviews.screen_preview.visible) {
+    if (ac.sharing_screen != .off and !vp.subviews.screen_preview.visible) {
         var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .expand = .horizontal,
             .border = .all(1),
@@ -86,7 +90,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
             vp.subviews.screen_preview.visible = true;
         }
     }
-    if (ac.camera != .off and !vp.subviews.camera_preview.visible) {
+    if (ac.sharing_camera != .off and !vp.subviews.camera_preview.visible) {
         var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .expand = .horizontal,
             .border = .all(1),
@@ -98,16 +102,27 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         }
     }
 
-    var it = h.iterateCallers(ac.voice_id);
-    while (it.next(h)) |caller| {
-        if (ac.caller_id) |self_client_id| if (self_client_id == caller.client_id) continue;
+    const self_client_id: proto.client.Id = .{
+        .user_id = h.self_user_id,
+        .slot = switch (h.connection) {
+            .active => |a| a.client_slot,
+            else => @fromBackingInt(0), // TODO
+        },
+    };
 
-        const ac_caller = ac.callers.get(caller.client_id).?;
+    var it = h.iterateCallers(ac.channel_id);
+    while (it.next(h)) |caller| {
+        if (caller.client_id == self_client_id) continue;
+
         for (
             @as([2]?proto.media.Format, .{ caller.sharing_screen, caller.sharing_camera }),
-            @as([2]?*Core.video.Stream, .{ ac_caller.screen, ac_caller.camera }),
             @as([2]proto.media.StreamKind.Video, .{ .screen, .camera }),
-        ) |maybe_format, maybe_stream, kind| {
+        ) |maybe_format, kind| {
+            const maybe_stream = ac.video_streams.get(.{
+                .client_id = caller.client_id,
+                .kind = kind.toStreamKind(),
+            });
+
             const format = maybe_format orelse {
                 std.debug.assert(maybe_stream == null);
                 continue;
@@ -144,7 +159,10 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                 }
 
                 if (dvui.button(@src(), "Watch", .{}, .{ .id_extra = (caller.client_id.toInt() << 1) + @backingInt(kind) })) {
-                    try ac.shareSessionJoin(core, caller.client_id, kind);
+                    try core.putEvent(.{ .share_session_join = .{
+                        .client_id = caller.client_id,
+                        .kind = kind.toStreamKind(),
+                    } });
                 }
 
                 continue;
@@ -236,11 +254,11 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         }
     }
 
-    if (ac.screen != .off) {
+    if (ac.sharing_screen != .off) {
         try vp.subviews.screen_preview.draw(core, .screen);
     }
 
-    if (ac.camera != .off) {
+    if (ac.sharing_camera != .off) {
         try vp.subviews.camera_preview.draw(core, .camera);
     }
 
@@ -253,18 +271,21 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
     const wait = 1000 * (millis_per_frame - left);
     dvui.timer(timer_id, wait);
 
-    it = h.iterateCallers(ac.voice_id);
+    it = h.iterateCallers(ac.channel_id);
     var pos_offset: f32 = 0;
     while (it.next(h)) |caller| : (pos_offset += 0.5) {
-        if (ac.caller_id) |self_client_id| if (self_client_id == caller.client_id) continue;
+        if (caller.client_id == self_client_id) {
+            continue;
+        }
 
-        const ac_caller = ac.callers.get(caller.client_id).?;
         for (
             @as([2]?proto.media.Format, .{ caller.sharing_screen, caller.sharing_camera }),
-            @as([2]?*Core.video.Stream, .{ ac_caller.screen, ac_caller.camera }),
             @as([2]proto.media.StreamKind.Video, .{ .screen, .camera }),
-        ) |maybe_format, maybe_stream, kind| {
-            const stream = maybe_stream orelse continue;
+        ) |maybe_format, kind| {
+            const stream = ac.video_streams.get(.{
+                .client_id = caller.client_id,
+                .kind = kind.toStreamKind(),
+            }) orelse continue;
             const format = maybe_format.?;
 
             const maybe_tex: ?*dvui.Texture = tex: {
@@ -314,7 +335,10 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                 .gravity_x = 1,
                 .gravity_y = 0,
             })) {
-                try ac.shareSessionLeave(core, caller.client_id, kind);
+                try core.putEvent(.{ .share_session_leave = .{
+                    .client_id = caller.client_id,
+                    .kind = kind.toStreamKind(),
+                } });
             }
 
             const user_display = h.getUserDisplay(caller.client_id.user_id).?;
@@ -337,7 +361,7 @@ fn deinitTexture(gpa: Allocator, vp: ?*anyopaque, tex: ?*anyopaque) void {
     };
 }
 
-fn configureScreensharePopup(vp: *VoicePanel, ac: *Core.ActiveCall, core: *Core) void {
+fn configureScreensharePopup(vp: *VoicePanel, core: *Core) !void {
     var fw = dvui.floatingWindow(@src(), .{ .modal = true }, .{});
     defer fw.deinit();
 
@@ -439,11 +463,10 @@ fn configureScreensharePopup(vp: *VoicePanel, ac: *Core.ActiveCall, core: *Core)
                 .@"60" => 60,
             };
 
-            ac.screenshareBegin(core, .{
-                .width = width,
-                .height = height,
-                .fps = fps,
-            }, display) catch @panic("TODO");
+            try core.putEvent(.{ .screen_share_begin = .{
+                .config = .{ .width = width, .height = height, .fps = fps },
+                .display_index = display,
+            } });
         }
     }
 }

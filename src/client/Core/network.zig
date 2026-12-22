@@ -341,6 +341,7 @@ fn runHostReceive(
                     error.SliceTooBig => unreachable, // no slices in this packet
                 };
                 const pong_slice = try aw.toOwnedSlice();
+                errdefer core.gpa.free(pong_slice);
                 log.debug("queueing {d} bytes to send to server", .{pong_slice.len});
                 hc.tcp.queue.putOne(io, pong_slice) catch |err| switch (err) {
                     error.Closed => unreachable, // we never close this queue
@@ -458,16 +459,6 @@ fn runHostMediaReceiver(
             var locked = try Core.lockStateCancelable(core);
             defer locked.unlock();
 
-            const active_call = &(core.active_call orelse {
-                log.debug("media receiver no active call, ignoring", .{});
-                continue;
-            });
-
-            const caller = active_call.callers.getPtr(cid) orelse {
-                log.debug("media receiver can't find caller {f}, ignoring", .{cid});
-                continue;
-            };
-
             if (debug != void) {
                 const update = debug.drop_next_media_packets.swap(0, .acq_rel);
 
@@ -481,10 +472,22 @@ fn runHostMediaReceiver(
                     continue;
                 }
             }
+
+            const active_call = switch (core.active_call) {
+                .none, .connecting => {
+                    log.debug("media receiver no active call, ignoring", .{});
+                    continue;
+                },
+                .connected => |*active_call| active_call,
+            };
+
             switch (header.stream_id.kind) {
                 .voice => {
+                    const audio_stream = active_call.voice_streams.get(cid) orelse {
+                        continue; // stream no longer active
+                    };
                     const voice, const data = proto.media.Voice.parse(body) orelse continue;
-                    caller.audio.packets.writePacket(io, voice.restart, header.sequence, data);
+                    audio_stream.packets.writePacket(io, voice.restart, header.sequence, data);
 
                     if (opus.packetHasLbrr(data) catch false) {
                         try core.putEvent(.{ .caller_speaking = .{
@@ -493,21 +496,23 @@ fn runHostMediaReceiver(
                         } });
                     }
                 },
-                .screen => {
-                    if (caller.screen) |screen| {
-                        screen.pushChunk(header.sequence, body);
-                    } else {
-                        // drop packet, the client must have left the session
-                        // and some udp packets were still in-flight.
-                    }
-                },
                 .camera => {
-                    if (caller.camera) |camera| {
-                        camera.pushChunk(header.sequence, body);
-                    } else {
-                        // drop packet, the client must have left the session
-                        // and some udp packets were still in-flight.
-                    }
+                    const video_stream = active_call.video_streams.get(.{
+                        .client_id = cid,
+                        .kind = .camera,
+                    }) orelse {
+                        continue; // stream no longer active
+                    };
+                    video_stream.pushChunk(header.sequence, body);
+                },
+                .screen => {
+                    const video_stream = active_call.video_streams.get(.{
+                        .client_id = cid,
+                        .kind = .screen,
+                    }) orelse {
+                        continue; // stream no longer active
+                    };
+                    video_stream.pushChunk(header.sequence, body);
                 },
                 else => @panic("TODO: implement support for other streams!"),
             }

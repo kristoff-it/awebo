@@ -318,8 +318,12 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host,
         });
         defer box.deinit();
 
-        const maybe_call = core.active_call;
-        if (maybe_call == null or maybe_call.?.voice_id != v.id) {
+        const in_this_call: bool = switch (core.active_call) {
+            .none => false,
+            .connecting => |*ac| ac.channel_id == v.id,
+            .connected => |*ac| ac.channel_id == v.id,
+        };
+        if (!in_this_call) {
             const synced: bool = switch (h.connection) {
                 .active => |c| c.synced,
                 else => false,
@@ -354,13 +358,10 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host,
                 h.active_channel = v.id;
             }
 
-            if (core.active_call) |call| {
-                const active = call.voice_id == v.id;
-                if (active) {
-                    // item.wd.options.color_fill = .{ .name = .fill };
-                    item.wd.options.background = true;
-                    // try item.drawBackground(.{});
-                }
+            if (in_this_call) {
+                // item.wd.options.color_fill = .{ .name = .fill };
+                item.wd.options.background = true;
+                // try item.drawBackground(.{});
             }
             dvui.labelNoFmt(@src(), v.name, .{}, .{
                 .font = dvui.Font.theme(.title).larger(4),
@@ -380,9 +381,6 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host,
             .active => |a| .{ .user_id = h.self_user_id, .slot = a.client_slot },
             else => null,
         };
-        if (self_client_id != null and
-            caller.client_id == self_client_id.? and
-            core.active_call == null) continue;
 
         const m = h.getUserDisplay(caller.client_id.user_id).?;
         const item = dvui.menuItem(@src(), .{}, .{
@@ -436,10 +434,10 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host,
         //     .id_extra = idx,
         // });
 
-        const pending = if (core.active_call) |ac| switch (ac.status.get()) {
-            .intent, .connecting => true,
-            else => false,
-        } else false;
+        const pending: bool = switch (core.active_call) {
+            .connecting => true,
+            .none, .connected => false,
+        };
 
         const text_color: dvui.Color = text_color: {
             if (self_client_id != null and
@@ -451,12 +449,19 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host,
             break :text_color .white;
         };
 
-        var speaking = false;
-        if (core.active_call) |*ac| {
-            if (ac.callers.get(caller.client_id)) |c| {
-                speaking = c.audio.speaking_last_ns + (250 * std.time.ns_per_ms) >= core.now();
-            }
-        }
+        const speaking: bool = switch (core.active_call) {
+            .none, .connecting => false,
+            .connected => |*ac| speaking: {
+                const threshold_ns = core.now() - 250 * std.time.ns_per_ms;
+                if (self_client_id != null and caller.client_id == self_client_id.?) {
+                    break :speaking ac.self_speaking_last_ns >= threshold_ns;
+                }
+                if (ac.voice_streams.get(caller.client_id)) |voice| {
+                    break :speaking voice.speaking_last_ns >= threshold_ns;
+                }
+                break :speaking false;
+            },
+        };
 
         if (dvui.timerDoneOrNone(box.data().id)) {
             const millis_per_frame = 300;
@@ -482,43 +487,47 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host,
 
 fn joinedVoice(cl: *ChannelList, core: *Core) !void {
     _ = cl;
-    if (core.active_call) |call| {
-        const hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{
+    const host_id: Host.Id, const channel_id: proto.channel.Id, const wip: bool = switch (core.active_call) {
+        .none => return,
+        .connecting => |*ac| .{ ac.host_id, ac.channel_id, true },
+        .connected => |*ac| .{ ac.host_id, ac.channel_id, false },
+    };
+
+    const hbox = dvui.box(@src(), .{ .dir = .horizontal }, .{
+        .expand = .horizontal,
+        .margin = .{ .x = 8, .w = 8 },
+    });
+    defer hbox.deinit();
+
+    {
+        const vbox = dvui.box(@src(), .{ .dir = .vertical }, .{
             .expand = .horizontal,
-            .margin = .{ .x = 8, .w = 8 },
         });
-        defer hbox.deinit();
+        defer vbox.deinit();
 
-        {
-            const vbox = dvui.box(@src(), .{ .dir = .vertical }, .{
-                .expand = .horizontal,
-            });
-            defer vbox.deinit();
+        dvui.labelNoFmt(@src(), if (wip) "Voice Connecting" else "Voice Connected", .{}, .{
+            .font = dvui.Font.theme(.heading).larger(-2),
+        });
 
-            dvui.labelNoFmt(@src(), "Voice Connected", .{}, .{
-                .font = dvui.Font.theme(.heading).larger(-2),
-            });
+        const host = core.getHost(host_id).?;
+        const channel = host.getChannel(channel_id).?;
 
-            const h = core.getHost(call.host_id).?;
-            const v = h.getChannel(call.voice_id).?;
+        dvui.label(@src(), "{s} / {s}", .{ channel.name, host.name }, .{
+            .font = dvui.Font.theme(.body).larger(-2),
+        });
+    }
 
-            dvui.label(@src(), "{s} / {s}", .{ v.name, h.name }, .{
-                .font = dvui.Font.theme(.body).larger(-2),
-            });
-        }
+    const mute_label = switch (core.audio.capture_mute_state) {
+        .muted => "Unmute",
+        .unmuted => "Mute",
+    };
 
-        const mute_label = switch (call.muted) {
-            .muted => "Unmute",
-            .unmuted => "Mute",
-        };
+    if (dvui.button(@src(), mute_label, .{}, .{ .expand = .vertical })) {
+        try core.callSetMute(core.audio.capture_mute_state.not());
+    }
 
-        if (dvui.button(@src(), mute_label, .{}, .{ .expand = .vertical })) {
-            try core.callSetMute(call.muted.not());
-        }
-
-        if (dvui.button(@src(), "Leave", .{}, .{ .expand = .vertical })) {
-            try core.callLeave();
-        }
+    if (dvui.button(@src(), "Leave", .{}, .{ .expand = .vertical })) {
+        try core.callLeave();
     }
 }
 

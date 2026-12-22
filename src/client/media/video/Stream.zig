@@ -56,7 +56,7 @@ const FrameIndex = enum(u2) { none = 3, _ };
 
 pub fn create(
     core: *Core,
-    profile: enum { screen, camera },
+    profile: proto.media.StreamKind.Video,
     format: proto.media.Format,
     extradata: []const u8,
 ) !*video.Stream {

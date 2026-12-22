@@ -573,6 +573,21 @@ pub fn getUserDisplay(host: *Host, user_id: proto.user.Id) ?struct {
     return .{ .name = u.display_name, .avatar = u.avatar };
 }
 
+pub fn getClientVoiceCall(host: *Host, client_id: proto.client.Id) ?struct {
+    channel: proto.channel.Id,
+    sharing_camera: bool,
+    sharing_screen: bool,
+} {
+    const u = host.getUser(client_id.user_id) orelse return null;
+    const ac = &(u.active_call orelse return null);
+    if (ac.client_slot != client_id.slot) return null;
+    return .{
+        .channel = ac.channel,
+        .sharing_camera = ac.sharing_camera != null,
+        .sharing_screen = ac.sharing_screen != null,
+    };
+}
+
 pub fn addOrUpdateUser(host: *Host, gpa: Allocator, update: *const proto.user.Update) Allocator.Error!void {
     var string_arena_state = host.string_arena.promote(gpa);
     defer host.string_arena = string_arena_state.state;
