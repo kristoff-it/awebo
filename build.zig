@@ -39,6 +39,12 @@ pub fn build(b: *std.Build) void {
         "(server option) echo a client's audio back to them",
     ) orelse false;
 
+    const debug_log = b.option(
+        bool,
+        "debug-log",
+        "(server option) force-enable debug logs in optimized builds",
+    ) orelse false;
+
     const server_version = b.option(
         []const u8,
         "override-version",
@@ -63,7 +69,7 @@ pub fn build(b: *std.Build) void {
         "Use dummy OS interfaces for A/V in client",
     ) orelse false;
 
-    const server, const server_test = setupServer(b, target, optimize, dep_optimize, slow, echo, server_version, incremental);
+    const server, const server_test = setupServer(b, target, optimize, dep_optimize, slow, echo, debug_log, server_version, incremental);
     b.installArtifact(server);
 
     const gui, const gui_test = setupGui(b, target, optimize, dep_optimize, client_local_cache, client_dummy, incremental);
@@ -118,6 +124,7 @@ pub fn setupServer(
     dep_optimize: std.builtin.OptimizeMode,
     slow: bool,
     echo: bool,
+    debug_log: bool,
     version: []const u8,
     incremental: bool,
 ) struct { *std.Build.Step.Compile, *std.Build.Step.Compile } {
@@ -161,6 +168,7 @@ pub fn setupServer(
     options.addOption(bool, "slow", slow);
     options.addOption(bool, "echo", echo);
     options.addOption([]const u8, "version", version);
+    options.addOption(bool, "debug_log", debug_log);
 
     server.root_module.addOptions("options", options);
     server.root_module.addImport("folders", folders.module("known-folders"));
@@ -570,7 +578,7 @@ pub fn setupCi(b: *std.Build, step: *std.Build.Step, dep_optimize: std.builtin.O
         const target = b.resolveTargetQuery(t);
         const optimize = .debug;
 
-        const server, const server_test = setupServer(b, target, optimize, dep_optimize, false, false, zon.version, false);
+        const server, const server_test = setupServer(b, target, optimize, dep_optimize, false, false, false, zon.version, false);
         const gui, const gui_test = setupGui(b, target, optimize, dep_optimize, false, false, false);
         // const tui, const tui_test = setupTui(b, target, optimize, dep_optimize, zon.version, false, false);
         const dummy_gui, const dummy_gui_test = setupGui(b, target, optimize, dep_optimize, false, true, false);

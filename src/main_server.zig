@@ -10,6 +10,10 @@ const invite = @import("server/cli/invite.zig");
 const user = @import("server/cli/user.zig");
 const role = @import("server/cli/role.zig");
 
+pub const std_options: std.Options = .{
+    .log_level = if (options.debug_log) .debug else std.log.default_level,
+};
+
 pub const Resource = enum {
     server,
     user,
