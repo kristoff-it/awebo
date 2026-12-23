@@ -373,6 +373,14 @@ fn captureSessionLoop(
         // error or some other kind of malfunction).
         if (i.display.flush() != .SUCCESS) @panic("flush failed");
 
+        const now: Io.Timestamp = .now(io, .awake);
+
+        const next_frame_index = (@as(u96, @intCast(start_time.durationTo(now).toNanoseconds())) * config.fps / std.time.ns_per_s) + 1;
+        if (next_frame_index > frame_index) {
+            log.warn("screen capture running behind, dropping {d} frames", .{next_frame_index - frame_index});
+            frame_index = @intCast(next_frame_index);
+        }
+
         const delta_from_start_ms: u64 = frame_index * std.time.ms_per_s / config.fps;
         const capture_at = start_time.addDuration(.fromMilliseconds(@intCast(delta_from_start_ms)));
         try std.Io.Timeout.sleep(.{ .deadline = capture_at.withClock(.awake) }, io);
