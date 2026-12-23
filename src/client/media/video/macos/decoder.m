@@ -149,7 +149,9 @@ CVPixelBufferRef decoderManagerFrame(void *ptr, UInt8 *data, size_t data_len) {
       manager.session, sampleBuffer, 0, 0,
       ^(OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef imageBuffer,
         CMTime pts, CMTime duration) {
-        if (status == noErr && !(flags & kVTDecodeInfo_FrameDropped)) {
+        // Accept any imageBuffer, regardless of errors.
+        // if (status == noErr && !(flags & kVTDecodeInfo_FrameDropped)) {
+        if (imageBuffer != NULL) {
           CFRetain(imageBuffer);
           pixelBuffer = imageBuffer;
         }
@@ -160,11 +162,9 @@ CVPixelBufferRef decoderManagerFrame(void *ptr, UInt8 *data, size_t data_len) {
   CFRelease(sampleBuffer);
 
   if (status != noErr) {
-    NSLog(@"failed to decode frame: %d", (int)status);
-    if (pixelBuffer != NULL)
-      CFRelease(pixelBuffer);
-    return NULL;
+    NSLog(@"error decoding frame: %d", (int)status);
   }
+
   if (pixelBuffer == NULL) {
     NSLog(@"failed to decode frame: no pixel buffer");
     return NULL;
