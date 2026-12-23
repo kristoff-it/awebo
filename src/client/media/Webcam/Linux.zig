@@ -207,14 +207,11 @@ fn captureThreadFallible(
 
     var decoder: ?video.Decoder = switch (src.pixel_format) {
         else => null,
-        .compressed => |codec| video.Decoder.init(gpa, .{
+        .compressed => |codec| try video.Decoder.init(gpa, .{
             .width = @intCast(src.width),
             .height = @intCast(src.height),
             .fps = @intCast(src.fps),
-        }, codec, &.{}) catch |err| switch (err) {
-            else => |e| return e,
-            error.NoSuitableCodec => return error.Failed,
-        },
+        }, codec, &.{}),
     };
     defer if (decoder) |*d| d.deinit(gpa);
 

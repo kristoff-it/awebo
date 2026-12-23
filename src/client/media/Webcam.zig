@@ -2,6 +2,7 @@ const WebcamCapture = @This();
 
 const builtin = @import("builtin");
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const Io = std.Io;
 const proto = @import("../../proto.zig");
@@ -69,7 +70,10 @@ pub fn discoverDevicesAndListen(wc: *WebcamCapture, core: *Core) void {
     };
 }
 
-pub fn startCapture(wc: *WebcamCapture, core: *Core) !struct {
+pub fn startCapture(
+    wc: *WebcamCapture,
+    core: *Core,
+) (Allocator.Error || Io.ConcurrentError || error{EncoderInitFail})!struct {
     format: proto.media.Format,
     extradata: []const u8,
 } {

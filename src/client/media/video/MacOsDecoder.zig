@@ -21,8 +21,11 @@ pub fn init(
     config: proto.media.Config,
     codec: video.Codec,
     extradata: []const u8,
-) error{ OutOfMemory, NoSuitableCodec }!Decoder {
-    if (codec != .h264) @panic("TODO: support codecs other than h264 in macos decoder");
+) error{ OutOfMemory, DecoderInitFail }!Decoder {
+    if (codec != .h264) {
+        log.err("TODO: support codecs other than h264 in macos decoder", .{});
+        return error.DecoderInitFail;
+    }
 
     // VideoToolbox only supports H.264 streams in the AVCC format, so it's our job to inspect
     // `extradata` and figure out if it looks like Annex-B or AVCC extradata. If it's Annex-B, we'll
@@ -68,7 +71,9 @@ pub fn init(
         config.height,
         avcc_extradata.ptr,
         avcc_extradata.len,
-    ) orelse return error.OutOfMemory;
+    ) orelse {
+        return error.DecoderInitFail;
+    };
     errdefer manager.deinit();
 
     return .{

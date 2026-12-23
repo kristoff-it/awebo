@@ -38,7 +38,7 @@ pub fn startCapture(i: *Interface, core: *Core, device: ?*WebcamCapture.Device, 
     const config = vc.active.?.config;
     const id = if (device) |d| d.id.ptr else null;
     const ok = i.manager.start(id, config.width, config.height, config.fps);
-    if (!ok) return error.Failed;
+    if (!ok) @panic("failed to start macos camera capture");
 }
 
 pub fn stopCapture(i: *Interface, core: *Core, vc: *video.Capture) void {

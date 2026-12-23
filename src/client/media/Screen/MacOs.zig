@@ -27,7 +27,7 @@ pub fn deinit(macos: *MacOs, core: *Core) void {
     macos.manager.deinit();
 }
 pub const supports_os_picker = true;
-pub fn startCapture(macos: *MacOs, core: *Core, vc: *video.Capture) void {
+pub fn startCapture(macos: *MacOs, core: *Core, vc: *video.Capture) error{}!void {
     _ = core;
     macos.vc = vc;
     macos.manager.showOsPicker(vc.active.?.config);

@@ -3,6 +3,8 @@ const ScreenCapture = @This();
 const builtin = @import("builtin");
 const std = @import("std");
 const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const proto = @import("../../proto.zig");
 const Core = @import("../Core.zig");
 const video = @import("video.zig");
@@ -54,16 +56,16 @@ pub fn startCapture(
     core: *Core,
     config: proto.media.Config,
     display_index: ?u32,
-) !struct {
+) (Allocator.Error || Io.ConcurrentError || error{EncoderInitFail})!struct {
     format: proto.media.Format,
     extradata: []const u8,
 } {
     const codec_config = try sc.vc.start(config);
     if (supports_os_picker) {
         assert(display_index == null);
-        sc.os.startCapture(core, &sc.vc);
+        try sc.os.startCapture(core, &sc.vc);
     } else {
-        sc.os.startCapture(core, &sc.vc, display_index.?);
+        try sc.os.startCapture(core, &sc.vc, display_index.?);
     }
     return .{
         .format = .{ .config = config, .codec = codec_config.codec },

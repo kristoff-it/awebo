@@ -50,7 +50,7 @@ pub fn init(
     config: proto.media.Config,
     codec: video.Codec,
     extradata: []const u8,
-) error{ OutOfMemory, NoSuitableCodec }!Decoder {
+) error{ OutOfMemory, DecoderInitFail }!Decoder {
     _ = gpa;
 
     var packet: *c.AVPacket = c.av_packet_alloc() orelse return error.OutOfMemory;
@@ -67,8 +67,8 @@ pub fn init(
         .mjpeg => c.AV_CODEC_ID_MJPEG,
     };
     const avcodec = c.avcodec_find_decoder(codec_id) orelse {
-        log.debug("unable to find decoder for '{t}'", .{codec});
-        return error.NoSuitableCodec;
+        log.err("unable to find decoder for format '{t}'", .{codec});
+        return error.DecoderInitFail;
     };
 
     var ctx: *c.AVCodecContext = c.avcodec_alloc_context3(avcodec) orelse {
@@ -132,7 +132,7 @@ pub fn init(
                 "unable to open decoder: '{s}'",
                 .{ffmpeg.err2str(ret)},
             );
-            return error.NoSuitableCodec;
+            return error.DecoderInitFail;
         }
     }
     // var pixel_format = codec_ctx.codec[0].pix_fmts;

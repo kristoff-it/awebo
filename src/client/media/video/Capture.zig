@@ -53,7 +53,6 @@ pub fn deinit(vc: *VideoCapture, gpa: Allocator) void {
 
 pub fn start(vc: *VideoCapture, config: proto.media.Config) error{
     OutOfMemory,
-    NoSuitableCodec,
     EncoderInitFail,
 }!EncoderConfig {
     assert(vc.active == null);

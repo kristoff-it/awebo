@@ -385,8 +385,9 @@ pub fn run(core: *Core) Io.Cancelable!void {
                     screen_share.display_index,
                 ) catch |err| switch (err) {
                     error.OutOfMemory => @panic("out of memory"),
-                    error.NoSuitableCodec, error.EncoderInitFail => |e| {
-                        log.err("failed to start screen share: {t}", .{e});
+                    error.ConcurrencyUnavailable => @panic("concurrency unavailable"),
+                    error.EncoderInitFail => {
+                        log.err("failed to start screen share: encoder initialization failed", .{});
                         core.error_messages.append(
                             gpa,
                             "screen share was interrupted due to an error (see logs for more info)",
@@ -437,8 +438,8 @@ pub fn run(core: *Core) Io.Cancelable!void {
                 const stream_info = core.webcam_capture.startCapture(core) catch |err| switch (err) {
                     error.OutOfMemory => @panic("out of memory"),
                     error.ConcurrencyUnavailable => @panic("concurrency unavailable"),
-                    error.NoSuitableCodec, error.EncoderInitFail => |e| {
-                        log.err("failed to start screen share: {t}", .{e});
+                    error.EncoderInitFail => {
+                        log.err("failed to start camera share: encoder initialization failed", .{});
                         core.error_messages.append(
                             gpa,
                             "screen share was interrupted due to an error (see logs for more info)",
@@ -710,9 +711,10 @@ fn callersUpdate(core: *Core, host_id: Host.Id, cu: proto.server.CallersUpdate) 
 
     core.updateActiveCall(host_id, &cu) catch |err| switch (err) {
         error.ConcurrencyUnavailable => @panic("concurrency unavailable"),
-        error.NoSuitableCodec => @panic("no suitable codec for stream"),
         error.OutOfMemory => @panic("out of memory"),
         error.Unexpected => @panic("unexpected"),
+
+        error.DecoderInitFail => @panic("decoder init failure"),
 
         error.OpusBadArg,
         error.OpusBufferTooSmall,

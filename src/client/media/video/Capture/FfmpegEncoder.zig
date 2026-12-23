@@ -11,7 +11,6 @@ pub fn init(
     color_repr: video.ColorRepr,
 ) error{
     OutOfMemory,
-    NoSuitableCodec,
     EncoderInitFail,
 }!video.Capture.EncoderConfig {
     // disable logging from ffmpeg
@@ -116,7 +115,8 @@ pub fn init(
         };
     }
 
-    return error.NoSuitableCodec;
+    log.err("no suitable codec found", .{});
+    return error.EncoderInitFail;
 }
 
 pub fn deinit(e: *Encoder) void {

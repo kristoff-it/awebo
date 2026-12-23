@@ -155,9 +155,9 @@ pub fn startCapture(
     core: *Core,
     vc: *video.Capture,
     display_index: usize,
-) void {
+) Io.ConcurrentError!void {
     assert(core == i.core);
-    i.capture_session_loop = i.core.io.concurrent(captureSessionLoop, .{ i, vc, display_index }) catch @panic("oom");
+    i.capture_session_loop = try i.core.io.concurrent(captureSessionLoop, .{ i, vc, display_index });
 }
 
 pub const CaptureSessionError = error{
