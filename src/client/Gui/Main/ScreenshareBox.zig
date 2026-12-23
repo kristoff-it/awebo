@@ -7,12 +7,18 @@ const Backend = @import("SDLBackend");
 const Core = @import("../../Core.zig");
 const video = @import("../../media/video.zig");
 
-texture: ?dvui.Texture,
+cached_texture: ?struct {
+    width: u16,
+    height: u16,
+    pixel_format: dvui.enums.TexturePixelFormat,
+    color_space: dvui.enums.TextureColorSpace,
+    texture: dvui.Texture,
+},
 visible: bool,
 
-pub const init: ScreenshareBox = .{ .texture = null, .visible = true };
+pub const init: ScreenshareBox = .{ .cached_texture = null, .visible = true };
 
-pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, screen }) !void {
+pub fn draw(sb: *ScreenshareBox, core: *Core, source: enum { camera, screen }) !void {
     const extra = @backingInt(source);
 
     const id = dvui.Id.extendId(null, @src(), extra);
@@ -26,52 +32,72 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
         if (vc.acquireFrontFrame()) |image| {
             defer vc.releaseFrontFrame(core.io);
             const mem_image = image.toMemory();
-            if (sb.texture == null) {
-                sb.texture = try .create(null, .{
+
+            const pixel_format: dvui.enums.TexturePixelFormat = switch (mem_image) {
+                .yuv_planar => |yuv| switch (yuv.subsampling) {
+                    .@"420" => .yuv420p,
+                    .@"422" => .yuv422p,
+                    .@"444" => .yuv444p,
+                    .@"440" => @panic("missing support for yuv440p dvui textures"),
+                    .@"411" => @panic("missing support for yuv411p dvui textures"),
+                },
+                .yuv_packed => |yuv| switch (yuv.layout) {
+                    .yuyv422 => .yuyv422,
+                },
+                .nv12 => .nv12,
+                .rgb => |rgb| switch (rgb.layout) {
+                    .bgra8888 => .bgra_32,
+                    .bgrx8888 => .bgrx_32,
+                    .rgba8888 => .rgba_32,
+                    .rgbx8888 => .rgbx_32,
+                    .abgr8888 => .abgr_32,
+                    .xbgr8888 => .xbgr_32,
+                    .argb8888 => .argb_32,
+                    .xrgb8888 => .xrgb_32,
+                    .bgr888 => .bgr_24,
+                    .rgb888 => .rgb_24,
+                },
+            };
+            const color_space: dvui.enums.TextureColorSpace = switch (mem_image.color()) {
+                .yuv => |yuv_color| switch (yuv_color) {
+                    .bt601v => .bt601_limited,
+                    .bt601f => .bt601_full,
+                    .bt709v => .bt709_limited,
+                    .bt709f => .bt709_full,
+                    .bt2020v => @panic("missing support for BT.2020 dvui textures"),
+                    .bt2020f => @panic("missing support for BT.2020 dvui textures"),
+                },
+                .rgb => |rgb_color| switch (rgb_color) {
+                    .srgb => .srgb,
+                },
+            };
+            if (sb.cached_texture) |*cached| {
+                if (cached.width != vc.active.?.config.width or
+                    cached.height != vc.active.?.config.height or
+                    cached.pixel_format != pixel_format or
+                    cached.color_space != color_space)
+                {
+                    cached.texture.destroyLater();
+                    sb.cached_texture = null;
+                }
+            }
+            if (sb.cached_texture == null) {
+                const tex: dvui.Texture = try .create(null, .{
                     .width = vc.active.?.config.width,
                     .height = vc.active.?.config.height,
                     .interpolation = .linear,
-                    .format = switch (mem_image) {
-                        .yuv_planar => |yuv| switch (yuv.subsampling) {
-                            .@"420" => .yuv420p,
-                            .@"422" => .yuv422p,
-                            .@"444" => .yuv444p,
-                            .@"440" => @panic("missing support for yuv440p dvui textures"),
-                            .@"411" => @panic("missing support for yuv411p dvui textures"),
-                        },
-                        .yuv_packed => |yuv| switch (yuv.layout) {
-                            .yuyv422 => .yuyv422,
-                        },
-                        .nv12 => .nv12,
-                        .rgb => |rgb| switch (rgb.layout) {
-                            .bgra8888 => .bgra_32,
-                            .bgrx8888 => .bgrx_32,
-                            .rgba8888 => .rgba_32,
-                            .rgbx8888 => .rgbx_32,
-                            .abgr8888 => .abgr_32,
-                            .xbgr8888 => .xbgr_32,
-                            .argb8888 => .argb_32,
-                            .xrgb8888 => .xrgb_32,
-                            .bgr888 => .bgr_24,
-                            .rgb888 => .rgb_24,
-                        },
-                    },
-                    .color_space = switch (mem_image.color()) {
-                        .yuv => |yuv_color| switch (yuv_color) {
-                            .bt601v => .bt601_limited,
-                            .bt601f => .bt601_full,
-                            .bt709v => .bt709_limited,
-                            .bt709f => .bt709_full,
-                            .bt2020v => @panic("missing support for BT.2020 dvui textures"),
-                            .bt2020f => @panic("missing support for BT.2020 dvui textures"),
-                        },
-                        .rgb => |rgb_color| switch (rgb_color) {
-                            .srgb => .srgb,
-                        },
-                    },
+                    .format = pixel_format,
+                    .color_space = color_space,
                 });
+                sb.cached_texture = .{
+                    .width = vc.active.?.config.width,
+                    .height = vc.active.?.config.height,
+                    .pixel_format = pixel_format,
+                    .color_space = color_space,
+                    .texture = tex,
+                };
             }
-            const tex = &sb.texture.?;
+            const tex = &sb.cached_texture.?.texture;
             switch (mem_image) {
                 .yuv_planar => |yuv| {
                     try tex.updatePlanar(&.{
@@ -104,7 +130,7 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, comptime source: enum { camera, sc
         dvui.timer(id, wait);
     }
 
-    const tex = sb.texture orelse return;
+    const tex = (sb.cached_texture orelse return).texture;
 
     const preview_width_pixels: u32 = 160 * 3;
     const preview_height_pixels: u32 = preview_width_pixels *| tex.height / tex.width;
