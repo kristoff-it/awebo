@@ -217,7 +217,7 @@ fn channelList(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host) !void 
         @src(),
         .{},
         .{
-            .expand = .vertical,
+            .expand = .both,
             // .color_fill = .{ .name = .fill_window },
         },
     );
@@ -617,7 +617,7 @@ fn renderAVDebugWindow(cl: *ChannelList, core: *Core) void {
             .stream_kind = .camera,
             .is_preview = true,
             .source = .{ .capture = &core.webcam_capture.vc },
-        }) catch |err| switch (err) {
+        }, .floating) catch |err| switch (err) {
             error.Canceled => core.io.recancel(),
         };
     }

@@ -1,5 +1,6 @@
 const VideoStreamWindow = @This();
 
+position: Position,
 id_extra: u32,
 visible: bool,
 stats: bool,
@@ -11,8 +12,11 @@ cached_texture: ?struct {
     texture: dvui.Texture,
 },
 
+pub const Position = enum { floating, fixed };
+
 pub fn init(id_extra: u32) VideoStreamWindow {
     return .{
+        .position = .fixed,
         .id_extra = id_extra,
         .visible = true,
         .stats = false,
@@ -26,7 +30,7 @@ pub fn deinit(vsw: *VideoStreamWindow) void {
     }
 }
 
-pub fn draw(vsw: *VideoStreamWindow, core: *Core, opts: struct {
+pub const DrawOptions = struct {
     caller_display_name: []const u8,
     stream_kind: proto.media.StreamKind.Video,
     is_preview: bool,
@@ -34,10 +38,39 @@ pub fn draw(vsw: *VideoStreamWindow, core: *Core, opts: struct {
         capture: *video.Capture,
         stream: *video.Stream,
     },
-}) std.Io.Cancelable!void {
-    const id_extra = vsw.id_extra;
+};
 
+pub fn draw(vsw: *VideoStreamWindow, core: *Core, opts: DrawOptions, position: Position) std.Io.Cancelable!void {
     if (!vsw.visible) return;
+    if (vsw.position != position) return;
+    switch (vsw.position) {
+        .floating => {
+            const window = dvui.floatingWindow(@src(), .{ .resize = .preserve_aspect_ratio }, .{
+                .id_extra = vsw.id_extra,
+                .padding = .all(0),
+                .margin = .all(0),
+                // Remove the default border on the floating window itself; instead we'll add our
+                // own border within the window in `drawInner`.
+                .border = .all(0),
+            });
+            defer window.deinit();
+            try vsw.drawInner(core, opts);
+        },
+        .fixed => {
+            const box = dvui.box(@src(), .{}, .{
+                .id_extra = vsw.id_extra,
+                .padding = .all(0),
+                .margin = .all(12),
+            });
+            defer box.deinit();
+            try vsw.drawInner(core, opts);
+        },
+    }
+}
+fn drawInner(vsw: *VideoStreamWindow, core: *Core, opts: DrawOptions) std.Io.Cancelable!void {
+    std.debug.assert(vsw.visible);
+
+    const id_extra = vsw.id_extra;
 
     const format: proto.media.Format = switch (opts.source) {
         .capture => |vc| vc.active.?.format,
@@ -54,45 +87,33 @@ pub fn draw(vsw: *VideoStreamWindow, core: *Core, opts: struct {
         },
     }
 
-    const preview_width_pixels: u32 = 160 * 3;
-    const preview_height_pixels: u32 = preview_width_pixels *| format.config.height / format.config.width;
+    const preview_height_pixels: u32 = 360;
+    const preview_width_pixels: u32 = preview_height_pixels *| format.config.width / format.config.height;
 
-    const initial_position: f32 = @floatFromInt(id_extra);
-    const window = dvui.floatingWindow(@src(), .{ .resize = .preserve_aspect_ratio }, .{
+    // Fill the window with an overlay so that our controls & labels in the different corners of the
+    // window don't affect one another's positions. This overlay expands to cover the surrounding
+    // window or box; we'll draw our texture on its content rect, then use the overlay to add any
+    // controls or labels we want.
+    const overlay = dvui.overlay(@src(), .{
         .id_extra = id_extra,
-        .gravity_x = @mod(0.2 * initial_position, 1.0),
-        .gravity_y = @mod(@floor(0.2 * initial_position) * 0.25, 1.0),
-        .padding = .all(0),
-        .margin = .all(0),
-        .expand = .ratio,
+        .padding = .all(4),
+        .expand = .both,
         .min_size_content = .{
             .w = @floatFromInt(preview_width_pixels),
             .h = @floatFromInt(preview_height_pixels),
         },
-        // We force the window's border to have square corners instead of rounded corners because
-        // the perfectly rectangular video stream obscures the rounded corners.
+        // We force the video's border to have square corners instead of rounded corners because the
+        // perfectly rectangular video stream texture obscures the rounded corners.
         .border = .all(2),
         .corners = .square,
-    });
-    defer window.deinit();
-
-    // Fill the window with an overlay so that our controls & labels in the different corners of the
-    // window don't affect one another's positions. This also work around a small DVUI bug where if
-    // we query `window.contentRectScale()`, we get a rectange which includes the border, causing us
-    // to render the video texture over the border (which we don't want). Since we have this overlay
-    // covering the window's contents, we can instead draw the video texture over its
-    // `backgroundRectScale` (the video texture is effectively a background for the overlay!).
-    var overlay = dvui.overlay(@src(), .{
-        .id_extra = id_extra,
-        .padding = .all(4),
-        .expand = .both,
     });
     defer overlay.deinit();
 
     const overlay_label_opts: dvui.Options = .{
         .id_extra = id_extra,
         .background = true,
-        .color_fill = .fromColor(.{ .r = 0x00, .g = 0x00, .b = 0x00, .a = 0xa0 }), // slightly transparent black
+        // Slightly transparent black background, so that the text is legible.
+        .color_fill = .fromColor(.{ .r = 0x00, .g = 0x00, .b = 0x00, .a = 0x80 }),
         .color_text = .white,
         .padding = .all(2),
     };
@@ -123,6 +144,25 @@ pub fn draw(vsw: *VideoStreamWindow, core: *Core, opts: struct {
         .margin = .all(0),
     })) {
         vsw.visible = false;
+    }
+
+    switch (vsw.position) {
+        .floating => if (dvui.button(@src(), "Return to list", .{}, .{
+            .id_extra = id_extra,
+            .gravity_x = 0.0,
+            .gravity_y = 1.0,
+            .margin = .{ .h = 5 },
+        })) {
+            vsw.position = .fixed;
+        },
+        .fixed => if (dvui.button(@src(), "Pop out", .{}, .{
+            .id_extra = id_extra,
+            .gravity_x = 0.0,
+            .gravity_y = 1.0,
+            .margin = .{ .h = 5 },
+        })) {
+            vsw.position = .floating;
+        },
     }
 
     dvui.label(@src(), "{s} {t}{s}", .{

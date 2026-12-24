@@ -5,34 +5,30 @@ const Allocator = std.mem.Allocator;
 const dvui = @import("dvui");
 const proto = @import("../../../proto.zig");
 const Core = @import("../../Core.zig");
-const VideoStreamWindow = @import("VideoStreamWindow.zig");
 
 const Resolution = enum { source, @"1440p", @"1080p", @"720p" };
 const Fps = enum { @"5", @"15", @"30", @"60" };
 
-textureBin: std.ArrayList(dvui.Texture) = .empty,
 show_screenshare_window: bool = false,
 screen_config: struct {
     resolution: Resolution = .@"1080p",
     fps: Fps = .@"30",
     display_idx: u32 = 0,
 } = .{},
-camera_preview: VideoStreamWindow = .init(0),
-screen_preview: VideoStreamWindow = .init(1),
-streams: std.array_hash_map.Auto(proto.media.StreamId, VideoStreamWindow) = .empty,
-next_video_stream_id: u32 = 2,
 
-pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
-    _ = frozen;
-
-    while (vp.textureBin.pop()) |t| t.destroyLater();
-
+pub fn draw(
+    vp: *VoicePanel,
+    core: *Core,
+    camera_preview_visible: ?*bool,
+    screen_preview_visible: ?*bool,
+) !void {
     var box = dvui.box(
         @src(),
         .{ .dir = .vertical },
         .{
             .expand = .both,
             .min_size_content = .{ .h = 40 },
+            .padding = .{ .x = 8, .y = 4, .w = 8, .h = 4 },
             .background = true,
         },
     );
@@ -77,26 +73,32 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         try vp.configureScreensharePopup(core);
     }
 
-    if (ac.sharing_screen != .off and !vp.screen_preview.visible) {
-        var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
-            .expand = .horizontal,
-            .border = .all(1),
-        });
-        defer session_box.deinit();
-        dvui.label(@src(), "screen preview", .{}, .{});
-        if (dvui.button(@src(), "Watch", .{}, .{})) {
-            vp.screen_preview.visible = true;
+    if (camera_preview_visible) |visible| {
+        if (!visible.*) {
+            var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
+                .expand = .horizontal,
+                .border = .all(1),
+                .margin = .all(4),
+            });
+            defer session_box.deinit();
+            dvui.label(@src(), "camera preview", .{}, .{});
+            if (dvui.button(@src(), "Watch", .{}, .{})) {
+                visible.* = true;
+            }
         }
     }
-    if (ac.sharing_camera != .off and !vp.camera_preview.visible) {
-        var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
-            .expand = .horizontal,
-            .border = .all(1),
-        });
-        defer session_box.deinit();
-        dvui.label(@src(), "camera preview", .{}, .{});
-        if (dvui.button(@src(), "Watch", .{}, .{})) {
-            vp.camera_preview.visible = true;
+    if (screen_preview_visible) |visible| {
+        if (!visible.*) {
+            var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
+                .expand = .horizontal,
+                .border = .all(1),
+                .margin = .all(4),
+            });
+            defer session_box.deinit();
+            dvui.label(@src(), "screen preview", .{}, .{});
+            if (dvui.button(@src(), "Watch", .{}, .{})) {
+                visible.* = true;
+            }
         }
     }
 
@@ -126,16 +128,11 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                 continue;
             };
 
-            if (ac.video_streams.contains(stream_id)) {
-                const gop = try vp.streams.getOrPut(core.gpa, stream_id);
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = .init(vp.next_video_stream_id);
-                    vp.next_video_stream_id += 1;
-                }
-            } else {
+            if (!ac.video_streams.contains(stream_id)) {
                 var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
                     .expand = .horizontal,
                     .border = .all(1),
+                    .margin = .all(4),
                     .id_extra = (caller.client_id.toInt() << 1) + @backingInt(kind),
                 });
                 defer session_box.deinit();
@@ -169,68 +166,6 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                     } });
                 }
             }
-        }
-    }
-
-    if (vp.streams.count() == 0 and
-        ac.sharing_screen == .off and
-        ac.sharing_camera == .off)
-    {
-        return;
-    }
-
-    const timer_id = dvui.Id.extendId(null, @src(), 0);
-    const millis_per_frame = std.time.ms_per_s / 60;
-    const millis = @divFloor(dvui.frameTimeNS(), 1_000_000);
-    const left = @as(i32, @intCast(@rem(millis, millis_per_frame)));
-    const wait = 1000 * (millis_per_frame - left);
-    dvui.timer(timer_id, wait);
-
-    if (ac.sharing_screen != .off) {
-        try vp.screen_preview.draw(core, .{
-            .caller_display_name = h.getUserDisplay(h.self_user_id).?.name,
-            .stream_kind = .screen,
-            .is_preview = true,
-            .source = .{ .capture = &core.screen_capture.vc },
-        });
-    }
-
-    if (ac.sharing_camera != .off) {
-        try vp.camera_preview.draw(core, .{
-            .caller_display_name = h.getUserDisplay(h.self_user_id).?.name,
-            .stream_kind = .camera,
-            .is_preview = true,
-            .source = .{ .capture = &core.webcam_capture.vc },
-        });
-    }
-
-    var index: usize = 0;
-    while (index < vp.streams.count()) {
-        const stream_id = vp.streams.keys()[index];
-        const stream_window = &vp.streams.values()[index];
-
-        const stream = ac.video_streams.get(stream_id) orelse {
-            // This stream no longer exists, so we should delete its window too.
-            stream_window.deinit();
-            vp.streams.swapRemoveAt(index);
-            continue;
-        };
-
-        index += 1; // for next time
-
-        try stream_window.draw(core, .{
-            .caller_display_name = h.getUserDisplay(stream_id.client_id.user_id).?.name,
-            .stream_kind = switch (stream_id.kind) {
-                .camera => .camera,
-                .screen => .screen,
-                .voice => unreachable,
-                .reserved => unreachable,
-            },
-            .is_preview = false,
-            .source = .{ .stream = stream },
-        });
-        if (!stream_window.visible) {
-            try core.putEvent(.{ .share_session_leave = stream_id });
         }
     }
 }

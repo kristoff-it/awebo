@@ -7,7 +7,7 @@ const Core = @import("Core.zig");
 active_scene: ActiveScene = .main,
 scenes: struct {
     empty: @import("Gui/Empty.zig") = .{},
-    main: @import("Gui/Main.zig") = .{},
+    main: @import("Gui/Main.zig") = .init,
     settings: @import("Gui/Settings.zig") = .{},
 } = .{},
 
@@ -38,8 +38,4 @@ pub fn draw(gui: *Gui, core: *Core) !void {
         .user_settings => gui.scenes.settings.draw(core, &gui.active_scene),
         else => @panic("TODO"),
     }
-}
-
-pub fn deinit(gui: *Gui, gpa: std.mem.Allocator) void {
-    gui.scenes.main.deinit(gpa);
 }
