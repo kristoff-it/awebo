@@ -303,7 +303,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                 break :preview_height preview_width_pixels *| height / width;
             };
 
-            const w = dvui.floatingWindow(@src(), .{}, .{
+            const w = dvui.floatingWindow(@src(), .{ .resize = .preserve_aspect_ratio }, .{
                 .id_extra = (caller.client_id.toInt() << 1) + @backingInt(kind),
                 .gravity_x = 1.0 - pos_offset,
                 .gravity_y = 1.0 - pos_offset,

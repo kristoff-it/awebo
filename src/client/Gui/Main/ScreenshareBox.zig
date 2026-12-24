@@ -138,7 +138,7 @@ pub fn draw(sb: *ScreenshareBox, core: *Core, source: enum { camera, screen }) !
     if (!sb.visible) return;
 
     const extraf: f32 = @floatFromInt(extra);
-    const w = dvui.floatingWindow(@src(), .{}, .{
+    const w = dvui.floatingWindow(@src(), .{ .resize = .preserve_aspect_ratio }, .{
         .id_extra = extra,
         .gravity_x = 1.0 - 0.5 * extraf,
         .gravity_y = 1.0 - 0.5 * extraf,

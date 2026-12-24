@@ -9,8 +9,8 @@
             .hash = "miniaudio-0.11.25-LWmAGwwgAAAdQQ-kMRYz0yW-p-KQkFKDSZI3RlC1YWN8",
         },
         .dvui = .{
-            .url = "git+https://github.com/david-vanderson/dvui?ref=tex-pix-fmt-rgb24#1841e5874785fca6eec5f486b884c1fe76a5e3f2",
-            .hash = "dvui-0.6.0-dev-AQFJmfdABAGkgP3ckngn6PhlV0BoejIvDQSYiDE-_2aj",
+            .url = "git+https://github.com/david-vanderson/dvui#39a36ee57854aaaf6fa394623b2dd3c0aa74524f",
+            .hash = "dvui-0.6.0-dev-AQFJmUJ2BAEsqGRE1CC7UMJy59ncE9D9ntGbw0skpVLy",
         },
         .opus = .{
             .url = "git+https://github.com/allyourcodebase/opus?ref=0.17-dev#7fc2bef07389ad5731d670099774e8368f83f61b",
