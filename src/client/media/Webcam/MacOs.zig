@@ -35,7 +35,7 @@ pub fn discoverDevicesAndListen(i: *Interface, core: *Core, wc: *WebcamCapture) 
 pub fn startCapture(i: *Interface, core: *Core, device: ?*WebcamCapture.Device, vc: *video.Capture) !void {
     _ = core;
     i.vc = vc;
-    const config = vc.active.?.config;
+    const config = vc.active.?.format.config;
     const id = if (device) |d| d.id.ptr else null;
     const ok = i.manager.start(id, config.width, config.height, config.fps);
     if (!ok) @panic("failed to start macos camera capture");

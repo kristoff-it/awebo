@@ -140,8 +140,8 @@ pub fn encode(
     pts_ms: u64,
 ) error{AlreadyReported}!void {
     e.frame.pts = @intCast(pts_ms);
-    e.frame.width = vc.active.?.config.width;
-    e.frame.height = vc.active.?.config.height;
+    e.frame.width = vc.active.?.format.config.width;
+    e.frame.height = vc.active.?.format.config.height;
     ffmpeg.imageToAvFrame(image, e.frame, e.ctx.hw_frames_ctx);
 
     // If any of the following assertions trigger, an input image had a different color

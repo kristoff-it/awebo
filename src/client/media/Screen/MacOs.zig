@@ -30,7 +30,7 @@ pub const supports_os_picker = true;
 pub fn startCapture(macos: *MacOs, core: *Core, vc: *video.Capture) error{}!void {
     _ = core;
     macos.vc = vc;
-    macos.manager.showOsPicker(vc.active.?.config);
+    macos.manager.showOsPicker(vc.active.?.format.config);
 }
 pub fn stopCapture(macos: *MacOs, core: *Core, vc: *video.Capture) void {
     assert(vc == macos.vc);

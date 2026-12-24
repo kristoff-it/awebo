@@ -36,6 +36,13 @@ submitted_buf: []u8,
 /// logs in that case.
 restarting: bool,
 
+/// These stats aren't used for computing our target buffer duration or anything, they're just
+/// returned by `getStats` for debugging.
+last_keyframe: struct {
+    seq: u32,
+    submit: ?Io.Timestamp,
+},
+
 fn updateTarget(pb: *PacketBuffer, io: Io) void {
     const est_max_keyframe_chunks = 150 *| pb.src_bitrate / 1_000_000;
 
@@ -164,9 +171,9 @@ fn updateTarget(pb: *PacketBuffer, io: Io) void {
     pb.allowance = .fromNanoseconds(@round(@max(2.0 * inter_packet_delta_stddev, inter_packet_delta_avg)));
     pb.last_target_update = .now(io, .awake);
 
-    log.debug("inter-packet delta: {f} (σ = {f})", .{ Io.Duration.fromNanoseconds(@round(inter_packet_delta_avg)), Io.Duration.fromNanoseconds(@round(inter_packet_delta_stddev)) });
-    log.debug("intra-keyframe delta: {f} (σ = {f})", .{ Io.Duration.fromNanoseconds(@round(intra_keyframe_delta_avg)), Io.Duration.fromNanoseconds(@round(intra_keyframe_delta_stddev)) });
-    log.debug("target buffer duration: {f} +/- {f}", .{ pb.target_buffered_duration, pb.allowance });
+    //log.debug("inter-packet delta: {f} (σ = {f})", .{ Io.Duration.fromNanoseconds(@round(inter_packet_delta_avg)), Io.Duration.fromNanoseconds(@round(inter_packet_delta_stddev)) });
+    //log.debug("intra-keyframe delta: {f} (σ = {f})", .{ Io.Duration.fromNanoseconds(@round(intra_keyframe_delta_avg)), Io.Duration.fromNanoseconds(@round(intra_keyframe_delta_stddev)) });
+    //log.debug("target buffer duration: {f} +/- {f}", .{ pb.target_buffered_duration, pb.allowance });
 }
 
 pub fn init(max_chunk_len: usize, max_buffered_duration: Io.Duration, src_bitrate: u32) PacketBuffer {
@@ -192,6 +199,7 @@ pub fn init(max_chunk_len: usize, max_buffered_duration: Io.Duration, src_bitrat
             .keyframe = undefined,
             .num_chunks = undefined,
             .num_pending_chunks = undefined,
+            .num_late_chunks = undefined,
             .last_chunk_len = undefined,
             .chunk_bits = &.{},
             .buf = &.{},
@@ -199,6 +207,10 @@ pub fn init(max_chunk_len: usize, max_buffered_duration: Io.Duration, src_bitrat
         }),
         .submitted_buf = &.{},
         .restarting = false,
+        .last_keyframe = .{
+            .seq = 0,
+            .submit = null,
+        },
     };
 }
 
@@ -223,6 +235,8 @@ pub const SubmittedPacket = struct {
 pub fn restartFromKeyframe(pb: *PacketBuffer, io: Io) Io.Cancelable!SubmittedPacket {
     try pb.mutex.lock(io);
     defer pb.mutex.unlock(io);
+
+    pb.last_keyframe = .{ .seq = 0, .submit = null };
 
     pb.restarting = true;
     defer pb.restarting = false;
@@ -341,6 +355,9 @@ fn nextPacketInner(pb: *PacketBuffer, io: Io) SubmittedPacket {
             p.seq, p.num_pending_chunks, p.num_chunks,
         });
     }
+    if (p.keyframe) {
+        pb.last_keyframe = .{ .seq = p.seq, .submit = .now(io, .awake) };
+    }
     return .{
         .seq = p.seq,
         .keyframe = p.keyframe,
@@ -358,6 +375,7 @@ pub const Packet = struct {
     keyframe: bool,
     num_chunks: u16,
     num_pending_chunks: u16,
+    num_late_chunks: u16,
     last_chunk_len: u16,
     chunk_bits: []u8,
     buf: []u8,
@@ -374,6 +392,7 @@ pub const Packet = struct {
             .keyframe = undefined,
             .num_chunks = undefined,
             .num_pending_chunks = undefined,
+            .num_late_chunks = undefined,
             .last_chunk_len = undefined,
             .chunk_bits = p.chunk_bits,
             .buf = p.buf,
@@ -393,6 +412,7 @@ pub const Packet = struct {
             .keyframe = opts.keyframe,
             .num_chunks = opts.num_chunks,
             .num_pending_chunks = opts.num_chunks,
+            .num_late_chunks = 0,
             .last_chunk_len = 0,
             .chunk_bits = p.chunk_bits,
             .buf = p.buf,
@@ -440,7 +460,9 @@ pub const Packet = struct {
         p.num_pending_chunks -= 1;
 
         if (p.seq < pb.head_seq) {
-            // late chunk
+            // Late chunk, but don't mark it as late in the stats if we're restarting, because in
+            // that case we're skipping through packets as fast as possible so everything is late!
+            if (!pb.restarting) p.num_late_chunks += 1;
             return;
         }
 
@@ -567,6 +589,53 @@ pub fn receiveChunk(pb: *PacketBuffer, io: Io, gpa: Allocator, opts: struct {
     }
 
     pb.new_chunk.signal(io);
+}
+
+pub fn getStats(pb: *PacketBuffer, io: Io) Io.Cancelable!struct {
+    buffer_duration: Io.Duration,
+    jitter_allowance: Io.Duration,
+    gop_duration: Io.Duration,
+    keyframe_chunks: struct { total: u64, late: u64, lost: u64 },
+    recent_chunks: struct { total: u64, late: u64, lost: u64 },
+} {
+    try pb.mutex.lock(io);
+    defer pb.mutex.unlock(io);
+    return .{
+        .buffer_duration = pb.target_buffered_duration,
+        .jitter_allowance = pb.allowance,
+        .gop_duration = gop_duration: {
+            const gop_start = pb.last_keyframe.submit orelse break :gop_duration .zero;
+            break :gop_duration gop_start.untilNow(io, .awake);
+        },
+        .keyframe_chunks = keyframe_chunks: {
+            const distance: PacketIndex = @truncate(pb.head_seq - pb.last_keyframe.seq);
+            const keyframe_index: PacketIndex = pb.head -% distance;
+            if (pb.last_keyframe.seq == 0 or
+                pb.packets[keyframe_index].seq != pb.last_keyframe.seq)
+            {
+                break :keyframe_chunks .{ .total = 0, .late = 0, .lost = 0 };
+            }
+            const keyframe = &pb.packets[keyframe_index];
+            break :keyframe_chunks .{
+                .total = keyframe.num_chunks,
+                .late = keyframe.num_late_chunks,
+                .lost = keyframe.num_pending_chunks,
+            };
+        },
+        .recent_chunks = chunks: {
+            var total: u64 = 0;
+            var late: u64 = 0;
+            var lost: u64 = 0;
+            for (&pb.packets) |*packet| {
+                if (packet.seq == 0) continue;
+                if (packet.seq > pb.head_seq) continue;
+                total += packet.num_chunks;
+                late += packet.num_late_chunks;
+                lost += packet.num_pending_chunks;
+            }
+            break :chunks .{ .total = total, .late = late, .lost = lost };
+        },
+    };
 }
 
 const std = @import("std");

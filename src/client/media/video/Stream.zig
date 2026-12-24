@@ -17,21 +17,10 @@ pub const Frame = struct {
     image: video.Image,
 };
 
-pub const UiData = struct {
-    data: ?*anyopaque,
-    context: ?*anyopaque,
-    deinit: *const fn (gpa: Allocator, context: ?*anyopaque, data: ?*anyopaque) void,
-};
-
 core: *Core,
 format: proto.media.Format,
 packet_buffer: PacketBuffer,
 video_thread: Io.Future(void),
-
-/// Convenience field that the UI can use to tie
-/// related artifacts to a video stream, e.g. the
-/// texture used to render the current frame.
-ui_data: ?UiData,
 
 decoder: video.Decoder,
 
@@ -68,7 +57,6 @@ pub fn create(
         .format = format,
         .packet_buffer = undefined,
         .video_thread = undefined,
-        .ui_data = null,
         .decoder = undefined,
         .frames = undefined,
         .frame_indices = .init(.{ .front = .none, .latest = .none }),
@@ -106,7 +94,6 @@ pub fn destroy(vs: *video.Stream, gpa: Allocator) void {
     for (&vs.frames) |*f| f.destroy();
     vs.decoder.deinit(gpa);
     vs.packet_buffer.deinit(gpa);
-    if (vs.ui_data) |ui| ui.deinit(gpa, ui.context, ui.data);
     gpa.destroy(vs);
     log.debug("video stream destroyed", .{});
 }

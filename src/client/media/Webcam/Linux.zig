@@ -174,7 +174,7 @@ fn captureThreadFallible(
     const io = core.io;
     const gpa = core.gpa;
 
-    const config = vc.active.?.config;
+    const config = vc.active.?.format.config;
 
     const dev_dir = Io.Dir.cwd().openDir(io, "/dev", .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
@@ -196,7 +196,7 @@ fn captureThreadFallible(
     defer device_file.close(io);
 
     // Source format
-    const src = try negotiateFormat(io, device_file, vc.active.?.config.width, vc.active.?.config.height);
+    const src = try negotiateFormat(io, device_file, config.width, config.height);
 
     log.debug("active format: {}x{}@{d}fps {t}", .{
         src.width,

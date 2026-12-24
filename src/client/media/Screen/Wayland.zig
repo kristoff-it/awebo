@@ -183,7 +183,7 @@ fn captureSessionLoop(
     const io = i.core.io;
     const gpa = i.core.gpa;
 
-    const config = vc.active.?.config;
+    const config = vc.active.?.format.config;
 
     i.shm_formats.clearRetainingCapacity();
     i.shm_formats_done.reset();

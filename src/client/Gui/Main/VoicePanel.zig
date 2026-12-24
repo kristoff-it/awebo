@@ -5,7 +5,7 @@ const Allocator = std.mem.Allocator;
 const dvui = @import("dvui");
 const proto = @import("../../../proto.zig");
 const Core = @import("../../Core.zig");
-const VideoPreviewBox = @import("ScreenshareBox.zig");
+const VideoStreamWindow = @import("VideoStreamWindow.zig");
 
 const Resolution = enum { @"1440p", @"1080p", @"720p" };
 const Fps = enum { @"30", @"60" };
@@ -17,10 +17,10 @@ screen_config: struct {
     fps: Fps = .@"30",
     display_idx: u32 = 0,
 } = .{},
-subviews: struct {
-    screen_preview: VideoPreviewBox = .init,
-    camera_preview: VideoPreviewBox = .init,
-} = .{},
+camera_preview: VideoStreamWindow = .init(0),
+screen_preview: VideoStreamWindow = .init(1),
+streams: std.array_hash_map.Auto(proto.media.StreamId, VideoStreamWindow) = .empty,
+next_video_stream_id: u32 = 2,
 
 pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
     _ = frozen;
@@ -77,9 +77,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         try vp.configureScreensharePopup(core);
     }
 
-    var any_stream = false;
-
-    if (ac.sharing_screen != .off and !vp.subviews.screen_preview.visible) {
+    if (ac.sharing_screen != .off and !vp.screen_preview.visible) {
         var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .expand = .horizontal,
             .border = .all(1),
@@ -87,10 +85,10 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         defer session_box.deinit();
         dvui.label(@src(), "screen preview", .{}, .{});
         if (dvui.button(@src(), "Watch", .{}, .{})) {
-            vp.subviews.screen_preview.visible = true;
+            vp.screen_preview.visible = true;
         }
     }
-    if (ac.sharing_camera != .off and !vp.subviews.camera_preview.visible) {
+    if (ac.sharing_camera != .off and !vp.camera_preview.visible) {
         var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
             .expand = .horizontal,
             .border = .all(1),
@@ -98,7 +96,7 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
         defer session_box.deinit();
         dvui.label(@src(), "camera preview", .{}, .{});
         if (dvui.button(@src(), "Watch", .{}, .{})) {
-            vp.subviews.camera_preview.visible = true;
+            vp.camera_preview.visible = true;
         }
     }
 
@@ -118,17 +116,23 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
             @as([2]?proto.media.Format, .{ caller.sharing_screen, caller.sharing_camera }),
             @as([2]proto.media.StreamKind.Video, .{ .screen, .camera }),
         ) |maybe_format, kind| {
-            const maybe_stream = ac.video_streams.get(.{
+            const stream_id: proto.media.StreamId = .{
                 .client_id = caller.client_id,
                 .kind = kind.toStreamKind(),
-            });
+            };
 
             const format = maybe_format orelse {
-                std.debug.assert(maybe_stream == null);
+                std.debug.assert(!ac.video_streams.contains(stream_id));
                 continue;
             };
 
-            const stream = maybe_stream orelse {
+            if (ac.video_streams.contains(stream_id)) {
+                const gop = try vp.streams.getOrPut(core.gpa, stream_id);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .init(vp.next_video_stream_id);
+                    vp.next_video_stream_id += 1;
+                }
+            } else {
                 var session_box = dvui.box(@src(), .{ .dir = .horizontal }, .{
                     .expand = .horizontal,
                     .border = .all(1),
@@ -164,105 +168,16 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
                         .kind = kind.toStreamKind(),
                     } });
                 }
-
-                continue;
-            };
-
-            any_stream = true;
-
-            if (stream.getFrontFrame()) |frame| {
-                const mem_image = frame.image.toMemory();
-                if (stream.ui_data == null) {
-                    const texture: *dvui.Texture = try core.gpa.create(dvui.Texture);
-                    errdefer core.gpa.destroy(texture);
-                    texture.* = try .create(null, .{
-                        .width = frame.width,
-                        .height = frame.height,
-                        .interpolation = .linear,
-                        .format = switch (mem_image) {
-                            .yuv_planar => |yuv| switch (yuv.subsampling) {
-                                .@"420" => .yuv420p,
-                                .@"422" => .yuv422p,
-                                .@"444" => .yuv444p,
-                                .@"440" => @panic("missing support for yuv440p dvui textures"),
-                                .@"411" => @panic("missing support for yuv411p dvui textures"),
-                            },
-                            .yuv_packed => |yuv| switch (yuv.layout) {
-                                .yuyv422 => .yuyv422,
-                            },
-                            .nv12 => .nv12,
-                            .rgb => |rgb| switch (rgb.layout) {
-                                .bgra8888 => .bgra_32,
-                                .bgrx8888 => .bgrx_32,
-                                .rgba8888 => .rgba_32,
-                                .rgbx8888 => .rgbx_32,
-                                .abgr8888 => .abgr_32,
-                                .xbgr8888 => .xbgr_32,
-                                .argb8888 => .argb_32,
-                                .xrgb8888 => .xrgb_32,
-                                .bgr888 => .bgr_24,
-                                .rgb888 => .rgb_24,
-                            },
-                        },
-                        .color_space = switch (mem_image.color()) {
-                            .yuv => |yuv_color| switch (yuv_color) {
-                                .bt601v => .bt601_limited,
-                                .bt601f => .bt601_full,
-                                .bt709v => .bt709_limited,
-                                .bt709f => .bt709_full,
-                                .bt2020v => @panic("missing support for BT.2020 dvui textures"),
-                                .bt2020f => @panic("missing support for BT.2020 dvui textures"),
-                            },
-                            .rgb => |rgb_color| switch (rgb_color) {
-                                .srgb => .srgb,
-                            },
-                        },
-                    });
-                    stream.ui_data = .{
-                        .context = vp,
-                        .data = texture,
-                        .deinit = deinitTexture,
-                    };
-                }
-                const tex: *dvui.Texture = @ptrCast(@alignCast(stream.ui_data.?.data.?));
-                switch (mem_image) {
-                    .yuv_planar => |yuv| {
-                        try tex.updatePlanar(&.{
-                            .{ .pixels = yuv.y, .stride = yuv.y_stride },
-                            .{ .pixels = yuv.cb, .stride = yuv.cb_stride },
-                            .{ .pixels = yuv.cr, .stride = yuv.cr_stride },
-                        });
-                    },
-                    .yuv_packed => |yuv| {
-                        try tex.updatePlanar(&.{
-                            .{ .pixels = yuv.data, .stride = yuv.stride },
-                        });
-                    },
-                    .nv12 => |nv12| {
-                        try tex.updatePlanar(&.{
-                            .{ .pixels = nv12.y, .stride = nv12.y_stride },
-                            .{ .pixels = nv12.cbcr, .stride = nv12.cbcr_stride },
-                        });
-                    },
-                    .rgb => |rgb| {
-                        try tex.updatePlanar(&.{
-                            .{ .pixels = rgb.pixels, .stride = rgb.stride },
-                        });
-                    },
-                }
             }
         }
     }
 
-    if (ac.sharing_screen != .off) {
-        try vp.subviews.screen_preview.draw(core, .screen);
+    if (vp.streams.count() == 0 and
+        ac.sharing_screen == .off and
+        ac.sharing_camera == .off)
+    {
+        return;
     }
-
-    if (ac.sharing_camera != .off) {
-        try vp.subviews.camera_preview.draw(core, .camera);
-    }
-
-    if (!any_stream) return;
 
     const timer_id = dvui.Id.extendId(null, @src(), 0);
     const millis_per_frame = std.time.ms_per_s / 60;
@@ -271,94 +186,53 @@ pub fn draw(vp: *VoicePanel, core: *Core, frozen: bool) !void {
     const wait = 1000 * (millis_per_frame - left);
     dvui.timer(timer_id, wait);
 
-    it = h.iterateCallers(ac.channel_id);
-    var pos_offset: f32 = 0;
-    while (it.next(h)) |caller| : (pos_offset += 0.5) {
-        if (caller.client_id == self_client_id) {
+    if (ac.sharing_screen != .off) {
+        try vp.screen_preview.draw(core, .{
+            .caller_display_name = h.getUserDisplay(h.self_user_id).?.name,
+            .stream_kind = .screen,
+            .is_preview = true,
+            .source = .{ .capture = &core.screen_capture.vc },
+        });
+    }
+
+    if (ac.sharing_camera != .off) {
+        try vp.camera_preview.draw(core, .{
+            .caller_display_name = h.getUserDisplay(h.self_user_id).?.name,
+            .stream_kind = .camera,
+            .is_preview = true,
+            .source = .{ .capture = &core.webcam_capture.vc },
+        });
+    }
+
+    var index: usize = 0;
+    while (index < vp.streams.count()) {
+        const stream_id = vp.streams.keys()[index];
+        const stream_window = &vp.streams.values()[index];
+
+        const stream = ac.video_streams.get(stream_id) orelse {
+            // This stream no longer exists, so we should delete its window too.
+            stream_window.deinit();
+            vp.streams.swapRemoveAt(index);
             continue;
-        }
+        };
 
-        for (
-            @as([2]?proto.media.Format, .{ caller.sharing_screen, caller.sharing_camera }),
-            @as([2]proto.media.StreamKind.Video, .{ .screen, .camera }),
-        ) |maybe_format, kind| {
-            const stream = ac.video_streams.get(.{
-                .client_id = caller.client_id,
-                .kind = kind.toStreamKind(),
-            }) orelse continue;
-            const format = maybe_format.?;
+        index += 1; // for next time
 
-            const maybe_tex: ?*dvui.Texture = tex: {
-                const ui = stream.ui_data orelse {
-                    std.log.debug("no texture yet", .{});
-                    break :tex null;
-                };
-                break :tex @ptrCast(@alignCast(ui.data.?));
-            };
-
-            const preview_width_pixels: u32 = 160 * 3;
-            const preview_height_pixels: u32 = preview_height: {
-                const width = format.config.width;
-                const height = format.config.height;
-                break :preview_height preview_width_pixels *| height / width;
-            };
-
-            const w = dvui.floatingWindow(@src(), .{ .resize = .preserve_aspect_ratio }, .{
-                .id_extra = (caller.client_id.toInt() << 1) + @backingInt(kind),
-                .gravity_x = 1.0 - pos_offset,
-                .gravity_y = 1.0 - pos_offset,
-                // .background = false,
-                .border = null,
-                .padding = .all(0),
-                .margin = .all(0),
-                .expand = .ratio,
-                .min_size_content = .{
-                    .w = @floatFromInt(preview_width_pixels),
-                    .h = @floatFromInt(preview_height_pixels),
-                },
-            });
-            defer w.deinit();
-
-            if (maybe_tex) |tex| {
-                try dvui.renderTexture(tex.*, w.wd.contentRectScale(), .{});
-            } else {
-                dvui.labelNoFmt(@src(), "LOADING", .{}, .{
-                    .font = dvui.Font.theme(.title).larger(8),
-                    .id_extra = (caller.client_id.toInt() << 1) + @backingInt(kind),
-                    .gravity_x = 0.5,
-                    .gravity_y = 0.5,
-                });
-            }
-
-            if (dvui.button(@src(), "Close", .{}, .{
-                .id_extra = (caller.client_id.toInt() << 1) + @backingInt(kind),
-                .gravity_x = 1,
-                .gravity_y = 0,
-            })) {
-                try core.putEvent(.{ .share_session_leave = .{
-                    .client_id = caller.client_id,
-                    .kind = kind.toStreamKind(),
-                } });
-            }
-
-            const user_display = h.getUserDisplay(caller.client_id.user_id).?;
-            dvui.label(@src(), "{s} {t}", .{ user_display.name, kind }, .{
-                .id_extra = (caller.client_id.toInt() << 1) + @backingInt(kind),
-                .gravity_x = 1,
-                .gravity_y = 1,
-            });
+        try stream_window.draw(core, .{
+            .caller_display_name = h.getUserDisplay(stream_id.client_id.user_id).?.name,
+            .stream_kind = switch (stream_id.kind) {
+                .camera => .camera,
+                .screen => .screen,
+                .voice => unreachable,
+                .reserved => unreachable,
+            },
+            .is_preview = false,
+            .source = .{ .stream = stream },
+        });
+        if (!stream_window.visible) {
+            try core.putEvent(.{ .share_session_leave = stream_id });
         }
     }
-}
-
-fn deinitTexture(gpa: Allocator, vp: ?*anyopaque, tex: ?*anyopaque) void {
-    const voice: *VoicePanel = @ptrCast(@alignCast(vp.?));
-    const texture_ptr: *dvui.Texture = @ptrCast(@alignCast(tex.?));
-    const texture = texture_ptr.*;
-    gpa.destroy(texture_ptr);
-    voice.textureBin.append(gpa, texture) catch {
-        std.log.warn("unable to collect texture for cleanup, leaking it!", .{});
-    };
 }
 
 fn configureScreensharePopup(vp: *VoicePanel, core: *Core) !void {

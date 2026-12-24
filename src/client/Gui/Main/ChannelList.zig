@@ -9,7 +9,7 @@ const proto = @import("../../../proto.zig");
 const Host = @import("../../Host.zig");
 const Gui = @import("../../Gui.zig");
 const Core = @import("../../Core.zig");
-const ScreenshareBox = @import("ScreenshareBox.zig");
+const VideoStreamWindow = @import("VideoStreamWindow.zig");
 const widgets = @import("../widgets.zig");
 
 show_new_chat: bool = false,
@@ -22,7 +22,7 @@ const Debug = if (builtin.mode != .debug) void else struct {
     window: bool = false,
     playback: bool = false,
     webcam: bool = false,
-    webcam_box: ScreenshareBox = .init,
+    webcam_preview: VideoStreamWindow = .init(std.math.maxInt(u32)),
 };
 
 pub fn draw(cl: *ChannelList, core: *Core, active_scene: *Gui.ActiveScene) !void {
@@ -611,7 +611,16 @@ fn renderAVDebugWindow(cl: *ChannelList, core: *Core) void {
         @import("../../Core/network.zig").debug.drop_next_media_packets.store(3, .release);
     }
 
-    if (cl.debug.webcam) cl.debug.webcam_box.draw(core, .camera) catch unreachable;
+    if (cl.debug.webcam) {
+        cl.debug.webcam_preview.draw(core, .{
+            .caller_display_name = "DEBUG",
+            .stream_kind = .camera,
+            .is_preview = true,
+            .source = .{ .capture = &core.webcam_capture.vc },
+        }) catch |err| switch (err) {
+            error.Canceled => core.io.recancel(),
+        };
+    }
 }
 
 fn denyPopup(cl: *ChannelList) void {

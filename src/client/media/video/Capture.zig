@@ -9,7 +9,7 @@ frames: [3]video.Image,
 
 active: ?struct {
     client_id: proto.client.Id,
-    config: proto.media.Config,
+    format: proto.media.Format,
     encoder: Encoder,
     last_keyframe_ms: ?u64,
     sequence: u32,
@@ -66,14 +66,16 @@ pub fn start(vc: *VideoCapture, config: proto.media.Config) error{
     };
     vc.active = .{
         .client_id = client_id,
-        .config = config,
+        .format = undefined,
         .encoder = undefined,
         .last_keyframe_ms = 0,
         .sequence = 0,
     };
     errdefer vc.active = null;
 
-    return vc.active.?.encoder.init(vc, config, .{ .yuv = .bt709f });
+    const encoder_config = try vc.active.?.encoder.init(vc, config, .{ .yuv = .bt709f });
+    vc.active.?.format = .{ .config = config, .codec = encoder_config.codec };
+    return encoder_config;
 }
 pub fn stop(vc: *VideoCapture) void {
     defer vc.active = null;
