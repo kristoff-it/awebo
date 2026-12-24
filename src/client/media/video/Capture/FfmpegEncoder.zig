@@ -82,10 +82,18 @@ pub fn init(
             .trc = &ctx.color_trc,
         });
 
-        ctx.bit_rate = switch (vc.kind) {
+        const target_bitrate: u31 = switch (vc.kind) {
             .camera => 1_000_000,
             .screen => 3_000_000,
         };
+        ctx.bit_rate = target_bitrate;
+        ctx.rc_max_rate = target_bitrate * 2; // allow spikes, but not by too much
+        // This value determines how frequently the encoder will check whether it is hitting the
+        // bitrate target. The lower it is, the less the bitrate can fluctuate, but if you set it
+        // too low the encoder becomes too constrained. I suspect that keyframes are near-guaranteed
+        // not to exceed this size?
+        ctx.rc_buffer_size = target_bitrate * 2;
+
         if (std.mem.eql(u8, candidate.name, "libx264")) {
             const preset: [*:0]const u8 = switch (vc.kind) {
                 .camera => "ultrafast",
