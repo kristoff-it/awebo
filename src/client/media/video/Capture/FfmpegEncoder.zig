@@ -96,8 +96,8 @@ pub fn init(
 
         if (std.mem.eql(u8, candidate.name, "libx264")) {
             const preset: [*:0]const u8 = switch (vc.kind) {
-                .camera => "ultrafast",
-                .screen => "medium",
+                .camera => "veryfast",
+                .screen => "fast",
             };
             _ = c.av_opt_set(ctx.priv_data, "preset", preset, 0);
             _ = c.av_opt_set(ctx.priv_data, "tune", "zerolatency", 0);
