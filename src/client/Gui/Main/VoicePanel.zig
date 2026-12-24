@@ -7,8 +7,8 @@ const proto = @import("../../../proto.zig");
 const Core = @import("../../Core.zig");
 const VideoStreamWindow = @import("VideoStreamWindow.zig");
 
-const Resolution = enum { @"1440p", @"1080p", @"720p" };
-const Fps = enum { @"30", @"60" };
+const Resolution = enum { source, @"1440p", @"1080p", @"720p" };
+const Fps = enum { @"5", @"15", @"30", @"60" };
 
 textureBin: std.ArrayList(dvui.Texture) = .empty,
 show_screenshare_window: bool = false,
@@ -265,9 +265,7 @@ fn configureScreensharePopup(vp: *VoicePanel, core: *Core) !void {
     }
 
     const display: ?u32 = if (!Core.ScreenCapture.supports_os_picker) blk: {
-        core.screen_capture.os.mutex.lock(core.io) catch |err| switch (err) {
-            error.Canceled => return,
-        };
+        try core.screen_capture.os.mutex.lock(core.io);
         defer core.screen_capture.os.mutex.unlock(core.io);
 
         const entries = core.screen_capture.os.outputs.values();
@@ -326,13 +324,24 @@ fn configureScreensharePopup(vp: *VoicePanel, core: *Core) !void {
         if (dvui.button(@src(), confirm_text, .{}, .{})) {
             vp.show_screenshare_window = false;
 
-            const width: u16, const height: u16 = switch (vp.screen_config.resolution) {
-                .@"1440p" => .{ 2560, 1440 },
-                .@"1080p" => .{ 1920, 1080 },
-                .@"720p" => .{ 1280, 720 },
+            const display_width: u32, const display_height: u32 = display_size: {
+                const index = display orelse break :display_size .{ 1920, 1080 };
+                try core.screen_capture.os.mutex.lock(core.io);
+                defer core.screen_capture.os.mutex.unlock(core.io);
+                break :display_size core.screen_capture.os.outputs.values()[index].size;
             };
 
+            const height: u16 = switch (vp.screen_config.resolution) {
+                .source => std.math.lossyCast(u16, display_height),
+                .@"1440p" => 1440,
+                .@"1080p" => 1080,
+                .@"720p" => 720,
+            };
+            const width: u16 = std.math.lossyCast(u16, height *| display_width / @max(display_height, 1));
+
             const fps: u8 = switch (vp.screen_config.fps) {
+                .@"5" => 5,
+                .@"15" => 15,
                 .@"30" => 30,
                 .@"60" => 60,
             };

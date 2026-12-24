@@ -540,7 +540,7 @@ fn runHostMediaSender(
     const max_bytes_per_message: u32 = 1280;
 
     const message_interval: Io.Duration = .fromNanoseconds(interval_ns: {
-        const target_bitrate: u32 = 20_000_000; // 20 Mbps
+        const target_bitrate: u32 = 16_000_000; // 16 Mbps
         const messages_per_second = target_bitrate / (8 * max_bytes_per_message);
         break :interval_ns 1_000_000_000 / messages_per_second;
     });

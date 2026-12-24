@@ -38,6 +38,7 @@ outputs: std.array_hash_map.Auto(*wl.Output, struct {
     name: ?[]const u8,
     /// arena-allocated string
     description: ?[]const u8,
+    size: [2]u32,
 }) = .empty,
 
 /// Incremented when we bind an output and add it to `outputs`; decremented once we finish
@@ -427,7 +428,12 @@ fn registryListener(registry: *wl.Registry, event: wl.Registry.Event, i: *Interf
             const output = registry.bind(global.name, wl.Output, 4) catch |err| {
                 std.debug.panic("error binding: {s}", .{@errorName(err)});
             };
-            i.outputs.putNoClobber(i.core.gpa, output, .{ .done = false, .name = null, .description = null }) catch @panic("oom");
+            i.outputs.putNoClobber(i.core.gpa, output, .{
+                .done = false,
+                .name = null,
+                .description = null,
+                .size = .{ 0, 0 },
+            }) catch @panic("oom");
             i.pending_outputs += 1;
             output.setListener(*Interface, outputListener, i);
         } else if (std.mem.orderZ(u8, global.interface, wl.Shm.interface.name).compare(.eq)) {
@@ -468,7 +474,12 @@ fn outputListener(output: *wl.Output, event: wl.Output.Event, i: *Interface) voi
             dest.done = true;
             i.pending_outputs -= 1;
         },
-        .scale, .mode, .geometry => {},
+        .mode => |mode| {
+            if (mode.flags.current) {
+                dest.size = .{ @intCast(mode.width), @intCast(mode.height) };
+            }
+        },
+        .scale, .geometry => {},
     }
 }
 
