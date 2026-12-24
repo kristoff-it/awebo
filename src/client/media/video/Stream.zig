@@ -75,7 +75,7 @@ pub fn create(
     };
 
     vs.packet_buffer = .init(proto.media.Video.data_per_chunk, switch (profile) {
-        .screen => .fromMilliseconds(1500),
+        .screen => .fromMilliseconds(2500),
         .camera => .fromMilliseconds(100),
     }, switch (profile) {
         .screen => 3_000_000,
