@@ -65,7 +65,24 @@ search_messages: struct {
     results: ?[]const SearchResult,
 },
 
+channel_create: struct {
+    mutex: Io.Mutex,
+    /// If the request succeeds, this is reset to `.none`.
+    status: union(enum) {
+        none,
+        pending: struct {
+            host: Host.Id,
+            origin: proto.client.OriginId,
+        },
+        rate_limit,
+        no_permission,
+        name_taken,
+    },
+},
+
 outgoing_media_packet_ready: Io.Event,
+
+next_packet_nonce: proto.client.OriginId,
 
 pub const SearchResult = struct {
     channel: proto.channel.Id,
@@ -168,12 +185,17 @@ pub fn init(
         },
         .active_call = .none,
         .outgoing_media_packet_ready = .unset,
+        .next_packet_nonce = 0,
         .search_messages = .{
             .mutex = .init,
             .arena = .init,
             .origin = null,
             .query = &.{},
             .results = null,
+        },
+        .channel_create = .{
+            .mutex = .init,
+            .status = .none,
         },
     };
 }
@@ -325,7 +347,7 @@ pub fn run(core: *Core) Io.Cancelable!void {
                         }
                         core.search_messages.results = results;
                     },
-                    .client_request_reply => |crr| core.handleRequestReply(np.host_id, crr),
+                    .client_request_reply => |crr| try core.handleRequestReply(np.host_id, crr),
                     .channel_update => |*update| core.channelUpdate(np.host_id, update),
                     .channel_delete => |channel_id| core.channelDelete(np.host_id, channel_id),
                 }
@@ -590,7 +612,7 @@ fn channelDelete(core: *Core, host_id: Host.Id, channel_id: proto.channel.Id) vo
     const h = core.getHost(host_id) orelse return;
     h.removeChannel(channel_id);
 }
-fn handleRequestReply(core: *Core, host_id: Host.Id, crr: proto.server.ClientRequestReply) void {
+fn handleRequestReply(core: *Core, host_id: Host.Id, crr: proto.server.ClientRequestReply) Io.Cancelable!void {
     var locked = lockState(core);
     defer locked.unlock();
 
@@ -602,15 +624,26 @@ fn handleRequestReply(core: *Core, host_id: Host.Id, crr: proto.server.ClientReq
 
     switch (crr.request_tag) {
         .channel_create => {
-            const h = core.getHost(host_id) orelse return;
+            try core.channel_create.mutex.lock(core.io);
+            defer core.channel_create.mutex.unlock(core.io);
 
-            if (h.pending_channel_create.get(crr.origin)) |status| {
-                status.store(switch (crr.result) {
-                    .ok => .ok,
-                    .rate_limit => .rate_limit,
-                    .no_permission => .no_permission,
-                    .err => |err| @fromBackingInt(@intCast(err.code)),
-                }, .monotonic);
+            switch (core.channel_create.status) {
+                .pending => |pending| if (host_id == pending.host and
+                    crr.origin == pending.origin)
+                {
+                    core.channel_create.status = switch (crr.result) {
+                        .ok => .none,
+                        .rate_limit => .rate_limit,
+                        .no_permission => .no_permission,
+                        .err => |err| switch (@as(
+                            proto.client.ChannelCreate.Error,
+                            @fromBackingInt(@intCast(err.code)),
+                        )) {
+                            .name_taken => .name_taken,
+                        },
+                    };
+                },
+                else => {},
             }
         },
         else => log.warn(
@@ -1114,16 +1147,6 @@ pub fn messageSend(core: *Core, host_id: Host.Id, channel_id: proto.channel.Id, 
     }
 }
 
-pub fn channelCreate(core: *Core, cmd: *ui.ChannelCreate) !void {
-    const gpa = core.gpa;
-    try core.sendToHost(cmd.host, .{ .channel_create = .{
-        .kind = .chat,
-        .name = cmd.name,
-        .origin = cmd.origin,
-    } });
-    try cmd.host.pending_channel_create.put(gpa, cmd.origin, &cmd.status.impl);
-}
-
 /// Returns a future representing the first connection attempt.
 pub fn hostJoin(
     core: *Core,
@@ -1210,6 +1233,12 @@ pub fn now(core: *Core) u64 {
     const io = core.io;
     const n = Io.Clock.awake.now(io);
     return @intCast(core.start_time.durationTo(n).toNanoseconds());
+}
+
+pub fn newPacketNonce(core: *Core) proto.client.OriginId {
+    const nonce = core.next_packet_nonce;
+    core.next_packet_nonce += 1;
+    return nonce;
 }
 
 /// Called from TCP network threads. Acquires a buffer from `net_packet_buffers` to hold an incoming

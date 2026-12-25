@@ -13,7 +13,6 @@ const VideoStreamWindow = @import("VideoStreamWindow.zig");
 const widgets = @import("../widgets.zig");
 
 show_new_chat: bool = false,
-pending_new_chat: ?*Core.ui.ChannelCreate = null,
 show_deny_popup: bool = false,
 show_requesting_popup: bool = false,
 debug: Debug = if (builtin.mode != .debug) {} else .{},
@@ -26,15 +25,14 @@ const Debug = if (builtin.mode != .debug) void else struct {
 };
 
 pub fn draw(cl: *ChannelList, core: *Core, active_scene: *Gui.ActiveScene) !void {
-    const h = core.getHost(core.active_host.?).?;
+    const host_id = core.active_host.?;
+    const h = core.getHost(host_id).?;
     var box = dvui.box(@src(), .{ .dir = .vertical }, .{
         .expand = .vertical,
     });
     defer box.deinit();
 
-    if (cl.show_new_chat or cl.pending_new_chat != null) {
-        try cl.newChatFloatingWindow(core, h);
-    }
+    try cl.newChatFloatingWindow(core, host_id, h);
 
     cl.hostName(core, h);
     try cl.channelList(core, core.active_host.?, h);
@@ -97,8 +95,26 @@ pub fn hostName(cl: *ChannelList, core: *Core, h: *Host) void {
     _ = dvui.separator(@src(), .{ .expand = .horizontal });
 }
 
-pub fn newChatFloatingWindow(cl: *ChannelList, core: *Core, h: *Host) !void {
-    const gpa = core.gpa;
+/// This function only draws the window if it is actually meant to be visible, so should be called
+/// on every frame.
+fn newChatFloatingWindow(cl: *ChannelList, core: *Core, host_id: Host.Id, host: *Host) !void {
+    const io = core.io;
+
+    const status_msg: ?[]const u8 = status_msg: {
+        try core.channel_create.mutex.lock(io);
+        defer core.channel_create.mutex.unlock(io);
+        break :status_msg switch (core.channel_create.status) {
+            .none => switch (cl.show_new_chat) {
+                true => null,
+                false => return, // nothing to show!
+            },
+            .pending => "pending...",
+            .rate_limit => "rate limited",
+            .no_permission => "no permission",
+            .name_taken => "name already taken",
+        };
+    };
+
     const fw = dvui.floatingWindow(@src(), .{ .modal = true }, .{
         .padding = dvui.Rect.all(10),
     });
@@ -113,6 +129,9 @@ pub fn newChatFloatingWindow(cl: *ChannelList, core: *Core, h: *Host) !void {
             .expand = .vertical,
         })) {
             cl.show_new_chat = false;
+            try core.channel_create.mutex.lock(io);
+            defer core.channel_create.mutex.unlock(io);
+            core.channel_create.status = .none;
         }
         dvui.labelNoFmt(@src(), "Create new Chat", .{}, .{
             .gravity_x = 0.5,
@@ -126,26 +145,12 @@ pub fn newChatFloatingWindow(cl: *ChannelList, core: *Core, h: *Host) !void {
         .expand = .horizontal,
     });
 
-    if (cl.pending_new_chat) |nc| blk: {
-        const msg = switch (nc.status.get()) {
-            .pending => "pending...",
-            .connection_failure => "connection failure",
-            .name_taken => "name already taken",
-            .rate_limit => "rate limit error",
-            .no_permission => "no permission",
-            .ok => {
-                cl.pending_new_chat = null;
-                cl.show_new_chat = false;
-                break :blk;
-            },
-            // .fail => "missing permissions",
-        };
+    if (status_msg) |msg| {
         dvui.labelNoFmt(@src(), msg, .{}, .{
             .gravity_x = 0.5,
             .expand = .horizontal,
         });
     } else {
-        // _ = dvui.spacer(@src(), dvui.Size.all(30), .{});
         _ = dvui.spacer(@src(), .{});
     }
 
@@ -187,28 +192,28 @@ pub fn newChatFloatingWindow(cl: *ChannelList, core: *Core, h: *Host) !void {
         }
     }
 
-    if (clicked or enter_pressed) blk: {
-        const raw = std.mem.trim(u8, in.getText(), " \t\n\r");
-        if (cl.pending_new_chat) |p| {
-            if (p.status.get() == .ok) {
-                p.destroy(gpa);
-            } else break :blk;
-        }
-        if (raw.len > 0) {
-            cl.show_new_chat = false;
-            const name = try gpa.dupe(u8, raw);
-            const cmd = try gpa.create(Core.ui.ChannelCreate);
-            cmd.* = .{
-                .origin = 0, //@intCast(std.time.timestamp()),
-                .host = h,
-                .kind = .chat,
-                .name = name,
-            };
-            cl.pending_new_chat = cmd;
-            try core.channelCreate(cmd);
+    if (clicked or enter_pressed) submit: {
+        const name = std.mem.trim(u8, in.getText(), " \t\n\r");
+        if (name.len == 0) break :submit;
 
-            in.len = 0;
-        }
+        const origin = core.newPacketNonce();
+
+        try core.sendToHost(host, .{ .channel_create = .{
+            .kind = .chat,
+            .name = name,
+            .origin = origin,
+        } });
+
+        try core.channel_create.mutex.lock(io);
+        defer core.channel_create.mutex.unlock(io);
+
+        core.channel_create.status = .{ .pending = .{
+            .host = host_id,
+            .origin = origin,
+        } };
+
+        cl.show_new_chat = false;
+        in.len = 0;
     }
 }
 

@@ -105,33 +105,6 @@ pub fn AtomicEnum(
     };
 }
 
-pub const ChannelCreate = struct {
-    origin: u64,
-    host: *Host,
-    kind: proto.channel.Kind,
-    name: []const u8,
-
-    status: Status = .{},
-
-    pub const Status = AtomicEnum(true, .pending, &.{}, &.{
-        .connection_failure,
-        .name_taken,
-        .ok,
-        .rate_limit,
-        .no_permission,
-    });
-
-    pub fn destroy(cc: *ChannelCreate, gpa: Allocator) void {
-        gpa.free(cc.name);
-        gpa.destroy(cc);
-    }
-};
-
-pub const CallJoin = struct {
-    host: Host.ClientOnly.Id,
-    cmd: proto.client.CallJoin,
-};
-
 /// Used to report the status of a frist attempt to connnect
 /// to a new host.
 pub const FirstConnectionStatus = AtomicEnum(true, .start, &.{

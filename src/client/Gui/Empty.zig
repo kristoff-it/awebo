@@ -9,11 +9,9 @@ const Core = @import("../Core.zig");
 
 const log = std.log.scoped(.@"gui/empty");
 
-pending_new_server: ?*Core.ui.ChannelCreate = null,
 in_progress_host_join: ?Core.ui.FirstConnectionStatus = null,
 show_new_host: bool = false,
 show_add_host: bool = false,
-pending_new_host: ?*Core.ui.ChannelCreate = null,
 show_invite_signup: bool = false,
 err_msg: ?[]const u8 = null,
 
@@ -62,8 +60,6 @@ pub fn draw(empty: *Empty, core: *Core) !void {
 }
 
 fn newHostFloatingWindow(empty: *Empty, core: *Core) !void {
-    const gpa = core.gpa;
-
     const fw = dvui.floatingWindow(@src(), .{ .modal = true }, .{
         .padding = dvui.Rect.all(10),
     });
@@ -137,13 +133,6 @@ fn newHostFloatingWindow(empty: *Empty, core: *Core) !void {
     });
 
     if (clicked or enter_pressed) blk: {
-        // std.debug.print("address: '{s}', username: '{s}', password: '{s}'\n", .{ address, username, password });
-        if (empty.pending_new_host) |p| {
-            if (p.status.get() == .ok) {
-                p.destroy(gpa);
-            } else break :blk;
-        }
-
         const address_trimmed = std.mem.trim(u8, address, " \t\n\r");
         if (address_trimmed.len == 0) {
             empty.err_msg = "Missing IP Address!";
@@ -258,12 +247,6 @@ fn inviteSignUpFloatingWindow(empty: *Empty, core: *Core) !void {
     });
 
     if (clicked or enter_pressed) blk: {
-        if (empty.pending_new_host) |p| {
-            if (p.status.get() == .ok) {
-                p.destroy(gpa);
-            } else break :blk;
-        }
-
         const invite_trimmed = std.mem.trim(u8, invite, " \t\n\r");
         if (invite_trimmed.len == 0) {
             empty.err_msg = "Missing invite!";

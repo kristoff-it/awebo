@@ -23,13 +23,6 @@ epoch: i64,
 
 active_channel: ?proto.channel.Id,
 last_sent_typing: ?u64,
-/// TODO: this field is hacky. We shouldn't allocate individual long-lived `Core.ui.ChannelCreate`
-/// objects for each request, nor should we be relying on the GUI thread to orchestrate that. This
-/// should be reworked at some point!
-pending_channel_create: std.array_hash_map.Auto(
-    proto.client.OriginId,
-    *std.atomic.Value(@import("Core/ui.zig").ChannelCreate.Status.Enum),
-),
 
 // TODO: this representation leaks memory in `pending_message_bytes` until there are no pending
 // messages; if the user were to have at least one pending message at all times, the buffer would
@@ -267,7 +260,6 @@ pub fn init(gpa: Allocator, opts: InitOptions) Allocator.Error!Host {
         .logo = "",
         .epoch = 0,
         .active_channel = null,
-        .pending_channel_create = .empty,
         .pending_messages = .empty,
         .pending_message_bytes = .empty,
         .pending_messages_len = 0,
@@ -284,7 +276,6 @@ pub fn deinit(host: *Host, gpa: Allocator) void {
     host.string_arena.promote(gpa).deinit();
     host.db.deinitQueries(Database.CommonQueries, &host.qs);
     host.db.close();
-    host.pending_channel_create.deinit(gpa);
     host.pending_messages.deinit(gpa);
     host.pending_message_bytes.deinit(gpa);
     host.channels.deinit(gpa);
