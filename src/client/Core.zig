@@ -839,10 +839,6 @@ fn mediaConnectionDetails(
                 .active => |*active| active.conn,
                 else => return,
             };
-            const self_client_id: proto.client.Id = .{
-                .user_id = host.self_user_id,
-                .slot = host.connection.active.client_slot,
-            };
 
             core.screen_capture.vc.packets.reset();
             core.webcam_capture.vc.packets.reset();
@@ -851,7 +847,7 @@ fn mediaConnectionDetails(
             connecting.media_manager = io.concurrent(network.runHostMediaManager, .{
                 core,
                 host_connection,
-                self_client_id,
+                host.activeClientId().?, // already checked that `host.connection == .active`
                 mcd.nonce,
             }) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => @panic("no concurrency"),
@@ -955,14 +951,8 @@ fn updateActiveCall(core: *Core, host_id: Host.Id, packet: *const proto.server.C
         // If we see ourselves join a call we are trying to connect to, that means we got our wish
         // and should update `core.active_call`!
         .connecting => |connecting| {
-            const host = core.getHost(connecting.host_id) orelse return;
-            const self_client_id: proto.client.Id = .{
-                .user_id = host.self_user_id,
-                .slot = switch (host.connection) {
-                    .active => |active| active.client_slot,
-                    else => @fromBackingInt(0), // TODO
-                },
-            };
+            const host = core.getHost(connecting.host_id).?; // the host must exist to try and join a call
+            const self_client_id = host.activeClientId().?; // we must be connected to the host to try and join a call
             if (host_id == connecting.host_id and
                 packet.id == self_client_id and
                 connecting.media_manager != null and
@@ -1004,14 +994,8 @@ fn updateActiveCall(core: *Core, host_id: Host.Id, packet: *const proto.server.C
         .connected => |*ac| ac,
     };
 
-    const host = core.getHost(host_id) orelse return;
-    const self_client_id: proto.client.Id = .{
-        .user_id = host.self_user_id,
-        .slot = switch (host.connection) {
-            .active => |active| active.client_slot,
-            else => @fromBackingInt(0), // TODO
-        },
-    };
+    const host = core.getHost(active_call.host_id).?; // the host must exist to be in a call
+    const self_client_id = host.activeClientId().?; // we must be connected to the host to be in a call
 
     switch (packet.action) {
         .share_begin => {},

@@ -56,16 +56,9 @@ pub fn start(vc: *VideoCapture, config: proto.media.Config) error{
     EncoderInitFail,
 }!EncoderConfig {
     assert(vc.active == null);
-    const client_id: proto.client.Id = client_id: {
-        const host_id = vc.core.active_call.connected.host_id;
-        const host = vc.core.getHost(host_id).?;
-        break :client_id .{
-            .user_id = host.self_user_id,
-            .slot = host.connection.active.client_slot,
-        };
-    };
+    const host_id = vc.core.active_call.connected.host_id;
     vc.active = .{
-        .client_id = client_id,
+        .client_id = vc.core.getHost(host_id).?.activeClientId().?,
         .format = undefined,
         .encoder = undefined,
         .last_keyframe_ms = 0,

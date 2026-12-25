@@ -232,13 +232,21 @@ fn drawVideoStreams(main: *Main, core: *Core, position: VideoStreamWindow.Positi
         },
         .connected => |*ac| ac,
     };
-    const ac_host: *Host = core.getHost(ac.host_id).?;
+    const ac_host: *Host = core.getHost(ac.host_id).?; // the host must exist in order to be in a call
+    const self_client_id = ac_host.activeClientId().?; // the host must be connected in order to be in a call
+    const self_display_name: []const u8 = name: {
+        if (ac_host.getUserDisplay(self_client_id.user_id)) |display| {
+            break :name display.name;
+        } else {
+            break :name "(unknown)";
+        }
+    };
 
     var max_fps: u16 = 0;
 
     if (main.camera_preview_window) |*video_window| {
         try video_window.draw(core, .{
-            .caller_display_name = ac_host.getUserDisplay(ac_host.self_user_id).?.name,
+            .caller_display_name = self_display_name,
             .stream_kind = .camera,
             .is_preview = true,
             .source = .{ .capture = &core.webcam_capture.vc },
@@ -249,7 +257,7 @@ fn drawVideoStreams(main: *Main, core: *Core, position: VideoStreamWindow.Positi
     }
     if (main.screen_preview_window) |*video_window| {
         try video_window.draw(core, .{
-            .caller_display_name = ac_host.getUserDisplay(ac_host.self_user_id).?.name,
+            .caller_display_name = self_display_name,
             .stream_kind = .screen,
             .is_preview = true,
             .source = .{ .capture = &core.screen_capture.vc },

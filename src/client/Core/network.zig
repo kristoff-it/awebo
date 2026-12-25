@@ -230,14 +230,7 @@ fn runHostManagerFallible(
     }
 
     const host_id = switch (mode) {
-        .connect => |c| host_id: {
-            var locked = try core.lockStateCancelable();
-            defer locked.unlock();
-            if (core.getHost(c.host_id)) |host| {
-                host.updateSelfUserId(client_id.user_id);
-            }
-            break :host_id c.host_id;
-        },
+        .connect => |c| c.host_id,
         .join => |fcs| blk: {
             const host_id = host: {
                 const db_path = try std.fmt.allocPrintSentinel(gpa, "{f}.db", .{
@@ -281,7 +274,7 @@ fn runHostManagerFallible(
         .host_id = host_id,
         .new_status = .{ .active = .{
             .conn = hc,
-            .client_slot = client_id.slot,
+            .client_id = client_id,
             .synced = false,
         } },
     } });

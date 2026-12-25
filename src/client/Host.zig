@@ -14,7 +14,6 @@ password: []const u8,
 
 connection: Connection,
 
-self_user_id: proto.user.Id,
 max_uid: proto.Uid,
 
 name: []const u8,
@@ -31,6 +30,7 @@ last_sent_typing: ?u64,
 // it could split a message's string in half.
 pending_messages: std.array_hash_map.Auto(proto.client.OriginId, struct {
     channel: proto.channel.Id,
+    user_id: proto.user.Id,
     bytes_start: usize,
     /// When the server saves the message to the channel and sends it back to us (alongside all
     /// other clients), we will set this field to 0 and decrement `pending_messages_len`. When all
@@ -62,7 +62,7 @@ pub const Connection = union(enum) {
     /// We are connected to the host.
     active: struct {
         conn: *@import("Core/network.zig").HostConnection,
-        client_slot: proto.client.Slot,
+        client_id: proto.client.Id,
         synced: bool,
     },
 };
@@ -218,27 +218,6 @@ pub fn init(gpa: Allocator, opts: InitOptions) Allocator.Error!Host {
     const qs: Database.CommonQueries = db.initQueries(Database.CommonQueries);
     errdefer db.deinitQueries(Database.CommonQueries, &qs);
 
-    const user_id: proto.user.Id = switch (opts.db) {
-        .existing => user_id: {
-            const row = qs.select_host_kv.run(@src(), db, .{
-                .key = "self_user_id",
-            }) orelse {
-                log.warn("missing host key \"self_user_id\", using placeholder value", .{});
-                break :user_id @fromBackingInt(0);
-            };
-            break :user_id @bitCast(@as(u26, @intCast(
-                row.getAs(u64, .value),
-            )));
-        },
-        .create => |new| user_id: {
-            qs.upsert_host_kv.run(@src(), db, .{
-                .key = "self_user_id",
-                .value = .{ .num = @as(u26, @bitCast(new.user_id)) },
-            });
-            break :user_id new.user_id;
-        },
-    };
-
     var string_arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer string_arena.deinit();
 
@@ -254,7 +233,6 @@ pub fn init(gpa: Allocator, opts: InitOptions) Allocator.Error!Host {
         .username = username,
         .password = password,
         .connection = .none,
-        .self_user_id = user_id,
         .max_uid = .min,
         .name = "",
         .logo = "",
@@ -286,33 +264,41 @@ pub fn deinit(host: *Host, gpa: Allocator) void {
     host.* = undefined;
 }
 
+pub fn activeClientId(h: *Host) ?proto.client.Id {
+    return switch (h.connection) {
+        .none, .attempting, .failed => null,
+        .active => |*conn| conn.client_id,
+    };
+}
+
 pub fn loadFromDatabase(host: *Host, gpa: Allocator) Allocator.Error!void {
     var string_arena_state = host.string_arena.promote(gpa);
     defer host.string_arena = string_arena_state.state;
     const string_arena = string_arena_state.allocator();
 
-    host.max_uid = host.qs.select_max_uid.run(@src(), host.db, .{}).?.get(.max_uid);
+    if (host.qs.select_max_uid.run(@src(), host.db, .{})) |row| {
+        host.max_uid = row.get(.max_uid);
+    } else {
+        host.max_uid = .min;
+    }
 
-    host.name = name: {
-        const row = host.qs.select_host_kv.run(@src(), host.db, .{ .key = "name" }) orelse {
-            log.warn("missing host key \"name\", using placeholder value", .{});
-            break :name "pineapple";
-        };
+    host.name = if (host.qs.select_host_kv.run(@src(), host.db, .{ .key = "name" })) |row| name: {
         break :name try row.text(string_arena, .value);
+    } else name: {
+        log.warn("missing host key \"name\", using placeholder value", .{});
+        break :name "pineapple";
     };
-    host.logo = logo: {
-        const row = host.qs.select_host_kv.run(@src(), host.db, .{ .key = "logo" }) orelse {
-            log.warn("missing host key \"logo\", using placeholder value", .{});
-            break :logo "";
-        };
+    host.logo = if (host.qs.select_host_kv.run(@src(), host.db, .{ .key = "logo" })) |row| logo: {
         break :logo try row.text(string_arena, .value);
+    } else logo: {
+        log.warn("missing host key \"logo\", using placeholder value", .{});
+        break :logo "";
     };
-    host.epoch = epoch: {
-        const row = host.qs.select_host_kv.run(@src(), host.db, .{ .key = "epoch" }) orelse {
-            log.warn("missing host key \"epoch\", using placeholder value", .{});
-            break :epoch 0;
-        };
+    host.epoch = if (host.qs.select_host_kv.run(@src(), host.db, .{ .key = "epoch" })) |row| epoch: {
         break :epoch row.getAs(i64, .value);
+    } else epoch: {
+        log.warn("missing host key \"epoch\", using placeholder value", .{});
+        break :epoch 0;
     };
 
     {
@@ -366,19 +352,6 @@ pub fn loadFromDatabase(host: *Host, gpa: Allocator) Allocator.Error!void {
             });
         }
     }
-}
-
-pub fn updateSelfUserId(host: *Host, user_id: proto.user.Id) void {
-    if (user_id == host.self_user_id) return;
-    log.warn(
-        "user id {d} does not match old user id {d}, updating host key \"self_user_id\"",
-        .{ user_id, host.self_user_id },
-    );
-    host.qs.upsert_host_kv.run(@src(), host.db, .{
-        .key = "self_user_id",
-        .value = .{ .num = @as(u26, @bitCast(user_id)) },
-    });
-    host.self_user_id = user_id;
 }
 
 pub fn sync(host: *Host, gpa: Allocator, delta: *const proto.server.HostSync) Allocator.Error!void {
@@ -465,10 +438,12 @@ pub fn addPendingMessage(
     message: []const u8,
 ) Allocator.Error!void {
     assert(message.len > 0);
+    const author_client_id = host.activeClientId().?; // cannot send messages while not connected
     try host.pending_messages.ensureUnusedCapacity(gpa, 1);
     try host.pending_message_bytes.ensureUnusedCapacity(gpa, 1);
     host.pending_messages.putAssumeCapacityNoClobber(origin, .{
         .channel = channel,
+        .user_id = author_client_id.user_id,
         .bytes_start = host.pending_message_bytes.items.len,
         .bytes_len = message.len,
     });
@@ -490,12 +465,16 @@ pub fn iteratePendingMessages(host: *Host, channel_id: proto.channel.Id) Pending
 pub const PendingMessagesIterator = struct {
     channel: proto.channel.Id,
     message_index: usize,
-    pub fn next(it: *PendingMessagesIterator, host: *Host) ?[]const u8 {
+    pub fn next(it: *PendingMessagesIterator, host: *Host) ?struct {
+        user_id: proto.user.Id,
+        text: []const u8,
+    } {
         while (it.message_index < host.pending_messages.count()) {
             const pm = &host.pending_messages.values()[it.message_index];
             it.message_index += 1;
             if (pm.bytes_len != 0 and pm.channel == it.channel) {
-                return host.pending_message_bytes.items[pm.bytes_start..][0..pm.bytes_len];
+                const text = host.pending_message_bytes.items[pm.bytes_start..][0..pm.bytes_len];
+                return .{ .user_id = pm.user_id, .text = text };
             }
         } else {
             return null;
@@ -509,8 +488,10 @@ pub fn newMessage(host: *Host, new: *const proto.server.ChatMessageNew) void {
     host.addOrUpdateMessage(new.channel, &new.msg);
 
     if (host.pending_messages.getPtr(new.origin)) |pending| {
-        if (new.msg.author != host.self_user_id) {
-            log.warn("unexpected author on message we sent", .{});
+        if (host.activeClientId()) |client_id| {
+            if (new.msg.author != client_id.user_id) {
+                log.warn("unexpected author on message we sent", .{});
+            }
         }
         pending.bytes_len = 0;
         host.pending_messages_len -= 1;

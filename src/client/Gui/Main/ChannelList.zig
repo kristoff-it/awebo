@@ -325,8 +325,8 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host,
 
         const in_this_call: bool = switch (core.active_call) {
             .none => false,
-            .connecting => |*ac| ac.channel_id == v.id,
-            .connected => |*ac| ac.channel_id == v.id,
+            .connecting => |*ac| ac.host_id == host_id and ac.channel_id == v.id,
+            .connected => |*ac| ac.host_id == host_id and ac.channel_id == v.id,
         };
         if (!in_this_call) {
             const synced: bool = switch (h.connection) {
@@ -382,11 +382,6 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host,
 
     var it = h.iterateCallers(v.id);
     while (it.next(h)) |caller| {
-        const self_client_id: ?proto.client.Id = switch (h.connection) {
-            .active => |a| .{ .user_id = h.self_user_id, .slot = a.client_slot },
-            else => null,
-        };
-
         const m = h.getUserDisplay(caller.client_id.user_id).?;
         const item = dvui.menuItem(@src(), .{}, .{
             .margin = .{ .x = 8, .w = 8 },
@@ -445,11 +440,10 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host,
         };
 
         const text_color: dvui.Color = text_color: {
-            if (self_client_id != null and
-                caller.client_id == self_client_id.? and
-                pending)
-            {
-                break :text_color .gray;
+            if (h.activeClientId()) |self_client_id| {
+                if (caller.client_id == self_client_id and pending) {
+                    break :text_color .gray;
+                }
             }
             break :text_color .white;
         };
@@ -457,8 +451,13 @@ fn renderVoiceChannel(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host,
         const speaking: bool = switch (core.active_call) {
             .none, .connecting => false,
             .connected => |*ac| speaking: {
+                if (ac.host_id != host_id) break :speaking false;
+                if (ac.channel_id != v.id) break :speaking false;
+                // We're in this voice channel!
+                const self_client_id = h.activeClientId().?; // must be connected to the host in order to be in a call
+
                 const threshold_ns = core.now() - 250 * std.time.ns_per_ms;
-                if (self_client_id != null and caller.client_id == self_client_id.?) {
+                if (caller.client_id == self_client_id) {
                     break :speaking ac.self_speaking_last_ns >= threshold_ns;
                 }
                 if (ac.voice_streams.get(caller.client_id)) |voice| {
@@ -549,7 +548,8 @@ fn userbox(cl: *ChannelList, active_scene: *Gui.ActiveScene, h: *Host) !void {
     });
     defer user_box.deinit();
 
-    const user_display = h.getUserDisplay(h.self_user_id) orelse return;
+    const self_client_id = h.activeClientId() orelse return;
+    const user_display = h.getUserDisplay(self_client_id.user_id) orelse return;
     // try dvui.image(@src(), "avatar", user.avatar, .{
     //     .gravity_y = 0,
     //     .gravity_x = 0.5,

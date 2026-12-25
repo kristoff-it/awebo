@@ -41,17 +41,20 @@ pub fn draw(
             return;
         },
         .connecting => |*connecting| {
-            if (h.active_channel.? != connecting.channel_id) {
+            if (core.active_host.? != connecting.host_id or
+                h.active_channel.? != connecting.channel_id)
+            {
                 dvui.labelNoFmt(@src(), "Join this voice channel to see video controls.", .{}, .{});
             }
             return;
         },
         .connected => |*c| c,
     };
-    if (h.active_channel.? != ac.channel_id) {
+    if (core.active_host.? != ac.host_id or h.active_channel.? != ac.channel_id) {
         dvui.labelNoFmt(@src(), "Join this voice channel to see video controls.", .{}, .{});
         return;
     }
+    const self_client_id = h.activeClientId().?; // must be connected in order to be in a call
 
     const webcam_label = if (ac.sharing_camera == .off) "Webcam ON" else "Webcam OFF";
     if (dvui.button(@src(), webcam_label, .{}, .{})) {
@@ -101,14 +104,6 @@ pub fn draw(
             }
         }
     }
-
-    const self_client_id: proto.client.Id = .{
-        .user_id = h.self_user_id,
-        .slot = switch (h.connection) {
-            .active => |a| a.client_slot,
-            else => @fromBackingInt(0), // TODO
-        },
-    };
 
     var it = h.iterateCallers(ac.channel_id);
     while (it.next(h)) |caller| {

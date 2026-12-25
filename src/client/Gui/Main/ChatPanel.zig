@@ -388,15 +388,15 @@ fn messageList(cp: *ChatPanel, core: *Core, h: *Host, channel_id: proto.channel.
     {
         var it = h.iteratePendingMessages(channel_id);
         var pending_index: u32 = 1;
-        while (it.next(h)) |pending_text| : (pending_index += 1) {
-            const omit_author: bool = last_author != null and last_author.? == h.self_user_id;
-            last_author = h.self_user_id;
+        while (it.next(h)) |pending| : (pending_index += 1) {
+            const omit_author: bool = last_author != null and last_author.? == pending.user_id;
+            last_author = pending.user_id;
             drawMessage(
                 h,
-                if (omit_author) null else h.self_user_id,
+                if (omit_author) null else pending.user_id,
                 null,
                 .raw,
-                pending_text,
+                pending.text,
                 .{ .pending = pending_index },
             );
         }
@@ -484,8 +484,6 @@ fn drawMessage(
         pending: usize,
     },
 ) void {
-    if (date_fmt == null) if (author_id) |aid| assert(aid == h.self_user_id);
-
     const id_extra: u64 = switch (message_id) {
         .existing => |id| @backingInt(id),
         .pending => |offset| 0x8000_0000_0000_0000 + offset,
