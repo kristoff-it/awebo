@@ -240,7 +240,14 @@ pub const network_utils = struct {
     }
 
     pub fn setUdpDscp(io: Io, socket: Io.net.Socket) void {
-        const lvl: c_int = 46 << 2;
+        // We use DSCP AF41 (0b100010), specifying high-priority traffic with a low drop precedence.
+        //
+        // It might be better for our voice data to use DSCP EF (0b101110), which minimizes loss and
+        // jitter. However, this is not suitable for video streams, because it can result in very
+        // aggressive packet dropping policies being applied for high-bandwidth streams.
+        //
+        // The two LSBs here are for ECN (congestion notification) and are left zeroed.
+        const lvl: c_int = 0b100010_00;
         switch (builtin.target.os.tag) {
             else => @compileError("TODO: implement support for this OS"),
             .linux => {
