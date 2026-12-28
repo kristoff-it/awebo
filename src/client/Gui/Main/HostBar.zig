@@ -37,7 +37,9 @@ pub fn draw(
     defer box.deinit();
 
     for (core.hosts_by_id.keys()) |host_id| {
-        if (core.getHost(host_id).?.initial_connection) {
+        const host = core.getHost(host_id).?;
+
+        if (host.initial_connection) {
             // This host shouldn't be visible to the user yet.
             continue;
         }
@@ -63,18 +65,24 @@ pub fn draw(
         }
 
         _ = dvui.image(@src(), .{
-            .source = .{
-                .imageFile = .{
-                    .bytes = awebby,
-                    .name = "server-logo",
-                },
-            },
+            .source = .{ .imageFile = .{
+                .bytes = awebby,
+                .name = "server-logo",
+            } },
         }, .{
             .id_extra = @backingInt(host_id),
             .gravity_y = 0.5,
             .gravity_x = 0.5,
             .expand = .ratio,
         });
+
+        dvui.tooltip(
+            @src(),
+            .{ .active_rect = item.data().borderRectScale().r },
+            "{s}",
+            .{host.name},
+            .{ .id_extra = @backingInt(host_id) },
+        );
 
         const context = dvui.context(@src(), .{ .rect = item.data().borderRectScale().r }, .{
             .id_extra = @backingInt(host_id),

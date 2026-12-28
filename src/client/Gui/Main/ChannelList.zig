@@ -232,7 +232,7 @@ fn channelList(cl: *ChannelList, core: *Core, host_id: Host.Id, h: *Host) !void 
         @src(),
         .vertical,
         .{
-            .expand = .vertical,
+            .expand = .both,
             .min_size_content = .{ .w = 250 },
             .background = true,
             .margin = .{ .x = 8, .w = 8 },
