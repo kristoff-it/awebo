@@ -268,10 +268,6 @@ pub fn run(core: *Core) Io.Cancelable!void {
 
     log.debug("load state and begin connecting to hosts", .{});
     persistence.load(core) catch return;
-    // Default to showing an existing host instead of the "new host" UI if one exists.
-    if (core.hosts.items.len > 0) {
-        core.active_host = core.hosts_by_id.keys()[0];
-    }
 
     // Done loading, we can now show the main application screen.
     core.loaded.store(true, .unordered);

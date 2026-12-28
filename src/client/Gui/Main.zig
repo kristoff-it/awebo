@@ -79,7 +79,7 @@ pub fn draw(main: *Main, core: *Core, active_scene: *Gui.ActiveScene) !void {
         }
     }
 
-    if (core.active_host != null and core.getHost(core.active_host.?) == null) {
+    if (core.active_host == null or core.getHost(core.active_host.?) == null) {
         // The previously-selected host no longer exists, switch to an arbitrary one.
         core.active_host = for (core.hosts_by_id.keys(), core.hosts.items) |host_id, *host| {
             if (host.initial_connection) {
