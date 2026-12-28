@@ -11,18 +11,7 @@ const log = std.log.scoped(.persistence);
 var cfg_dir: ?std.Io.Dir = null;
 var cache_dir: ?std.Io.Dir = null;
 
-pub fn load(core: *Core) error{Failed}!void {
-    log.debug("begin loading state from disk", .{});
-    defer log.debug("done loading state from disk", .{});
-
-    loadImpl(core) catch |err| {
-        log.err("failed to load data from disk: {t}", .{err});
-        core.failure = .{ .db_load = err };
-        return error.Failed;
-    };
-}
-
-pub fn loadImpl(core: *Core) error{OutOfMemory}!void {
+pub fn load(core: *Core) Allocator.Error!void {
     const io = core.io;
     const arena = core.arena;
 
@@ -120,19 +109,12 @@ pub fn loadImpl(core: *Core) error{OutOfMemory}!void {
             log.debug("missing password field from host file, abandoning", .{});
             break :blk;
         };
-        const db_path = try std.fmt.allocPrintSentinel(core.gpa, "{f}.db", .{
-            std.fs.path.fmtJoin(&.{ cache_path, address }),
-        }, 0);
-        defer core.gpa.free(db_path);
-        std.mem.replaceScalar(u8, db_path, ':', '_');
 
         _ = core.addHost(.{
+            .initial_connection = false,
             .address = address,
             .username = username,
             .password = password,
-            .db = .{ .existing = .{
-                .path = db_path,
-            } },
         }) catch |err| switch (err) {
             // We never write duplicate data into the file, but
             // in case a user did this to themselves by editing the file
@@ -147,7 +129,7 @@ pub fn loadImpl(core: *Core) error{OutOfMemory}!void {
     }
 }
 
-pub fn updateHosts(io: Io, hosts: []const Host) !void {
+pub fn updateHosts(io: Io, hosts: []const Host) Io.Cancelable!void {
     log.debug("updating hosts...", .{});
     const dir = cfg_dir orelse {
         log.debug("no cfg path, giving up", .{});
@@ -155,9 +137,7 @@ pub fn updateHosts(io: Io, hosts: []const Host) !void {
     };
 
     var af = dir.createFileAtomic(io, "hosts.awebo", .{ .replace = true }) catch |err| {
-        log.info("failed to create hosts.awebo: {s}", .{
-            @errorName(err),
-        });
+        log.warn("failed to create hosts.awebo: {t}", .{err});
         return;
     };
     defer af.deinit(io);
@@ -165,12 +145,32 @@ pub fn updateHosts(io: Io, hosts: []const Host) !void {
     var bufw: [4096]u8 = undefined;
     var writer_state = af.file.writer(io, &bufw);
     const w = &writer_state.interface;
-
     for (hosts) |h| {
-        try w.print("{s}\n{s}\n{s}\n", .{ h.address, h.username, h.password });
+        if (h.initial_connection) {
+            // This host shouldn't be persisted to the configuration file yet. Once the initial
+            // connection succeeds, this flag will be cleared and `updateHosts` will be called again
+            // to write out the updated configuration.
+            continue;
+        }
+        w.print("{s}\n{s}\n{s}\n", .{ h.address, h.username, h.password }) catch |err| switch (err) {
+            error.WriteFailed => switch (writer_state.err.?) {
+                error.Canceled => |e| return e,
+                else => {
+                    log.warn("failed to write hosts.awebo: {t}", .{err});
+                    return;
+                },
+            },
+        };
     }
-
-    try w.flush();
+    w.flush() catch |err| switch (err) {
+        error.WriteFailed => switch (writer_state.err.?) {
+            error.Canceled => |e| return e,
+            else => {
+                log.warn("failed to write hosts.awebo: {t}", .{err});
+                return;
+            },
+        },
+    };
     af.replace(io) catch |err| {
         log.info("failed to update atomically hosts.awebo: {s}", .{
             @errorName(err),
@@ -179,4 +179,28 @@ pub fn updateHosts(io: Io, hosts: []const Host) !void {
     };
 
     log.debug("updated hosts.awebo", .{});
+}
+
+/// Returned slice is allocated into `gpa` and owned by the caller.
+pub fn hostDatabasePath(
+    gpa: Allocator,
+    cache_dir_path: []const u8,
+    address: []const u8,
+) Allocator.Error![:0]u8 {
+    const path = try std.fmt.allocPrintSentinel(
+        gpa,
+        "{s}{c}{s}.db",
+        .{ cache_dir_path, std.fs.path.sep, address },
+        0,
+    );
+    errdefer comptime unreachable;
+
+    // In the address in that string, replace some special characters with underscores.
+    const addr_part = path[path.len - address.len - 3 .. path.len - 3];
+    std.debug.assert(std.mem.eql(u8, addr_part, address));
+    std.mem.replaceScalar(u8, addr_part, ':', '_');
+    std.mem.replaceScalar(u8, addr_part, '/', '_');
+    std.mem.replaceScalar(u8, addr_part, '\\', '_');
+
+    return path;
 }

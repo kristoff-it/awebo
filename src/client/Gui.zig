@@ -6,10 +6,19 @@ const Core = @import("Core.zig");
 
 active_scene: ActiveScene = .main,
 scenes: struct {
-    empty: @import("Gui/Empty.zig") = .{},
-    main: @import("Gui/Main.zig") = .init,
-    settings: @import("Gui/Settings.zig") = .{},
-} = .{},
+    main: @import("Gui/Main.zig"),
+    settings: @import("Gui/Settings.zig"),
+},
+
+pub const init: Gui = .{
+    // Assume that there's a host we should show when the application loads. If there are no hosts
+    // we will automatically switch to `.add_host` in `draw`.
+    .active_scene = .main,
+    .scenes = .{
+        .main = .init,
+        .settings = .{},
+    },
+};
 
 pub const ActiveScene = enum {
     main,
@@ -28,14 +37,9 @@ pub fn draw(gui: *Gui, core: *Core) !void {
     );
     defer main_box.deinit();
 
-    if (core.hosts.items.len == 0) {
-        try gui.scenes.empty.draw(core);
-        return;
-    }
-
     switch (gui.active_scene) {
         .main => try gui.scenes.main.draw(core, &gui.active_scene),
         .user_settings => gui.scenes.settings.draw(core, &gui.active_scene),
-        else => @panic("TODO"),
+        .server_settings => @panic("TODO"),
     }
 }

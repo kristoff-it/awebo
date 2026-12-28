@@ -18,199 +18,191 @@ pub const debug = if (builtin.mode != .debug) void else struct {
     // var dred_state: *opus.DredState = undefined;
 };
 
-pub const HostConnectMode = union(enum) {
-    join: *Core.ui.FirstConnectionStatus,
-    connect: struct {
-        host_id: Host.Id,
-        max_uid: proto.Uid,
-    },
-};
-
 pub fn runHostManager(
     core: *Core,
-    mode: HostConnectMode,
-    address: []const u8,
-    username: []const u8,
-    password: []const u8,
-) error{Canceled}!void {
+    host_id: Host.Id,
+) Io.Cancelable!noreturn {
     const io = core.io;
 
     log.debug("{s} started", .{@src().fn_name});
     defer log.debug("{s} exited", .{@src().fn_name});
 
-    // On return this fuction must have progressed `fcs` to a terminal state.
-    defer if (builtin.mode == .debug) switch (mode) {
-        .join => |fcs| assert(fcs.isDone()),
-        .connect => {},
+    const address_str: []const u8 = address: {
+        var locked = try Core.lockStateCancelable(core);
+        defer locked.unlock();
+        break :address core.getHost(host_id).?.address;
     };
 
-    const addr = Io.net.IpAddress.parse(address, 1991) catch unreachable; // already validated
-    var hc: HostConnection = .{
-        .address = address,
-        .username = username,
-        .password = password,
-        .tcp = .{
-            .addr = addr,
-            .stream = undefined,
-        },
-    };
-
-    var retry_count: usize = 0;
-    while (true) : (retry_count += 1) {
-        if (retry_count > 0) {
-            if (mode == .connect) core.putEvent(.{ .host_update = .{
-                .host_id = mode.connect.host_id,
-                .new_status = .{ .failed = core.now() + (2 * std.time.ns_per_s) },
-            } }) catch return;
-            log.debug("disconnected, sleeping", .{});
-            io.sleep(.fromSeconds(2), .real) catch return;
-        }
-
-        if (mode == .connect) core.putEvent(.{ .host_update = .{
-            .host_id = mode.connect.host_id,
+    while (true) {
+        try core.putEvent(.{ .host_update = .{
+            .host_id = host_id,
             .new_status = .attempting,
-        } }) catch return;
+        } });
 
-        hc.tcp.stream = addr.connect(io, .{
+        const address: Io.net.IpAddress, const stream: Io.net.Stream = connectHost(io, address_str, 1991, .{
             .mode = .stream,
             .protocol = .tcp,
             // TODO: re-enable when implemented in Zig
             // .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .real } },
         }) catch |err| switch (err) {
-            error.Canceled => return,
-            else => continue,
+            error.Canceled => |e| return e,
+            else => |e| {
+                log.debug("tcp connect failed: {t}", .{e});
+                try core.putEvent(.{ .host_update = .{
+                    .host_id = host_id,
+                    .new_status = .{ .failed = .{
+                        .reason = switch (e) {
+                            error.InvalidSocketAddress => .bad_address,
+                            error.UnknownHostName => .unknown_host,
+                            else => .network,
+                        },
+                        .retry_at = core.now() + 2 * std.time.ns_per_s,
+                    } },
+                } });
+                try io.sleep(.fromSeconds(2), .real);
+                continue;
+            },
+        };
+        defer stream.close(io);
+
+        awebo.network_utils.setTcpNoDelay(io, stream.socket);
+
+        log.debug("connected to host", .{});
+
+        var read_buf: [4096]u8 = undefined;
+        var tcp_reader = stream.reader(io, &read_buf);
+
+        var write_buf: [4096]u8 = undefined;
+        var tcp_writer = stream.writer(io, &write_buf);
+
+        var write_queue_buf: [256][]const u8 = undefined;
+
+        var hc: HostConnection = .{
+            .address = address,
+            .stream = stream,
+            .write_queue = .init(&write_queue_buf),
         };
 
-        awebo.network_utils.setTcpNoDelay(io, hc.tcp.stream.socket);
+        runHostManagerFallible(
+            core,
+            host_id,
+            &hc,
+            &tcp_reader.interface,
+            &tcp_writer.interface,
+        ) catch |err| switch (err) {
+            error.Canceled => |e| return e,
 
-        if (retry_count > 0) {
-            log.debug("reconnected", .{});
-        }
+            error.OutOfMemory => std.process.fatal("out of memory", .{}),
+            error.ConcurrencyUnavailable => std.process.fatal("concurrency unavaliable", .{}),
 
-        defer hc.tcp.stream.close(io);
+            error.WriteFailed => switch (tcp_writer.err.?) {
+                error.Canceled => |e| return e,
+                else => |e| {
+                    log.debug("tcp write failed: {t}", .{e});
+                    try core.putEvent(.{ .host_update = .{
+                        .host_id = host_id,
+                        .new_status = .{ .failed = .{
+                            .reason = .network,
+                            .retry_at = core.now() + 2 * std.time.ns_per_s,
+                        } },
+                    } });
+                    try io.sleep(.fromSeconds(2), .awake);
+                    continue;
+                },
+            },
 
-        hc.tcp.queue = .init(&hc.tcp.qbuf);
-        hc.tcp.reader_state = hc.tcp.stream.reader(io, &hc.tcp.rbuf);
-        hc.tcp.writer_state = hc.tcp.stream.writer(io, &hc.tcp.wbuf);
+            error.ReadFailed => switch (tcp_reader.err.?) {
+                error.Canceled => |e| return e,
+                else => |e| {
+                    log.debug("tcp read failed: {t}", .{e});
+                    try core.putEvent(.{ .host_update = .{
+                        .host_id = host_id,
+                        .new_status = .{ .failed = .{
+                            .reason = .network,
+                            .retry_at = core.now() + 2 * std.time.ns_per_s,
+                        } },
+                    } });
+                    try io.sleep(.fromSeconds(2), .awake);
+                    continue;
+                },
+            },
 
-        runHostManagerFallible(core, mode, &hc) catch |err| switch (err) {
-            // error.SystemResources,
-            // error.ProcessFdQuotaExceeded,
-            // error.UnsupportedClock,
-            error.OutOfMemory,
-            => oom(), // noreturn
-            // error.Timeout,
-            error.WriteFailed,
-            error.ReadFailed,
-            error.InvalidPacket,
+            error.AweboProtocol,
             error.SliceTooBig,
-            // error.ConnectionResetByPeer,
-            // error.WouldBlock,
-            // error.AccessDenied,
-            // error.Unexpected,
-            // error.AddressUnavailable,
-            // error.NetworkDown,
-            // error.AddressFamilyUnsupported,
-            // error.ProtocolUnsupportedBySystem,
-            // error.ProtocolUnsupportedByAddressFamily,
-            // error.SocketModeUnsupported,
-            // error.OptionUnsupported,
-            // error.ConnectionPending,
-            // error.ConnectionRefused,
-            // error.HostUnreachable,
-            // error.NetworkUnreachable,
-            => {
-                log.debug("network error: {t}", .{err});
-                switch (mode) {
-                    .join => |fcs| fcs.update(core, @src(), .network_error),
-                    .connect => {},
-                }
-                return;
+            error.InvalidPacket,
+            => |e| {
+                log.debug("protocol error: {t}", .{e});
+                try core.putEvent(.{ .host_update = .{
+                    .host_id = host_id,
+                    .new_status = .{ .failed = .{
+                        .reason = .protocol,
+                        .retry_at = core.now() + 2 * std.time.ns_per_s,
+                    } },
+                } });
+                try io.sleep(.fromSeconds(2), .awake);
+                continue;
             },
-            error.Closed => {
-                log.debug("channel closed", .{});
-                switch (mode) {
-                    .join => |fcs| fcs.update(core, @src(), .canceled),
-                    .connect => {},
-                }
-                return;
-            },
-            error.Canceled => {
-                log.debug("canceled", .{});
-                switch (mode) {
-                    .join => |fcs| fcs.update(core, @src(), .canceled),
-                    .connect => {},
-                }
-                return error.Canceled;
-            },
-            error.AweboProtocol => {
-                log.debug("protocol error", .{});
-                switch (mode) {
-                    .join => |fcs| fcs.update(core, @src(), .network_error),
-                    .connect => {},
-                }
-                return;
-            },
+
             error.AuthenticationFailed => {
                 log.debug("authentication failure", .{});
-                switch (mode) {
-                    .join => |fcs| fcs.update(core, @src(), .authentication_failure),
-                    .connect => {},
-                }
-                return;
+                try core.putEvent(.{ .host_update = .{
+                    .host_id = host_id,
+                    .new_status = .{ .failed = .{
+                        .reason = .auth,
+                        .retry_at = core.now() + 2 * std.time.ns_per_s,
+                    } },
+                } });
+                try io.sleep(.fromSeconds(2), .awake);
+                continue;
             },
-            error.DuplicateHost => {
-                log.debug("duplicate host", .{});
-                switch (mode) {
-                    .join => |fcs| fcs.update(core, @src(), .duplicate),
-                    .connect => {},
-                }
-                return;
-            },
-            error.ConcurrencyUnavailable => fatal("concurrency unavaliable", .{}),
         };
     }
 }
 
+const HostManagerError = Io.Cancelable || Io.ConcurrentError || Allocator.Error || error{
+    ReadFailed,
+    WriteFailed,
+    AweboProtocol,
+    SliceTooBig,
+    InvalidPacket,
+    AuthenticationFailed,
+};
+
 fn runHostManagerFallible(
     core: *Core,
-    mode: HostConnectMode,
+    host_id: Host.Id,
     hc: *HostConnection,
-) !void {
+    reader: *Io.Reader,
+    writer: *Io.Writer,
+) HostManagerError!noreturn {
     const gpa = core.gpa;
     const io = core.io;
 
     log.debug("connected", .{});
-    switch (mode) {
-        .join => |fcs| fcs.update(core, @src(), .connected),
-        .connect => {},
-    }
 
-    const address = hc.address;
-    const username = hc.username;
-    const password = hc.password;
-    const w = &hc.tcp.writer_state.interface;
-    const r = &hc.tcp.reader_state.interface;
+    const max_uid: proto.Uid, const username: []const u8, const password: []const u8 = details: {
+        var locked = try Core.lockStateCancelable(core);
+        defer locked.unlock();
+        const host = core.getHost(host_id).?;
+        break :details .{ host.max_uid, host.username, host.password };
+    };
 
     try proto.client.Packet.write(.{ .authenticate = .{
-        .max_uid = switch (mode) {
-            .join => .min,
-            .connect => |c| c.max_uid,
-        },
+        .max_uid = max_uid,
         .device_kind = .pc,
         .method = .{ .login = .{
             .username = username,
             .password = password,
         } },
-    } }, w);
-    try w.flush();
+    } }, writer);
+    try writer.flush();
 
     log.debug("sent auth request", .{});
 
     const client_id: proto.client.Id = client_id: {
         var response_arena: std.heap.ArenaAllocator = .init(gpa);
         defer response_arena.deinit();
-        const response: proto.server.Packet = try .read(response_arena.allocator(), r);
+        const response: proto.server.Packet = try .read(response_arena.allocator(), reader);
         switch (response) {
             .authenticate_reply => |auth_reply| switch (auth_reply.result) {
                 .authorized => |client_id| break :client_id client_id,
@@ -224,44 +216,8 @@ fn runHostManagerFallible(
     };
     log.debug("authenticated successfully", .{});
 
-    switch (mode) {
-        .join => |fcs| fcs.update(core, @src(), .authenticated),
-        .connect => {},
-    }
-
-    const host_id = switch (mode) {
-        .connect => |c| c.host_id,
-        .join => |fcs| blk: {
-            const host_id = host: {
-                const db_path = try std.fmt.allocPrintSentinel(gpa, "{f}.db", .{
-                    std.fs.path.fmtJoin(&.{ core.cache_path, address }),
-                }, 0);
-                defer gpa.free(db_path);
-                std.mem.replaceScalar(u8, db_path, ':', '_');
-                var locked = try core.lockStateCancelable();
-                defer locked.unlock();
-                const host = try core.addHost(.{
-                    .address = address,
-                    .username = username,
-                    .password = password,
-                    .db = .{ .create = .{
-                        .path = db_path,
-                        .user_id = client_id.user_id,
-                    } },
-                });
-                try persistence.updateHosts(core.io, core.hosts.items);
-                break :host host;
-            };
-
-            log.debug("host added successfully", .{});
-            fcs.update(core, @src(), .success);
-            break :blk host_id;
-        },
-    };
-
     const Select = Io.Select(union(enum) {
-        receive: @typeInfo(@TypeOf(runHostReceive)).@"fn".return_type.?,
-        send: @typeInfo(@TypeOf(runHostSend)).@"fn".return_type.?,
+        send_recv: HostManagerError!noreturn,
     });
     var buf: [2]Select.Union = undefined;
     var select: Select = .init(io, &buf);
@@ -279,26 +235,25 @@ fn runHostManagerFallible(
         } },
     } });
 
-    try select.concurrent(.receive, runHostReceive, .{ core, hc, host_id });
-    try select.concurrent(.send, runHostSend, .{ core, hc });
+    try select.concurrent(.send_recv, runHostReceive, .{ core, host_id, hc, reader });
+    try select.concurrent(.send_recv, runHostSend, .{ core, hc, writer });
 
-    _ = try select.await();
-
-    //hc.tcp.manager_future =
-
+    switch (try select.await()) {
+        .send_recv => |result| try result,
+    }
 }
 
 fn runHostReceive(
     core: *Core,
-    hc: *HostConnection,
     host_id: Host.Id,
-) !void {
+    hc: *HostConnection,
+    reader: *Io.Reader,
+) HostManagerError!noreturn {
     const io = core.io;
 
     log.debug("{s} started", .{@src().fn_name});
     defer log.debug("{s} exited", .{@src().fn_name});
 
-    const reader = &hc.tcp.reader_state.interface;
     while (true) {
         // This block ensures that the `defer` saves the new packet arena state *before* we submit
         // the `.net_packet` event to `core`. Otherwise, `core` could make the arena available for
@@ -336,7 +291,7 @@ fn runHostReceive(
                 const pong_slice = try aw.toOwnedSlice();
                 errdefer core.gpa.free(pong_slice);
                 log.debug("queueing {d} bytes to send to server", .{pong_slice.len});
-                hc.tcp.queue.putOne(io, pong_slice) catch |err| switch (err) {
+                hc.write_queue.putOne(io, pong_slice) catch |err| switch (err) {
                     error.Closed => unreachable, // we never close this queue
                     else => |e| return e,
                 };
@@ -352,18 +307,22 @@ fn runHostReceive(
 fn runHostSend(
     core: *Core,
     hc: *HostConnection,
-) !void {
+    writer: *Io.Writer,
+) HostManagerError!noreturn {
     const gpa = core.gpa;
     const io = core.io;
 
     log.debug("{s} started", .{@src().fn_name});
     defer log.debug("{s} exited", .{@src().fn_name});
 
-    const writer = &hc.tcp.writer_state.interface;
     while (true) {
-        var msgbuf: [64][]const u8 = undefined;
         log.debug("waiting for messages", .{});
-        const messages = msgbuf[0..try hc.tcp.queue.get(io, &msgbuf, 1)];
+        var messages_buf: [64][]const u8 = undefined;
+        const messages_len = hc.write_queue.get(io, &messages_buf, 1) catch |err| switch (err) {
+            error.Closed => unreachable, // we never close this queue
+            else => |e| return e,
+        };
+        const messages = messages_buf[0..messages_len];
         {
             var n_bytes: u64 = 0;
             for (messages) |msg| n_bytes += msg.len;
@@ -375,12 +334,10 @@ fn runHostSend(
     }
 }
 
-const udp_video_framing = @sizeOf(proto.media.Header) + @sizeOf(proto.media.Video);
-
-// There should be only one of these tasks active at a time
+/// There should be only one of these tasks active at a time
 pub fn runHostMediaManager(
     core: *Core,
-    hc: *HostConnection,
+    server_tcp_addr: Io.net.IpAddress,
     client_id: proto.client.Id,
     nonce: u64,
 ) void {
@@ -389,15 +346,19 @@ pub fn runHostMediaManager(
     log.debug("{s} started", .{@src().fn_name});
     defer log.debug("{s} exited", .{@src().fn_name});
 
-    const server = Io.net.IpAddress.parse(hc.address, 1992) catch unreachable;
+    const server_addr: Io.net.IpAddress = addr: {
+        var addr = server_tcp_addr;
+        addr.setPort(1992);
+        break :addr addr;
+    };
 
-    const addr: Io.net.IpAddress = switch (server) {
+    const addr: Io.net.IpAddress = switch (server_addr) {
         .ip4 => .{ .ip4 = .unspecified(0) },
         .ip6 => .{ .ip6 = .unspecified(0) },
     };
 
     const sock: Io.net.Socket = addr.bind(io, .{ .mode = .dgram, .protocol = .udp }) catch |err| {
-        std.process.fatal("unable to bing socket: {t}", .{err});
+        std.process.fatal("unable to bind socket: {t}", .{err});
     };
     defer if (builtin.target.os.tag != .windows) sock.close(io);
 
@@ -420,10 +381,10 @@ pub fn runHostMediaManager(
     defer if (builtin.target.os.tag == .windows) sock.close(io);
 
     const open_path = proto.media.OpenPath.serialize(client_id, nonce);
-    sock.send(io, &server, &open_path) catch return;
+    sock.send(io, &server_addr, &open_path) catch return;
 
-    select.concurrent(.receive, runHostMediaReceiver, .{ core, sock, &server }) catch return;
-    select.concurrent(.send, runHostMediaSender, .{ core, sock, &server }) catch return;
+    select.concurrent(.receive, runHostMediaReceiver, .{ core, sock, &server_addr }) catch return;
+    select.concurrent(.send, runHostMediaSender, .{ core, sock, &server_addr }) catch return;
 
     _ = select.await() catch return;
 }
@@ -431,7 +392,7 @@ pub fn runHostMediaManager(
 fn runHostMediaReceiver(
     core: *Core,
     sock: Io.net.Socket,
-    server: *const Io.net.IpAddress,
+    server_addr: *const Io.net.IpAddress,
 ) !void {
     const gpa = core.gpa;
     const io = core.io;
@@ -439,12 +400,12 @@ fn runHostMediaReceiver(
     log.debug("{s} started", .{@src().fn_name});
     defer log.debug("{s} exited", .{@src().fn_name});
 
-    const dbuf = gpa.alloc(u8, 64 * 1280) catch oom();
+    const dbuf = try gpa.alloc(u8, 64 * 1280);
     defer gpa.free(dbuf);
 
     while (true) {
         const m = try sock.receive(io, dbuf);
-        if (!m.from.eql(server)) continue;
+        if (!m.from.eql(server_addr)) continue;
 
         const header, const body = proto.media.Header.parse(m.data) orelse continue;
         const cid = header.stream_id.client_id;
@@ -516,7 +477,7 @@ fn runHostMediaReceiver(
 fn runHostMediaSender(
     core: *Core,
     sock: Io.net.Socket,
-    server: *const Io.net.IpAddress,
+    server_addr: *const Io.net.IpAddress,
 ) !void {
     const io = core.io;
 
@@ -533,7 +494,7 @@ fn runHostMediaSender(
     const max_bytes_per_message: u32 = 1280;
 
     const message_interval: Io.Duration = .fromNanoseconds(interval_ns: {
-        const target_bitrate: u32 = 16_000_000; // 16 Mbps
+        const target_bitrate: u32 = 10_000_000; // 10 Mbps
         const messages_per_second = target_bitrate / (8 * max_bytes_per_message);
         break :interval_ns 1_000_000_000 / messages_per_second;
     });
@@ -557,7 +518,7 @@ fn runHostMediaSender(
                         .caller = null,
                     } });
                 }
-                batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
+                batch_buf[batch_len] = .{ .address = server_addr, .data_ptr = p.ptr, .data_len = p.len };
                 batch_len += 1;
                 continue;
             }
@@ -565,25 +526,25 @@ fn runHostMediaSender(
             assert(core.audio.capture_packets.beginReadAdditionalChunk() == null); // all audio packets fit in one chunk
 
             if (core.webcam_capture.vc.packets.beginReadMainChunk()) |p| {
-                batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
+                batch_buf[batch_len] = .{ .address = server_addr, .data_ptr = p.ptr, .data_len = p.len };
                 batch_len += 1;
                 continue;
             }
 
             if (core.screen_capture.vc.packets.beginReadMainChunk()) |p| {
-                batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
+                batch_buf[batch_len] = .{ .address = server_addr, .data_ptr = p.ptr, .data_len = p.len };
                 batch_len += 1;
                 continue;
             }
 
             if (core.webcam_capture.vc.packets.beginReadAdditionalChunk()) |p| {
-                batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
+                batch_buf[batch_len] = .{ .address = server_addr, .data_ptr = p.ptr, .data_len = p.len };
                 batch_len += 1;
                 continue;
             }
 
             if (core.screen_capture.vc.packets.beginReadAdditionalChunk()) |p| {
-                batch_buf[batch_len] = .{ .address = server, .data_ptr = p.ptr, .data_len = p.len };
+                batch_buf[batch_len] = .{ .address = server_addr, .data_ptr = p.ptr, .data_len = p.len };
                 batch_len += 1;
                 continue;
             }
@@ -614,37 +575,136 @@ fn runHostMediaSender(
 }
 
 pub const HostConnection = struct {
-    address: []const u8,
-    username: []const u8,
-    password: []const u8,
-    tcp: struct {
-        addr: Io.net.IpAddress,
-        stream: Io.net.Stream,
-
-        qbuf: [256][]const u8 = undefined,
-        queue: Io.Queue([]const u8) = undefined,
-
-        rbuf: [4096]u8 = undefined,
-        reader_state: Io.net.Stream.Reader = undefined,
-
-        wbuf: [4096]u8 = undefined,
-        writer_state: Io.net.Stream.Writer = undefined,
-
-        manager_future: Io.Future(void) = undefined,
-    },
-    udp: ?struct {
-        addr: Io.net.IpAddress,
-        sock: Io.net.Socket,
-        read_buf: [1472]u8 = undefined,
-    } = null,
+    address: Io.net.IpAddress,
+    stream: Io.net.Stream,
+    write_queue: Io.Queue([]const u8),
 };
 
-fn oom() noreturn {
-    fatal("oom", .{});
-}
+fn connectHost(
+    io: Io,
+    sock_addr_str: []const u8,
+    default_port: u16,
+    connect_options: Io.net.IpAddress.ConnectOptions,
+) (error{InvalidSocketAddress} || Io.net.HostName.ConnectError)!struct { Io.net.IpAddress, Io.net.Stream } {
+    if (Io.net.IpAddress.parseLiteral(sock_addr_str)) |addr_parsed| {
+        var addr = addr_parsed;
+        if (addr.getPort() == 0) addr.setPort(default_port);
+        const stream = try addr.connect(io, connect_options);
+        return .{ addr, stream };
+    } else |err| switch (err) {
+        error.InvalidAddress, error.InvalidPort => {},
+    }
 
-fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
-    std.debug.print(fmt, args);
-    if (builtin.mode == .debug) @breakpoint();
-    std.process.exit(1);
+    const hostname_str: []const u8, const port: u16 = host_port: {
+        const hostname_str, const port_str = std.mem.cutScalarLast(u8, sock_addr_str, ':') orelse {
+            break :host_port .{ sock_addr_str, default_port };
+        };
+        const port: u16 = std.fmt.parseInt(u16, port_str, 10) catch |err| switch (err) {
+            error.Overflow, error.InvalidCharacter => return error.InvalidSocketAddress,
+        };
+        break :host_port .{ hostname_str, port };
+    };
+
+    const hostname = Io.net.HostName.init(hostname_str) catch |err| switch (err) {
+        error.NameTooLong, error.InvalidHostName => return error.InvalidSocketAddress,
+    };
+    return hostNameConnect(hostname, io, port, connect_options);
+}
+// The following functions are copied from `std.Io.net.HostName` and modified slightly to return the
+// `Io.net.IpAddress` corresponding to the successfully-connected `Io.net.Stream`.
+fn hostNameConnect(
+    host_name: Io.net.HostName,
+    io: Io,
+    port: u16,
+    options: Io.net.IpAddress.ConnectOptions,
+) Io.net.HostName.ConnectError!struct { Io.net.IpAddress, Io.net.Stream } {
+    var connect_many_buffer: [32]struct { Io.net.IpAddress, Io.net.IpAddress.ConnectError!Io.net.Stream } = undefined;
+    var connect_many_queue: Io.Queue(struct { Io.net.IpAddress, Io.net.IpAddress.ConnectError!Io.net.Stream }) = .init(&connect_many_buffer);
+
+    var connect_many = io.async(connectMany, .{ host_name, io, port, &connect_many_queue, options });
+    defer {
+        connect_many.cancel(io) catch {};
+        while (connect_many_queue.getOneUncancelable(io)) |loser| {
+            if (loser[1]) |s| s.close(io) else |_| {}
+        } else |err| switch (err) {
+            error.Closed => {},
+        }
+    }
+
+    var ip_connect_error: ?Io.net.IpAddress.ConnectError = null;
+
+    while (connect_many_queue.getOne(io)) |addr_and_result| {
+        const address, const result = addr_and_result;
+        if (result) |stream| {
+            return .{ address, stream };
+        } else |err| switch (err) {
+            error.Canceled => unreachable,
+
+            error.SystemResources,
+            error.OptionUnsupported,
+            error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded,
+            => |e| return e,
+
+            error.WouldBlock => return error.Unexpected,
+
+            else => |e| ip_connect_error = e,
+        }
+    } else |err| switch (err) {
+        error.Canceled => |e| return e,
+        error.Closed => {
+            // There was no successful connection attempt. If there was a lookup error, return that.
+            try connect_many.await(io);
+            // Otherwise, return the error from a failed IP connection attempt.
+            return ip_connect_error orelse
+                return error.UnknownHostName;
+        },
+    }
+}
+fn connectMany(
+    host_name: Io.net.HostName,
+    io: Io,
+    port: u16,
+    results: *Io.Queue(struct { Io.net.IpAddress, Io.net.IpAddress.ConnectError!Io.net.Stream }),
+    options: Io.net.IpAddress.ConnectOptions,
+) Io.net.HostName.LookupError!void {
+    defer results.close(io);
+
+    var lookup_buffer: [32]Io.net.HostName.LookupResult = undefined;
+    var lookup_queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&lookup_buffer);
+    var lookup_future = io.async(Io.net.HostName.lookup, .{ host_name, io, &lookup_queue, .{
+        .port = port,
+        .canonical_name_buffer = null,
+    } });
+    defer lookup_future.cancel(io) catch {};
+
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+
+    while (lookup_queue.getOne(io)) |dns_result| switch (dns_result) {
+        .address => |address| group.async(io, enqueueConnection, .{ address, io, results, options }),
+        .canonical_name => continue,
+    } else |err| switch (err) {
+        error.Canceled => |e| return e,
+        error.Closed => {
+            try group.await(io);
+            return lookup_future.await(io);
+        },
+    }
+}
+fn enqueueConnection(
+    address: Io.net.IpAddress,
+    io: Io,
+    queue: *Io.Queue(struct { Io.net.IpAddress, Io.net.IpAddress.ConnectError!Io.net.Stream }),
+    options: Io.net.IpAddress.ConnectOptions,
+) Io.Cancelable!void {
+    const result = address.connect(io, options) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => |e| e, // other errors go in the result queue
+    };
+    errdefer if (result) |s| s.close(io) else |_| {};
+    queue.putOne(io, .{ address, result }) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        error.Closed => unreachable, // `queue` must not be closed
+    };
 }

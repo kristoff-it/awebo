@@ -5,6 +5,15 @@ pub const Id = enum(u32) { _ };
 /// Contains the memory for all strings in `Host`, `Channel`, and `User`.
 string_arena: std.heap.ArenaAllocator.State,
 
+/// Set to `true` when the user first creates a host, when we are attempting to connect to it for
+/// the first time. In this state, the host will not be saved to the config file, and is not visible
+/// to the user in the UI.
+///
+/// If the connection succeeds, we will clear this flag and save the host to the config file.
+///
+/// If the connection fails, we will immediately delete the host and populate `core.host_add_error`.
+initial_connection: bool,
+
 db: Database,
 qs: Database.CommonQueries,
 
@@ -12,6 +21,7 @@ address: []const u8,
 username: []const u8,
 password: []const u8,
 
+network_manager: ?Io.Future(Io.Cancelable!noreturn),
 connection: Connection,
 
 max_uid: proto.Uid,
@@ -54,17 +64,36 @@ stream_viewers: std.array_hash_map.Auto(struct {
 }, void),
 
 pub const Connection = union(enum) {
-    none,
     /// A connection attempt is in progress.
     attempting,
-    /// The previous connection attempt failed. We will retry at the given timestammp.
-    failed: u64,
+    /// The previous connection attempt failed.
+    failed: struct {
+        reason: FailureReason,
+        retry_at: u64,
+    },
     /// We are connected to the host.
     active: struct {
-        conn: *@import("Core/network.zig").HostConnection,
+        conn: *Core.network.HostConnection,
         client_id: proto.client.Id,
         synced: bool,
     },
+
+    pub const FailureReason = enum {
+        bad_address,
+        unknown_host,
+        network,
+        protocol,
+        auth,
+        pub fn message(r: FailureReason) []const u8 {
+            return switch (r) {
+                .bad_address => "invalid address",
+                .unknown_host => "unknown host name",
+                .network => "network error",
+                .protocol => "protocol error",
+                .auth => "bad credentials",
+            };
+        }
+    };
 };
 
 pub const Channel = struct {
@@ -195,24 +224,22 @@ pub const AddressAdapter = struct {
 };
 
 pub const InitOptions = struct {
+    initial_connection: bool,
     address: []const u8,
     username: []const u8,
     password: []const u8,
-    db: union(enum) {
-        existing: struct {
-            path: [:0]const u8,
-        },
-        create: struct {
-            path: [:0]const u8,
-            user_id: proto.user.Id,
-        },
-    },
 };
-pub fn init(gpa: Allocator, opts: InitOptions) Allocator.Error!Host {
-    const db: Database = switch (opts.db) {
-        .existing => |existing| .init(existing.path, .read_write),
-        .create => |new| .init(new.path, .create),
-    };
+pub fn init(core: *Core, opts: InitOptions) Allocator.Error!Host {
+    const gpa = core.gpa;
+
+    const db_path = try Core.persistence.hostDatabasePath(
+        gpa,
+        core.cache_path,
+        opts.address,
+    );
+    defer gpa.free(db_path);
+
+    const db: Database = .init(db_path, .create);
     errdefer db.close();
 
     const qs: Database.CommonQueries = db.initQueries(Database.CommonQueries);
@@ -227,12 +254,14 @@ pub fn init(gpa: Allocator, opts: InitOptions) Allocator.Error!Host {
 
     return .{
         .string_arena = string_arena.state,
+        .initial_connection = opts.initial_connection,
         .db = db,
         .qs = qs,
         .address = address,
         .username = username,
         .password = password,
-        .connection = .none,
+        .network_manager = null,
+        .connection = .attempting,
         .max_uid = .min,
         .name = "",
         .logo = "",
@@ -250,7 +279,12 @@ pub fn init(gpa: Allocator, opts: InitOptions) Allocator.Error!Host {
     };
 }
 
-pub fn deinit(host: *Host, gpa: Allocator) void {
+pub fn deinit(host: *Host, core: *Core) void {
+    const gpa = core.gpa;
+    const io = core.io;
+    if (host.network_manager) |*network_manager| {
+        network_manager.cancel(io) catch {};
+    }
     host.string_arena.promote(gpa).deinit();
     host.db.deinitQueries(Database.CommonQueries, &host.qs);
     host.db.close();
@@ -266,7 +300,7 @@ pub fn deinit(host: *Host, gpa: Allocator) void {
 
 pub fn activeClientId(h: *Host) ?proto.client.Id {
     return switch (h.connection) {
-        .none, .attempting, .failed => null,
+        .attempting, .failed => null,
         .active => |*conn| conn.client_id,
     };
 }
@@ -1105,6 +1139,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const log = std.log.scoped(.host);
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 const proto = @import("../proto.zig");
 const Database = @import("../awebo.zig").Database;
+const Core = @import("Core.zig");

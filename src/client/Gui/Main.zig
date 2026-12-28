@@ -9,6 +9,7 @@ const ChannelList = @import("Main/ChannelList.zig");
 const HomePanel = @import("Main/HomePanel.zig");
 const ChatPanel = @import("Main/ChatPanel.zig");
 const VoicePanel = @import("Main/VoicePanel.zig");
+const AddHost = @import("Main/AddHost.zig");
 const VideoStreamWindow = @import("Main/VideoStreamWindow.zig");
 const Gui = @import("../Gui.zig");
 const Core = @import("../Core.zig");
@@ -25,6 +26,7 @@ subviews: struct {
     home_panel: HomePanel,
     chat_panel: ChatPanel,
     voice_panel: VoicePanel,
+    add_host: AddHost,
 },
 
 pub const init: Main = .{
@@ -38,23 +40,11 @@ pub const init: Main = .{
         .home_panel = .{},
         .chat_panel = .{},
         .voice_panel = .{},
+        .add_host = .init,
     },
 };
 
 pub fn draw(main: *Main, core: *Core, active_scene: *Gui.ActiveScene) !void {
-    if (core.active_host == null) {
-        std.debug.assert(core.hosts.items.len > 0);
-        core.active_host = @fromBackingInt(0);
-    }
-    const h = core.getHost(core.active_host.?).?;
-    const frozen: bool = switch (h.connection) {
-        .active => |a| !a.synced,
-        else => true,
-    };
-
-    try main.updateVideoStreamWindows(core);
-    try main.drawVideoStreams(core, .floating);
-
     if (core.error_messages.items.len > 0) {
         const fw = dvui.floatingWindow(@src(), .{ .modal = true }, .{
             .padding = dvui.Rect.all(10),
@@ -79,7 +69,37 @@ pub fn draw(main: *Main, core: *Core, active_scene: *Gui.ActiveScene) !void {
         }
     }
 
-    main.subviews.host_bar.draw(core);
+    try main.subviews.add_host.draw(core);
+
+    {
+        var open_add_host: bool = false;
+        try main.subviews.host_bar.draw(core, &open_add_host);
+        if (open_add_host and main.subviews.add_host.status == .closed) {
+            main.subviews.add_host.status = .idle;
+        }
+    }
+
+    if (core.active_host != null and core.getHost(core.active_host.?) == null) {
+        // The previously-selected host no longer exists, switch to an arbitrary one.
+        core.active_host = for (core.hosts_by_id.keys(), core.hosts.items) |host_id, *host| {
+            if (host.initial_connection) {
+                // This host shouldn't be visible to the user yet.
+                continue;
+            }
+            break host_id;
+        } else null;
+    }
+
+    const host_id = core.active_host orelse return;
+
+    const h = core.getHost(host_id).?;
+    const frozen: bool = switch (h.connection) {
+        .active => |a| !a.synced,
+        else => true,
+    };
+
+    try main.updateVideoStreamWindows(core);
+    try main.drawVideoStreams(core, .floating);
 
     {
         var vbox = dvui.box(@src(), .{ .dir = .vertical }, .{
@@ -95,25 +115,25 @@ pub fn draw(main: *Main, core: *Core, active_scene: *Gui.ActiveScene) !void {
             });
             defer bar.deinit();
 
-            switch (h.connection) {
-                .none => {},
+            connection: switch (h.connection) {
                 .attempting => {
                     dvui.labelNoFmt(@src(), "connecting", .{}, .{ .gravity_x = 0.5 });
                 },
-                .failed => |retry_time| {
-                    {
-                        const millis = @divFloor(dvui.frameTimeNS(), 1_000_000);
-                        const left = @as(i32, @intCast(@rem(millis, 1000)));
-                        if (dvui.timerDoneOrNone(bar.data().id)) dvui.timer(bar.data().id, 100 * (1000 - left));
+                .failed => |failed| {
+                    const now_ns = core.now();
+                    if (failed.retry_at <= now_ns) {
+                        continue :connection .attempting;
                     }
+                    const remaining_ns = failed.retry_at - now_ns;
 
-                    {
-                        const left_s = @divCeil(retry_time -| core.now(), std.time.ns_per_s);
-                        dvui.label(@src(), "reconnecting in {d}s", .{left_s}, .{
-                            .gravity_x = 0.5,
-                            .color_text = .yellow,
-                        });
-                    }
+                    const next_update_ns = remaining_ns % std.time.ns_per_s; // at this time our "reconnecting in {d}s" will change
+                    dvui.timer(bar.data().id, @intCast(next_update_ns / std.time.ns_per_ms));
+
+                    const left_s = @divCeil(failed.retry_at -| core.now(), std.time.ns_per_s);
+                    dvui.label(@src(), "{s}, reconnecting in {d}s", .{ failed.reason.message(), left_s }, .{
+                        .gravity_x = 0.5,
+                        .color_text = .yellow,
+                    });
                 },
                 .active => |active| {
                     std.debug.assert(!active.synced); // otherwise `frozen` would be `false`
@@ -281,10 +301,7 @@ fn drawVideoStreams(main: *Main, core: *Core, position: VideoStreamWindow.Positi
         }, position);
         max_fps = @max(max_fps, stream.format.config.fps);
         if (!video_window.visible) {
-            core.putEvent(.{ .share_session_leave = stream_id }) catch |err| switch (err) {
-                else => |e| return e,
-                error.Closed => unreachable, // we never close this queue
-            };
+            try core.putEvent(.{ .share_session_leave = stream_id });
         }
     }
 

@@ -11,8 +11,10 @@ const cli = @import("../cli.zig");
 const proto = @import("../proto.zig");
 const Host = @import("Host.zig");
 const Message = @import("Message.zig");
-const network = @import("Core/network.zig");
-const persistence = @import("Core/persistence.zig");
+
+pub const network = @import("Core/network.zig");
+pub const persistence = @import("Core/persistence.zig");
+
 pub const ScreenCapture = @import("media/Screen.zig");
 pub const WebcamCapture = @import("media/Webcam.zig");
 pub const Audio = @import("media/Audio.zig");
@@ -33,9 +35,6 @@ tz: zeit.TimeZone,
 
 /// Protects all the fields after this one.
 mutex: Io.Mutex = .init,
-/// Set to an error message when the core logic encounters an unrecoverable error.
-/// The application should show an error dialog and shutdown when this happens.
-failure: UnrecoverableFailure = .none,
 hosts: std.ArrayList(Host),
 /// Accessed with `Host.AddressAdapter`.
 hosts_by_address: std.array_hash_map.Auto(void, void),
@@ -80,6 +79,8 @@ channel_create: struct {
     },
 },
 
+host_add_error: ?Host.Connection.FailureReason,
+
 outgoing_media_packet_ready: Io.Event,
 
 next_packet_nonce: proto.client.OriginId,
@@ -108,17 +109,10 @@ const NetPacketBuffers = struct {
     next_index: std.atomic.Value(usize),
 };
 
-pub const ui = @import("Core/ui.zig");
 pub const Device = @import("Device.zig");
 pub const StringPool = @import("StringPool.zig");
 
 pub const RefreshFn = fn (core: *Core, src: std.builtin.SourceLocation, id: ?u64) void;
-
-pub const UnrecoverableFailure = union(enum) {
-    none,
-    audio_process_init: anyerror,
-    db_load: anyerror,
-};
 
 pub fn getHost(core: *Core, id: Host.Id) ?*Host {
     const index = core.hosts_by_id.getIndex(id) orelse return null;
@@ -134,7 +128,7 @@ pub fn addHost(core: *Core, opts: Host.InitOptions) (Allocator.Error || error{Du
     if (gop.found_existing) return error.DuplicateHost;
     errdefer _ = core.hosts_by_address.pop().?;
 
-    const host: Host = try .init(gpa, opts);
+    const host: Host = try .init(core, opts);
     errdefer comptime unreachable;
 
     const host_id = core.next_host_id;
@@ -146,7 +140,31 @@ pub fn addHost(core: *Core, opts: Host.InitOptions) (Allocator.Error || error{Du
     assert(gop.index == core.hosts_by_id.count());
     core.hosts_by_id.putAssumeCapacityNoClobber(host_id, {});
 
+    core.hosts.items[gop.index].network_manager = core.io.concurrent(
+        Core.network.runHostManager,
+        .{ core, host_id },
+    ) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => @panic("concurrency unavailable"),
+    };
+
     return host_id;
+}
+fn removeHost(core: *Core, host_id: Host.Id) void {
+    const active_call_in_this_host: bool = switch (core.active_call) {
+        .none => false,
+        .connecting => |*ac| ac.host_id == host_id,
+        .connected => |*ac| ac.host_id == host_id,
+    };
+    if (active_call_in_this_host) {
+        core.leaveAnyActiveCall();
+    }
+
+    const index = core.hosts_by_id.getIndex(host_id) orelse return;
+    core.hosts.items[index].deinit(core);
+
+    _ = core.hosts.swapRemove(index);
+    core.hosts_by_id.swapRemoveAt(index);
+    core.hosts_by_address.swapRemoveAt(index);
 }
 
 // This init function should be kept lightweight, we run it in the main thread
@@ -197,6 +215,7 @@ pub fn init(
             .mutex = .init,
             .status = .none,
         },
+        .host_add_error = null,
     };
 }
 
@@ -204,11 +223,11 @@ pub fn init(
 // Resources inited in Core.run should be deinited by Core.run.
 pub fn deinit(core: *Core) void {
     const gpa = core.gpa;
+    for (core.hosts.items) |*host| {
+        host.deinit(core);
+    }
     for (&core.net_packet_buffers.buffers) |packet_arena| {
         packet_arena.promote(gpa).deinit();
-    }
-    for (core.hosts.items) |*host| {
-        host.deinit(gpa);
     }
     core.hosts.deinit(gpa);
     core.hosts_by_address.deinit(gpa);
@@ -248,22 +267,10 @@ pub fn run(core: *Core) Io.Cancelable!void {
     defer core.webcam_capture.deinit(core);
 
     log.debug("load state and begin connecting to hosts", .{});
-    var first_connect_group: Io.Group = .init;
-    defer first_connect_group.cancel(io);
-    {
-        persistence.load(core) catch return;
-        for (core.hosts_by_id.keys(), core.hosts.items) |host_id, *host| {
-            first_connect_group.async(io, network.runHostManager, .{
-                core,
-                .{ .connect = .{
-                    .host_id = host_id,
-                    .max_uid = host.max_uid,
-                } },
-                host.address,
-                host.username,
-                host.password,
-            });
-        }
+    persistence.load(core) catch return;
+    // Default to showing an existing host instead of the "new host" UI if one exists.
+    if (core.hosts.items.len > 0) {
+        core.active_host = core.hosts_by_id.keys()[0];
     }
 
     // Done loading, we can now show the main application screen.
@@ -293,10 +300,33 @@ pub fn run(core: *Core) Io.Cancelable!void {
             .host_update => |hu| {
                 var locked = lockState(core);
                 defer locked.unlock();
+
                 const host = core.getHost(hu.host_id) orelse continue;
                 host.connection = hu.new_status;
+
                 if (hu.new_status != .active) {
-                    core.leaveAnyActiveCall();
+                    const active_call_in_this_host: bool = switch (core.active_call) {
+                        .none => false,
+                        .connecting => |*ac| ac.host_id == hu.host_id,
+                        .connected => |*ac| ac.host_id == hu.host_id,
+                    };
+                    if (active_call_in_this_host) {
+                        core.leaveAnyActiveCall();
+                    }
+                }
+
+                if (host.initial_connection) {
+                    switch (hu.new_status) {
+                        .attempting => {},
+                        .failed => |failed| {
+                            core.host_add_error = failed.reason;
+                            core.removeHost(hu.host_id);
+                        },
+                        .active => {
+                            host.initial_connection = false;
+                            try persistence.updateHosts(io, core.hosts.items);
+                        },
+                    }
                 }
             },
             .net_packet => |np| {
@@ -536,6 +566,12 @@ pub fn run(core: *Core) Io.Cancelable!void {
                     .action = .leave,
                 } });
             },
+            .delete_host => |host_id| {
+                var locked = lockState(core);
+                defer locked.unlock();
+                core.removeHost(host_id);
+                try persistence.updateHosts(io, core.hosts.items);
+            },
         }
 
         core.refresh(core, @src(), null);
@@ -556,6 +592,7 @@ pub const Event = union(enum) {
     camera_share_end,
     share_session_join: proto.media.StreamId,
     share_session_leave: proto.media.StreamId,
+    delete_host: Host.Id,
 
     pub const NetPacket = struct {
         host_id: Host.Id,
@@ -574,8 +611,11 @@ pub const Event = union(enum) {
     };
 };
 
-pub fn putEvent(core: *Core, event: Event) error{ Canceled, Closed }!void {
-    return core.command_queue.putOne(core.io, event);
+pub fn putEvent(core: *Core, event: Event) Io.Cancelable!void {
+    core.command_queue.putOne(core.io, event) catch |err| switch (err) {
+        error.Closed => unreachable, // we never close this queue
+        else => |e| return e,
+    };
 }
 
 fn hostSync(core: *Core, id: Host.Id, hs: *const proto.server.HostSync) void {
@@ -835,10 +875,8 @@ fn mediaConnectionDetails(
             }
 
             const host = core.getHost(connecting.host_id) orelse return;
-            const host_connection = switch (host.connection) {
-                .active => |*active| active.conn,
-                else => return,
-            };
+            const host_client_id = host.activeClientId() orelse return;
+            const host_tcp_addr = host.connection.active.conn.address; // the `activeClientId` call above checked that we're connected
 
             core.screen_capture.vc.packets.reset();
             core.webcam_capture.vc.packets.reset();
@@ -846,8 +884,8 @@ fn mediaConnectionDetails(
 
             connecting.media_manager = io.concurrent(network.runHostMediaManager, .{
                 core,
-                host_connection,
-                host.activeClientId().?, // already checked that `host.connection == .active`
+                host_tcp_addr,
+                host_client_id,
                 mcd.nonce,
             }) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => @panic("no concurrency"),
@@ -1131,23 +1169,6 @@ pub fn messageSend(core: *Core, host_id: Host.Id, channel_id: proto.channel.Id, 
     }
 }
 
-/// Returns a future representing the first connection attempt.
-pub fn hostJoin(
-    core: *Core,
-    address: []const u8,
-    username: []const u8,
-    password: []const u8,
-    fcs: *ui.FirstConnectionStatus,
-) !Io.Future(error{Canceled}!void) {
-    return core.io.concurrent(network.runHostManager, .{
-        core,
-        .{ .join = fcs },
-        address,
-        username,
-        password,
-    });
-}
-
 pub fn callJoin(
     core: *Core,
     host_id: Host.Id,
@@ -1163,7 +1184,7 @@ pub fn callJoin(
 
     log.debug("call join: '{}'", .{voice_id});
 
-    core.leaveAnyActiveCall();
+    try core.callLeave();
 
     try core.sendToHost(host, .{ .call_join = .{
         .voice = voice_id,
@@ -1247,7 +1268,7 @@ pub fn sendToHost(core: *Core, host: *Host, packet: proto.client.Packet) Io.Canc
         error.OutOfMemory => oom(),
     };
     log.debug("queueing {d} bytes to send to server", .{slice.len});
-    host.connection.active.conn.tcp.queue.putOne(core.io, slice) catch |err| switch (err) {
+    host.connection.active.conn.write_queue.putOne(core.io, slice) catch |err| switch (err) {
         error.Closed => unreachable, // we never close this queue
         else => |e| return e,
     };

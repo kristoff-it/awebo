@@ -1,14 +1,19 @@
 const HostBar = @This();
 
+const std = @import("std");
 const dvui = @import("dvui");
 const Core = @import("../../Core.zig");
 const Host = @import("../../Host.zig");
 const awebby = @embedFile("appicon");
 
-pub fn draw(hb: *HostBar, core: *Core) void {
+pub fn draw(
+    hb: *HostBar,
+    core: *Core,
+    show_add_host: *bool,
+) std.Io.Cancelable!void {
     _ = hb;
 
-    var bar = dvui.scrollArea(
+    const bar = dvui.scrollArea(
         @src(),
         .{},
         .{
@@ -18,7 +23,7 @@ pub fn draw(hb: *HostBar, core: *Core) void {
     );
     defer bar.deinit();
 
-    var box = dvui.menu(
+    const box = dvui.menu(
         @src(),
         .vertical,
         .{
@@ -32,25 +37,29 @@ pub fn draw(hb: *HostBar, core: *Core) void {
     defer box.deinit();
 
     for (core.hosts_by_id.keys()) |host_id| {
-        var item = dvui.menuItem(@src(), .{}, .{
+        if (core.getHost(host_id).?.initial_connection) {
+            // This host shouldn't be visible to the user yet.
+            continue;
+        }
+
+        // TODO: this widget has some behavior I do not understand where if you hover over it and
+        // then move your cursor away, in certain cases, the lighter background color persists---I
+        // think because the widget retains focus? `focus_as_outline` seems to sort of work around
+        // it, but this might be a bug in the widget which needs fixing upstream!
+        const item = dvui.menuItem(@src(), .{ .focus_as_outline = true }, .{
             .expand = .horizontal,
-            .min_size_content = .{ .w = 40, .h = 40 },
+            .min_size_content = .{ .w = 48, .h = 48 },
+            .max_size_content = .{ .w = 48, .h = 48 },
             .id_extra = @backingInt(host_id),
             .margin = .{ .y = 5 },
-            .border = dvui.Rect.all(1),
-            // .corner_radius = dvui.Rect.all(100),
-            .background = true,
+            .padding = .all(4),
+            .background = core.active_host == host_id,
+            .border = .all(1),
         });
         defer item.deinit();
 
         if (item.activated) {
             core.active_host = host_id;
-        }
-
-        if (core.active_host == host_id) {
-            // item.wd.options.corner_radius = dvui.Rect.all(10);
-            // item.wd.options.color_border = .{ .name = .text_press };
-            item.wd.borderAndBackground(.{});
         }
 
         _ = dvui.image(@src(), .{
@@ -61,14 +70,48 @@ pub fn draw(hb: *HostBar, core: *Core) void {
                 },
             },
         }, .{
-            .min_size_content = .{ .w = 35, .h = 35 },
             .id_extra = @backingInt(host_id),
-            .background = true,
-            .border = dvui.Rect.all(1),
-            // .corner_radius = dvui.Rect.all(100),
             .gravity_y = 0.5,
-            .gravity_x = 1,
-            // .color_border = .{ .name = .accent },
+            .gravity_x = 0.5,
+            .expand = .ratio,
+        });
+
+        const context = dvui.context(@src(), .{ .rect = item.data().borderRectScale().r }, .{
+            .id_extra = @backingInt(host_id),
+        });
+        defer context.deinit();
+
+        if (context.activePoint()) |context_point| {
+            const context_menu = dvui.floatingMenu(@src(), .{ .from = .fromPoint(context_point) }, .{
+                .id_extra = @backingInt(host_id),
+            });
+            defer context_menu.deinit();
+
+            if ((dvui.menuItemLabel(@src(), "Delete", .{}, .{ .expand = .horizontal })) != null) {
+                try core.putEvent(.{ .delete_host = host_id });
+            }
+        }
+    }
+
+    {
+        const item = dvui.menuItem(@src(), .{ .focus_as_outline = true }, .{
+            .expand = .horizontal,
+            .min_size_content = .{ .w = 48, .h = 48 },
+            .max_size_content = .{ .w = 48, .h = 48 },
+            .margin = .{ .y = 5 },
+            .border = .all(1),
+        });
+        defer item.deinit();
+
+        if (item.activated) {
+            show_add_host.* = true;
+        }
+
+        dvui.labelNoFmt(@src(), "+", .{}, .{
+            .font = .{ .size = 26 },
+            .gravity_x = 0.5,
+            .gravity_y = 0.5,
+            .padding = .all(0),
         });
     }
 }

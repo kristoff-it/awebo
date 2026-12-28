@@ -147,8 +147,13 @@ pub fn isEmpty(db: Database) bool {
         \\WHERE type='table' AND name='host';
     ;
 
-    const r = db.conn.row(query, .{}) catch db.fatal(@src());
-    return r == null;
+    const maybe_row = db.conn.row(query, .{}) catch db.fatal(@src());
+    if (maybe_row) |row| {
+        row.deinit();
+        return false;
+    } else {
+        return true;
+    }
 }
 
 pub fn fatal(db: Database, src: std.builtin.SourceLocation) noreturn {
@@ -187,7 +192,7 @@ pub fn Query(sql_query: [:0]const u8, config: QueryConfig) type {
 
         fn init(db: Database) !@This() {
             const prep = try db.conn.prepare(sql_query);
-            return .{ .stmt = @ptrCast(prep.stmt) };
+            return .{ .stmt = prep.stmt };
         }
 
         fn deinit(q: *const @This()) void {

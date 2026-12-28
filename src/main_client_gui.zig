@@ -55,7 +55,7 @@ fn deinit(window: *dvui.Window) void {
 /// start the application. Adding more state to this struct is most
 /// likely a mistake. Gui state belongs to Gui or one of its views.
 pub const App = struct {
-    gui: Gui = .{},
+    gui: Gui = .init,
     core: Core,
     core_future: Io.Future(Io.Cancelable!void),
     command_queue_buffer: [1024]Core.Event = undefined,
@@ -101,7 +101,6 @@ fn frame() !dvui.App.Result {
     var locked = app.core.lockState();
     defer locked.unlock();
 
-    if (core.failure != .none) return .close;
     try app.gui.draw(core);
     return .ok;
 }
