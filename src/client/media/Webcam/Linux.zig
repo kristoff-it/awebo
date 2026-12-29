@@ -455,7 +455,7 @@ fn captureThreadFallible(
         const src_image: video.Image = switch (src.pixel_format) {
             .compressed => image: {
                 const data = b.bytes.ptr[0..buffer_info.bytesused];
-                decoder.?.decodeFrame(&decoder_frame.?, data, gpa) catch |err| {
+                decoder.?.decodeFrame(&decoder_frame.?, data, src.color_repr, gpa) catch |err| {
                     log.err("failed to decode frame: {t}", .{err});
                     continue;
                 };

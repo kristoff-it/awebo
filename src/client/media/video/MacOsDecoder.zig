@@ -92,7 +92,17 @@ pub fn reset(d: *Decoder) void {
     d.manager.reset();
 }
 
-pub fn decodeFrame(d: *Decoder, frame: *Frame, orig_data: []const u8, gpa: Allocator) error{ OutOfMemory, RetryableFailure }!void {
+pub fn decodeFrame(
+    d: *Decoder,
+    frame: *Frame,
+    orig_data: []const u8,
+    force_color_repr: ?video.ColorRepr,
+    gpa: Allocator,
+) error{ OutOfMemory, RetryableFailure }!void {
+    if (force_color_repr != null) {
+        @panic("force_color_repr unsupported in macOS decoder");
+    }
+
     const avcc_data: []const u8 = switch (d.nal_format) {
         .avcc => orig_data,
         .annex_b => avcc: {

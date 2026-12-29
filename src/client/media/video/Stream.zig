@@ -243,7 +243,7 @@ fn decodeFrame(vs: *video.Stream, framed_data: []const u8) !u32 {
         unreachable; // i'm no mathematician but i don't think `{front,latest}` can be a superset of `{0,1,2}`
     };
 
-    try vs.decoder.decodeFrame(&vs.frames[@backingInt(frame_index)], data, vs.core.gpa);
+    try vs.decoder.decodeFrame(&vs.frames[@backingInt(frame_index)], data, null, vs.core.gpa);
 
     // Make the frame available by updating `frame_indices.latest`
     while (vs.frame_indices.cmpxchgWeak(prev_frame_indices, .{

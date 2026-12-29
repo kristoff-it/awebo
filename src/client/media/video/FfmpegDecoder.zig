@@ -162,6 +162,7 @@ pub fn decodeFrame(
     d: *Decoder,
     dest_frame: *Frame,
     data: []const u8,
+    force_color_repr: ?video.ColorRepr,
     gpa: Allocator,
 ) error{ OutOfMemory, RetryableFailure }!void {
     _ = gpa;
@@ -209,10 +210,19 @@ pub fn decodeFrame(
         },
     }
 
-    // I'm not sure if all codecs copy these fields over to the frame after populating them on the
-    // codec context, so let's do it here just to be safe.
-    dest_frame.avframe.color_primaries = d.ctx.color_primaries;
-    dest_frame.avframe.color_trc = d.ctx.color_trc;
-    dest_frame.avframe.colorspace = d.ctx.colorspace;
-    dest_frame.avframe.color_range = d.ctx.color_range;
+    if (force_color_repr) |color_repr| {
+        ffmpeg.populateColorInfo(color_repr, .{
+            .range = &d.ctx.color_range,
+            .space = &d.ctx.colorspace,
+            .primaries = &d.ctx.color_primaries,
+            .trc = &d.ctx.color_trc,
+        });
+    } else {
+        // I'm not sure if all codecs copy these fields over to the frame after populating them on the
+        // codec context, so let's do it here just to be safe.
+        dest_frame.avframe.color_range = d.ctx.color_range;
+        dest_frame.avframe.colorspace = d.ctx.colorspace;
+        dest_frame.avframe.color_primaries = d.ctx.color_primaries;
+        dest_frame.avframe.color_trc = d.ctx.color_trc;
+    }
 }
