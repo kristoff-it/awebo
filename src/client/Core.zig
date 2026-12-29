@@ -562,6 +562,11 @@ pub fn run(core: *Core) Io.Cancelable!void {
                     .action = .leave,
                 } });
             },
+            .call_leave => {
+                var locked = lockState(core);
+                defer locked.unlock();
+                try core.callLeave();
+            },
             .delete_host => |host_id| {
                 var locked = lockState(core);
                 defer locked.unlock();
@@ -588,6 +593,7 @@ pub const Event = union(enum) {
     camera_share_end,
     share_session_join: proto.media.StreamId,
     share_session_leave: proto.media.StreamId,
+    call_leave,
     delete_host: Host.Id,
 
     pub const NetPacket = struct {
@@ -1217,7 +1223,7 @@ pub fn callSetMute(core: *Core, new_state: Audio.DeviceMuteState) Io.Cancelable!
     }
 }
 
-pub fn callLeave(core: *Core) !void {
+fn callLeave(core: *Core) !void {
     const host_id: Host.Id = switch (core.active_call) {
         .none => return,
         .connecting => |*ac| ac.host_id,

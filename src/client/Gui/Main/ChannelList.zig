@@ -531,7 +531,7 @@ fn joinedVoice(cl: *ChannelList, core: *Core) !void {
     }
 
     if (dvui.button(@src(), "Leave", .{}, .{ .expand = .vertical })) {
-        try core.callLeave();
+        try core.putEvent(.call_leave);
     }
 }
 
