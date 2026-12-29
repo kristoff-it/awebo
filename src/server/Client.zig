@@ -25,7 +25,11 @@ media_connection: union(enum) {
         udp_address: Io.net.IpAddress,
         video_share: std.enums.EnumArray(
             proto.media.StreamKind.Video,
-            ?struct { format: proto.media.Format, extradata_len: u32 },
+            ?struct {
+                format: proto.media.Format,
+                extradata_len: u32,
+                stats: VideoStreamStats,
+            },
         ),
         prev_in_channel: ?proto.client.Id,
         next_in_channel: ?proto.client.Id,
@@ -34,6 +38,95 @@ media_connection: union(enum) {
         deafened: bool,
     },
 },
+
+pub const VideoStreamStats = struct {
+    const buffer_len = 64;
+    const BufferIndex = @Int(.unsigned, std.math.log2(buffer_len));
+    comptime {
+        assert(std.math.isPowerOfTwo(buffer_len));
+    }
+
+    latest: struct { seq: u32, index: BufferIndex },
+    buffer: [buffer_len]struct { total_chunks: u16, remaining_chunks: u16 },
+
+    pub const init: VideoStreamStats = .{
+        .latest = .{ .seq = 0, .index = 0 },
+        .buffer = @splat(.{ .total_chunks = 0, .remaining_chunks = 0 }),
+    };
+
+    pub fn newChunk(stats: *VideoStreamStats, stream_id: proto.media.StreamId, seq: u32, num_chunks: u16) void {
+        assert(seq != 0);
+        if (num_chunks == 0) {
+            media_log.warn("stream {f} seq {d} has zero chunks", .{ stream_id, seq });
+            return;
+        }
+        if (seq <= stats.latest.seq -| buffer_len) {
+            // chunk received too late to track
+            media_log.warn("stream {f} seq {d} received late chunk", .{ stream_id, seq });
+        } else if (seq <= stats.latest.seq) {
+            // seq is currently being tracked
+            const index: BufferIndex = stats.latest.index -%
+                @as(BufferIndex, @truncate(stats.latest.seq)) +%
+                @as(BufferIndex, @truncate(seq));
+
+            if (stats.buffer[index].total_chunks == 0) {
+                stats.buffer[index] = .{
+                    .total_chunks = num_chunks,
+                    .remaining_chunks = num_chunks,
+                };
+            } else if (stats.buffer[index].remaining_chunks == 0) {
+                media_log.warn("stream {f} seq {d} received unexpected chunk", .{ stream_id, seq });
+            }
+
+            if (stats.buffer[index].total_chunks != num_chunks) {
+                const prev_num_chunks = stats.buffer[index].total_chunks;
+                media_log.warn(
+                    "stream {f} seq {d} has conflicting chunk count values {d} and {d}",
+                    .{ stream_id, seq, prev_num_chunks, num_chunks },
+                );
+                stats.buffer[index].total_chunks = @max(prev_num_chunks, num_chunks);
+            }
+            stats.buffer[index].remaining_chunks -|= 1;
+        } else if (stats.latest.seq == 0) {
+            // the stream just started; advance to initial seq without any warnings. we advance to a
+            // minimum of `seq == buffer_len` so that there aren't buffer entries corresponding to
+            // underflowed seq values.
+            assert(stats.latest.index == 0);
+            stats.latest.seq = @max(seq, buffer_len);
+            stats.latest.index = @intCast(stats.latest.seq - seq);
+            stats.buffer[0] = .{
+                .total_chunks = num_chunks,
+                .remaining_chunks = num_chunks - 1,
+            };
+        } else {
+            // seq is newer than `stats.latest.seq`; advance the buffer
+            const n_advance = @min(seq - stats.latest.seq, buffer_len);
+            for (1..n_advance + 1) |offset| stats.retire(stream_id, offset);
+            const index: BufferIndex = stats.latest.index +% @as(BufferIndex, @truncate(n_advance));
+            stats.buffer[index] = .{
+                .total_chunks = num_chunks,
+                .remaining_chunks = num_chunks - 1,
+            };
+            stats.latest = .{ .seq = seq, .index = index };
+        }
+    }
+    fn retire(stats: *VideoStreamStats, stream_id: proto.media.StreamId, offset: usize) void {
+        assert(offset <= buffer_len);
+        const index: BufferIndex = stats.latest.index +% @as(BufferIndex, @truncate(offset));
+        const seq: u32 = stats.latest.seq -% @as(u32, buffer_len) +% @as(u32, @truncate(offset));
+        if (stats.buffer[index].total_chunks == 0) {
+            media_log.warn("stream {f} seq {d} lost all chunks", .{ stream_id, seq });
+        } else if (stats.buffer[index].remaining_chunks != 0) {
+            media_log.warn("stream {f} seq {d} lost {d}/{d} chunks", .{
+                stream_id,
+                seq,
+                stats.buffer[index].remaining_chunks,
+                stats.buffer[index].total_chunks,
+            });
+        }
+        stats.buffer[index] = .{ .remaining_chunks = 0, .total_chunks = 0 };
+    }
+};
 
 /// Only frees memory; the caller is responsible for removing the client from the `Server` if
 /// necessary and terminating their connection.
@@ -309,6 +402,7 @@ fn handlePacketCallShareBegin(
     share.* = .{
         .format = packet.format,
         .extradata_len = @intCast(packet.extradata.len),
+        .stats = .init,
     };
 
     try server.sendTcpPacket(.all_clients, .{ .callers_update = .{
@@ -744,6 +838,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const log = std.log.scoped(.client);
 const net_log = std.log.scoped(.network);
+const media_log = std.log.scoped(.media);
 
 const RateLimiter = @import("RateLimiter.zig");
 const Message = @import("Message.zig");

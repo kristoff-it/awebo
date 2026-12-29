@@ -1123,11 +1123,12 @@ fn processUdpPacket(
             });
         },
         .screen => {
-            if (active_call.video_share.get(.screen) == null) {
+            const share = &(active_call.video_share.getPtr(.screen).* orelse {
                 media_log.debug("ignoring udp packet for inactive screen share", .{});
                 return null;
-            }
+            });
             const video, _ = proto.media.Video.parse(body) orelse return null;
+            share.stats.newChunk(header.stream_id, header.sequence, video.total_chunks);
             if (false) media_log.debug("Screen({f} seq: {} chunk: [{}/{}]{s})", .{
                 header.stream_id.client_id,
                 header.sequence,
@@ -1137,11 +1138,12 @@ fn processUdpPacket(
             });
         },
         .camera => {
-            if (active_call.video_share.get(.camera) == null) {
+            const share = &(active_call.video_share.getPtr(.camera).* orelse {
                 media_log.debug("ignoring udp packet for inactive camera share", .{});
                 return null;
-            }
+            });
             const video, _ = proto.media.Video.parse(body) orelse return null;
+            share.stats.newChunk(header.stream_id, header.sequence, video.total_chunks);
             if (false) media_log.debug("Camera({f} seq: {} chunk: [{}/{}]{s})", .{
                 header.stream_id.client_id,
                 header.sequence,
