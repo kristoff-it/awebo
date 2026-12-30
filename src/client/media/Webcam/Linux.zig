@@ -716,6 +716,13 @@ fn negotiateFormat(
         },
     };
 
+    log.debug("negotiated V4L2 colorspace={d}", .{format.fmt.pix.colorspace});
+    if (format.fmt.pix.priv == c.V4L2_PIX_FMT_PRIV_MAGIC) {
+        log.debug("negotiated V4L2 ycbcr_enc={d}", .{format.fmt.pix.unnamed_0.ycbcr_enc});
+        log.debug("negotiated V4L2 quantization={d}", .{format.fmt.pix.quantization});
+        log.debug("negotiated V4L2 xfer_func={d}", .{format.fmt.pix.xfer_func});
+    }
+
     return .{
         .width = format.fmt.pix.width,
         .height = format.fmt.pix.height,
