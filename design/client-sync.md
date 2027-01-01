@@ -1,4 +1,4 @@
-# Client Server Syncrhonization
+# Client Server Synchronization
 
 When connected a client wants to be up to date with all changes of state in the server
 (that it can observe, e.g. excluding secret channels the user has no access to).
@@ -92,7 +92,7 @@ of newer messages.
 
 ### Deleted messages (3)
 
-If a message is deleted, what described in (2) is not enought to guarantee that the
+If a message is deleted, what described in (2) is not enough to guarantee that the
 client doesn't show stale data.
 
 To correctly and efficiently sync clients in the presence of message deletion, the
