@@ -644,12 +644,6 @@ test {
     _ = JitterBuffer;
 }
 
-/// Called by OS code to perform the power computation on samples
-export fn aweboComputePower(power: *std.atomic.Value(f32), sample_buf: [*]const f32, sample_count: u32) void {
-    const samples = sample_buf[0..sample_count];
-    power.store(computePower(samples), .release);
-}
-
 pub fn computePower(samples: []const f32) f32 {
     var rms: f32 = 0;
     for (samples) |s| rms += s * s;
